@@ -1,0 +1,15 @@
+[package]
+name = "tv-index"
+description = "Local SQLite FTS5 index, immutable revisions, state machine persistence, and 0700/0600 LRU cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tv-spec.workspace = true

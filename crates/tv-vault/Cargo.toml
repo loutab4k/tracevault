@@ -1,0 +1,21 @@
+[package]
+name = "tv-vault"
+description = "Split-key Content-Addressed Storage (BLAKE3 + zstd + age) over OpenDAL backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+raw-custody = []
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tv-spec.workspace = true

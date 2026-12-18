@@ -1,0 +1,18 @@
+[package]
+name = "tv-cli"
+description = "Standalone tracevault CLI, ratatui TUI, doctor, dry-run GC, and local stdio MCP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tracevault"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+tv-spec.workspace = true

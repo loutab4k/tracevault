@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ArchivePolicy",
+  "type": "object",
+  "properties": {
+    "allow_export": {
+      "type": "boolean",
+      "default": false
+    },
+    "data_rights": {
+      "$ref": "#/$defs/DataRights",
+      "default": "own_private"
+    },
+    "default_sensitivity": {
+      "$ref": "#/$defs/Sensitivity",
+      "default": "normal"
+    },
+    "exclude_paths": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "redact_extra_patterns": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "schema_version": {
+      "type": "string",
+      "default": "0.2"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "DataRights": {
+      "type": "string",
+      "enum": [
+        "own_open",
+        "own_private",
+        "client_nda"
+      ]
+    },
+    "Sensitivity": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "secret"
+      ]
+    }
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "schema_version": "0.1",
+  "case_id": "2026-12-03_t3_c7407531",
+  "revision": 1,
+  "data_rights": "own_open",
+  "sensitivity": "normal",
+  "link_confidence": "exact",
+  "project": {
+    "repo_id": "github.com/acme/demo-repo",
+    "cwd_hash": "sha256:ed41c504f3c9513191c1318d4b67c006e56f57c5e265a35d6bf44804b7bac9d6",
+    "branch": "fix/tls-provenance",
+    "base_commit": "1111111",
+    "final_commit": null
+  },
+  "provenance": {
+    "clients": [
+      "t3",
+      "codex"
+    ],
+    "models": [
+      "gpt-example-codex"
+    ],
+    "home_rules_sha": null,
+    "dotfiles_sha": null
+  },
+  "signals": {
+    "outcome": "success",
+    "verification_ran": true,
+    "tests_passed": false,
+    "human_corrections": 0,
+    "benchmark_candidate": false
+  },
+  "artifacts": [
+    {
+      "artifact_id": "t3:t3:fixture-0001",
+      "source": "t3",
+      "storage_kind": "sqlite_export",
+      "source_path": "inputs/t3/statev2.sqlite",
+      "raw_sha256": "4a98410d10160566231f153ac052a37d31d46010b2b3a1f895f70ba3835b812f",
+      "size_bytes": 2555
+    },
+    {
+      "artifact_id": "codex:00000000-0000-4000-8000-000000000001",
+      "source": "codex",
+      "storage_kind": "file",
+      "source_path": "inputs/codex/archived_sessions/rollout-2026-12-03T08-54-52-00000000-0000-4000-8000-000000000001.jsonl.zst",
+      "raw_sha256": "2c503a43eb1fae9bad16942821ff6d8a17f0d48d910bc8bacbf50d4d64ed815f",
+      "size_bytes": 453
+    }
+  ],
+  "files_sha256": {
+    "distilled/card.json": "fc2a19c0b769fb2c47beef7b26f495d04ba3ce73a5a25b70118944e6724cf1fa",
+    "raw/codex_rollout-2026-12-03T08-54-52-00000000-0000-4000-8000-000000000001.jsonl.zst": "2c503a43eb1fae9bad16942821ff6d8a17f0d48d910bc8bacbf50d4d64ed815f",
+    "raw/t3_t3_fixture-0001.json": "4a98410d10160566231f153ac052a37d31d46010b2b3a1f895f70ba3835b812f",
+    "sanitized/blobs/ffbb66f3904fba22930b7d2d6439c131e35de658420b3d56bb994faf7336912f.txt": "ffbb66f3904fba22930b7d2d6439c131e35de658420b3d56bb994faf7336912f",
+    "sanitized/events.jsonl": "352b55e0ff7c5847e6a677810ae3883a50c416daa43985a84b825b6170290844"
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "tv-daemon"
+description = "Self-hosted tracevaultd server (NVMe/ZFS CAS receiver, secondary replication, sanitized-only Streamable HTTP MCP)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tracevaultd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+tv-spec.workspace = true

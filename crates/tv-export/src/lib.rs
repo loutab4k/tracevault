@@ -1,0 +1,77 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use thiserror::Error;
+use tv_spec::{Classification, DataRights, SpecError};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("export refused: client_nda, secret, or disallowed policy cases cannot be exported")]
+    RightsViolation,
+
+    #[error("export request must specify at least one allowed data_rights tier")]
+    EmptyRightsFilter,
+
+    #[error("output error: {0}")]
+    Io(String),
+
+    #[error(transparent)]
+    Spec(#[from] SpecError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Parquet,
+    SftJsonl,
+    DpoJsonl,
+    RlvrJsonl,
+    SweBench,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRequest {
+    pub format: ExportFormat,
+    pub output_path: PathBuf,
+    pub allowed_rights: Vec<DataRights>,
+}
+
+impl ExportRequest {
+    pub fn validate(&self) -> Result<(), ExportError> {
+        if self.allowed_rights.is_empty() {
+            return Err(ExportError::EmptyRightsFilter);
+        }
+        if self
+            .allowed_rights
+            .iter()
+            .any(|r| matches!(r, DataRights::ClientNda))
+        {
+            return Err(ExportError::RightsViolation);
+        }
+        Ok(())
+    }
+
+    pub fn allows_case(
+        &self,
+        classification: Classification,
+        policy_allow_export: bool,
+    ) -> Result<(), ExportError> {
+        self.validate()?;
+        if !policy_allow_export || classification.is_vault_only() {
+            return Err(ExportError::RightsViolation);
+        }
+        if !self.allowed_rights.contains(&classification.data_rights()) {
+            return Err(ExportError::RightsViolation);
+        }
+        Ok(())
+    }
+}
+
+pub trait TrajectoryExporter: Send + Sync {
+    fn export<'a>(
+        &'a self,
+        request: &'a ExportRequest,
+    ) -> BoxFuture<'a, Result<usize, ExportError>>;
+}

@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventSpan",
+  "type": "object",
+  "properties": {
+    "actor": {
+      "$ref": "#/$defs/Actor"
+    },
+    "blob_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HexDigest64"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "case_id": {
+      "$ref": "#/$defs/CaseId"
+    },
+    "content": {
+      "type": "string"
+    },
+    "duration_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int32"
+    },
+    "parent_span_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "seq": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 1
+    },
+    "source": {
+      "type": "string"
+    },
+    "span_id": {
+      "type": "string"
+    },
+    "tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "tool_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ts": {
+      "type": "string"
+    },
+    "type": {
+      "$ref": "#/$defs/EventType"
+    }
+  },
+  "required": [
+    "actor",
+    "blob_ref",
+    "case_id",
+    "content",
+    "duration_ms",
+    "exit_code",
+    "parent_span_id",
+    "seq",
+    "source",
+    "span_id",
+    "tokens",
+    "tool_name",
+    "ts",
+    "type"
+  ],
+  "$defs": {
+    "Actor": {
+      "type": "string",
+      "enum": [
+        "user",
+        "assistant",
+        "tool",
+        "system"
+      ]
+    },
+    "CaseId": {
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 3,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "message",
+        "tool_call",
+        "tool_result",
+        "error",
+        "compaction"
+      ]
+    },
+    "HexDigest64": {
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

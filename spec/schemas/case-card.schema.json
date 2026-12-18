@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CaseCard",
+  "type": "object",
+  "properties": {
+    "case_id": {
+      "$ref": "#/$defs/CaseId"
+    },
+    "dead_ends": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "error_tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "goal": {
+      "type": "string"
+    },
+    "metrics": {
+      "$ref": "#/$defs/CaseMetrics"
+    },
+    "outcome": {
+      "type": "string"
+    },
+    "repo_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "stack": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "title": {
+      "type": "string"
+    },
+    "verification_commands": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "what_worked": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "case_id",
+    "title",
+    "stack",
+    "goal",
+    "outcome",
+    "what_worked",
+    "dead_ends",
+    "error_tags",
+    "verification_commands",
+    "metrics"
+  ],
+  "$defs": {
+    "CaseId": {
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 3,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
+    "CaseMetrics": {
+      "type": "object",
+      "properties": {
+        "duration_sec": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "event_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tool_calls": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "event_count",
+        "tool_calls",
+        "duration_sec",
+        "models"
+      ]
+    }
+  }
+}

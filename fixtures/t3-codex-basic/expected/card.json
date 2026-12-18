@@ -1,0 +1,32 @@
+{
+  "case_id": "2026-12-03_t3_c7407531",
+  "title": "Fix TLS 1.3 provenance check in tool installer",
+  "repo_id": "github.com/acme/demo-repo",
+  "stack": [
+    "mise",
+    "rust"
+  ],
+  "goal": "Diagnose why mise upgrade fails npm provenance TUF verification with bad protocol version",
+  "outcome": "success",
+  "what_worked": [
+    "Root cause: mise 2026.12.1 caps TLS at 1.2 while Sigstore requires TLS 1.3. Upgrading to 2026.12.2 fixes it."
+  ],
+  "dead_ends": [
+    "$ mise upgrade --global npm:playwright\naube install failed: npm provenance failed; tls bad protocol version; AUTH=[REDACTED:OPENAI_KEY]"
+  ],
+  "error_tags": [
+    "tuf_provenance_error",
+    "tls_protocol_error"
+  ],
+  "verification_commands": [
+    "mise upgrade --global npm:playwright"
+  ],
+  "metrics": {
+    "event_count": 7,
+    "tool_calls": 3,
+    "duration_sec": 605,
+    "models": [
+      "gpt-example-codex"
+    ]
+  }
+}
