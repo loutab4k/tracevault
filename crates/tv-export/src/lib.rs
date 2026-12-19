@@ -25,6 +25,7 @@ pub enum ExportError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Parquet,
+    AtifJson,
     SftJsonl,
     DpoJsonl,
     RlvrJsonl,

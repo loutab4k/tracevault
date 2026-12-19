@@ -58,7 +58,7 @@ impl ReadView {
     }
 }
 
-fn require_all_properties(schema: &mut Schema) {
+fn require_core_event_properties(schema: &mut Schema) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
@@ -67,13 +67,14 @@ fn require_all_properties(schema: &mut Schema) {
     };
     let keys: Vec<serde_json::Value> = props
         .keys()
+        .filter(|k| k.as_str() != "reasoning")
         .map(|k| serde_json::Value::String(k.clone()))
         .collect();
     obj.insert("required".to_owned(), serde_json::Value::Array(keys));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(transform = require_all_properties)]
+#[schemars(transform = require_core_event_properties)]
 pub struct EventSpan {
     pub case_id: CaseId,
     pub seq: NonZeroU64,
@@ -90,6 +91,8 @@ pub struct EventSpan {
     pub duration_ms: Option<u64>,
     pub content: String,
     pub blob_ref: Option<HexDigest64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -296,6 +299,10 @@ impl TryFrom<CaseManifestInit> for CaseManifest {
     }
 }
 
+fn is_tag_whitespace(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\x0b' | '\x0c')
+}
+
 #[must_use]
 pub fn neutralize_untrusted_closing_tags(payload: &str) -> String {
     const TAG: &[u8] = b"untrusted_case_data";
@@ -304,9 +311,9 @@ pub fn neutralize_untrusted_closing_tags(payload: &str) -> String {
     while let Some(idx) = rest.find('<') {
         out.push_str(&rest[..idx]);
         let after_lt = &rest[idx + 1..];
-        let after_ws = after_lt.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let after_ws = after_lt.trim_start_matches(is_tag_whitespace);
         let is_closing = after_ws.strip_prefix('/').is_some_and(|after_slash| {
-            let tag_part = after_slash.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let tag_part = after_slash.trim_start_matches(is_tag_whitespace);
             tag_part
                 .as_bytes()
                 .get(..TAG.len())
@@ -321,6 +328,32 @@ pub fn neutralize_untrusted_closing_tags(payload: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn neutralize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = neutralize_untrusted_closing_tags(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                neutralize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let entries: Vec<(String, serde_json::Value)> = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    neutralize_json_value(&mut v);
+                    (neutralize_untrusted_closing_tags(&k), v)
+                })
+                .collect();
+            for (k, v) in entries {
+                map.insert(k, v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 #[must_use]
@@ -338,4 +371,16 @@ pub fn wrap_untrusted_data(
         view.as_str(),
         safe
     )
+}
+
+pub fn wrap_untrusted_search_results(
+    payload: &serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    let mut sanitized = payload.clone();
+    neutralize_json_value(&mut sanitized);
+    let serialized = serde_json::to_string_pretty(&sanitized)?;
+    let safe = neutralize_untrusted_closing_tags(&serialized);
+    Ok(format!(
+        "<untrusted_case_data view=\"search\" redacted=\"true\">\n{safe}\n</untrusted_case_data>"
+    ))
 }

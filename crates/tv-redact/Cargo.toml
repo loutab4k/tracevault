@@ -11,5 +11,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 tv-spec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

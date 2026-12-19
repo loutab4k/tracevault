@@ -1,7 +1,13 @@
+pub mod gateway;
+pub mod mcp;
+
 use thiserror::Error;
 use tv_index::{IndexError, IndexReader, SearchHit, SearchQuery};
 use tv_spec::{CaseId, HexDigest64, ReadView, RevisionNumber, SpecError};
 use tv_vault::{BoxFuture, SanitizedKeyRing, SanitizedVaultReader, VaultError};
+
+pub use gateway::AgentReadGateway;
+pub use mcp::{TraceVaultMcpServer, serve_mcp_io, serve_mcp_stdio};
 
 #[derive(Debug, Error)]
 pub enum GatewayError {

@@ -1,3 +1,7 @@
+pub mod cache;
+pub mod schema;
+pub mod sqlite;
+
 use std::collections::BTreeMap;
 
 use thiserror::Error;
@@ -5,6 +9,9 @@ use tv_spec::{
     ArtifactState, Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, HexDigest64,
     LinkConfidence, RevisionNumber, SafeRelPath, SnapshotId, SpecError, TransitionGuards,
 };
+
+pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
+pub use sqlite::{IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, SqliteIndex};
 
 #[derive(Debug, Error)]
 pub enum IndexError {

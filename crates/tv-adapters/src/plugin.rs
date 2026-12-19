@@ -1,0 +1,361 @@
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use serde::Deserialize;
+use tv_spec::{Actor, EventType, SafeFilename};
+
+use crate::codex::normalize_repo_id;
+use crate::hash::{safe_id_part, sha256_digest};
+use crate::{
+    AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
+    SourceSession,
+};
+
+const PLUGIN_PREFIX: &str = "tracevault-adapter-";
+const MAX_PLUGIN_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PLUGIN_STDERR_BYTES: u64 = 64 * 1024;
+const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn is_valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginAdapter {
+    name: String,
+    binary: PathBuf,
+    timeout: Duration,
+}
+
+impl PluginAdapter {
+    pub fn new(name: impl Into<String>, binary: PathBuf) -> Result<Self, AdapterError> {
+        let name = name.into();
+        if !is_valid_plugin_name(&name) {
+            return Err(AdapterError::PluginProtocol(format!(
+                "invalid plugin adapter name: {name}"
+            )));
+        }
+        Ok(Self {
+            name,
+            binary,
+            timeout: DEFAULT_PLUGIN_TIMEOUT,
+        })
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn run_plugin(&self, args: &[&str]) -> Result<Vec<u8>, AdapterError> {
+        let mut child = Command::new(&self.binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| AdapterError::PluginProtocol(format!("spawn plugin failed: {e}")))?;
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AdapterError::PluginProtocol(
+                "plugin stdout unavailable".to_owned(),
+            ));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AdapterError::PluginProtocol(
+                "plugin stderr unavailable".to_owned(),
+            ));
+        };
+
+        let out_handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take(MAX_PLUGIN_STDOUT_BYTES + 1);
+            limited
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read stdout: {e}"))?;
+            Ok(buf)
+        });
+        let err_handle = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            let _ = stderr.take(MAX_PLUGIN_STDERR_BYTES).read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(out_handle);
+                        drop(err_handle);
+                        return Err(AdapterError::PluginProtocol(format!(
+                            "plugin {} timed out after {}s",
+                            self.name,
+                            self.timeout.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(out_handle);
+                    drop(err_handle);
+                    return Err(AdapterError::PluginProtocol(format!(
+                        "wait plugin failed: {e}"
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = out_handle
+            .join()
+            .map_err(|_| AdapterError::PluginProtocol("stdout reader thread panicked".to_owned()))?
+            .map_err(AdapterError::PluginProtocol)?;
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+
+        if (stdout_bytes.len() as u64) > MAX_PLUGIN_STDOUT_BYTES {
+            return Err(AdapterError::PluginProtocol(
+                "plugin stdout exceeded 32 MiB cap".to_owned(),
+            ));
+        }
+        if !status.success() {
+            let err_summary = String::from_utf8_lossy(&stderr_bytes);
+            return Err(AdapterError::PluginProtocol(format!(
+                "plugin {} exited with {}: {}",
+                self.name,
+                status,
+                err_summary.trim()
+            )));
+        }
+        Ok(stdout_bytes)
+    }
+}
+
+#[must_use]
+pub fn discover_plugin_adapters() -> Vec<PluginAdapter> {
+    let Some(path_var) = env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut adapters = Vec::new();
+    for dir in env::split_paths(&path_var) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(name) = fname.strip_prefix(PLUGIN_PREFIX).map(str::to_owned) else {
+                continue;
+            };
+            if !is_valid_plugin_name(&name) || seen.iter().any(|s| s == &name) {
+                continue;
+            }
+            if !is_executable_file(&path) {
+                continue;
+            }
+            if let Ok(adapter) = PluginAdapter::new(name.clone(), path) {
+                seen.push(name);
+                adapters.push(adapter);
+            }
+        }
+    }
+    adapters.sort_by(|a, b| a.name.cmp(&b.name));
+    adapters
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginDiscoverItem {
+    native_id: String,
+    title: String,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginEventItem {
+    span_id: String,
+    #[serde(default)]
+    parent_span_id: Option<String>,
+    ts: String,
+    actor: Actor,
+    #[serde(rename = "type")]
+    event_type: EventType,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    tokens: Option<u64>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    content: String,
+    #[serde(default)]
+    reasoning: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginSessionPayload {
+    native_id: String,
+    title: String,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    base_commit: Option<String>,
+    #[serde(default)]
+    final_commit: Option<String>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    source_path: Option<PathBuf>,
+    events: Vec<PluginEventItem>,
+}
+
+impl SourceAdapter for PluginAdapter {
+    fn source_name(&self) -> &str {
+        &self.name
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        let out = self.run_plugin(&["discover"])?;
+        let text = String::from_utf8(out)
+            .map_err(|e| AdapterError::PluginProtocol(format!("non-utf8 stdout: {e}")))?;
+        let mut sessions = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let item: PluginDiscoverItem = serde_json::from_str(line)
+                .map_err(|e| AdapterError::PluginProtocol(format!("bad discover line: {e}")))?;
+            sessions.push(DiscoveredSession {
+                source: self.name.clone(),
+                native_id: item.native_id,
+                title: item.title,
+                cwd: item.cwd,
+                updated_at: item.updated_at,
+            });
+        }
+        Ok(sessions)
+    }
+
+    fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        if native_id.is_empty() || native_id.starts_with('-') || native_id.contains('\0') {
+            return Err(AdapterError::PluginProtocol(format!(
+                "invalid plugin native_id: {native_id}"
+            )));
+        }
+        let out = self.run_plugin(&["load", native_id])?;
+        let raw_bytes = Bytes::from(out);
+        let payload: PluginSessionPayload = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| AdapterError::PluginProtocol(format!("bad load json: {e}")))?;
+        if payload.native_id != native_id {
+            return Err(AdapterError::PluginProtocol(format!(
+                "plugin returned mismatched native_id: expected {native_id}, got {}",
+                payload.native_id
+            )));
+        }
+
+        let events: Vec<RawAdapterEvent> = payload
+            .events
+            .into_iter()
+            .map(|e| RawAdapterEvent {
+                span_id: e.span_id,
+                parent_span_id: e.parent_span_id,
+                ts: e.ts,
+                source: self.name.clone(),
+                actor: e.actor,
+                event_type: e.event_type,
+                tool_name: e.tool_name,
+                exit_code: e.exit_code,
+                tokens: e.tokens,
+                duration_ms: e.duration_ms,
+                raw_content: e.content,
+                reasoning: e.reasoning,
+            })
+            .collect();
+        let first_user_text = events
+            .iter()
+            .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
+            .map_or_else(String::new, |e| e.raw_content.clone());
+        let raw_sha256 = sha256_digest(&raw_bytes)?;
+        let raw_filename = SafeFilename::parse(format!(
+            "{}_{}.json",
+            self.name,
+            safe_id_part(&payload.native_id)
+        ))?;
+
+        Ok(SourceSession {
+            source: self.name.clone(),
+            native_id: payload.native_id.clone(),
+            title: payload.title,
+            cwd: payload.cwd,
+            repo_id: normalize_repo_id(payload.repo_id.as_deref()),
+            branch: payload.branch,
+            base_commit: payload.base_commit,
+            final_commit: payload.final_commit,
+            created_at: payload.created_at,
+            updated_at: payload.updated_at,
+            models: payload.models,
+            linked_native_ids: Vec::new(),
+            first_user_text,
+            outcome: payload.outcome.unwrap_or_else(|| "success".to_owned()),
+            raw_artifact: RawArtifactPayload {
+                artifact_id: format!("{}:{}", self.name, payload.native_id),
+                source: self.name.clone(),
+                storage_kind: "plugin_export".to_owned(),
+                source_path: payload.source_path.unwrap_or_else(|| self.binary.clone()),
+                raw_filename,
+                raw_bytes,
+                raw_sha256,
+            },
+            events,
+        })
+    }
+}

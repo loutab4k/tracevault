@@ -1,3 +1,9 @@
+pub mod backend;
+pub mod cas;
+pub mod crypto;
+#[cfg(feature = "raw-custody")]
+pub mod workflow;
+
 use std::future::Future;
 use std::pin::Pin;
 
@@ -5,6 +11,21 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber, SpecError};
+
+pub use backend::{BackendConfig, OpenDalVault};
+pub use cas::{
+    DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, domain_for_staged_path, object_rel_path,
+    open_sanitized_object, open_sanitized_pack, pack_rel_path, proof_rel_path, ref_rel_path,
+    seal_sanitized_object, seal_sanitized_pack,
+};
+pub use crypto::AgeSanitizedKeyRing;
+
+#[cfg(feature = "raw-custody")]
+pub use cas::{open_raw_object, seal_raw_object};
+#[cfg(feature = "raw-custody")]
+pub use crypto::AgeRawKeyRing;
+#[cfg(feature = "raw-custody")]
+pub use workflow::{UploadVerifyReport, scrub_revision, upload_and_verify_revision};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

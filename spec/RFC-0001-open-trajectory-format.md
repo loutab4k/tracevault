@@ -57,6 +57,9 @@ Each line in `sanitized/events.jsonl` is a JSON object with:
 | `duration_ms` | `u64 \| null` | yes | Elapsed milliseconds if reported by source |
 | `content` | `string` | yes | Redacted payload (or head/tail preview if offloaded; UTF-8/UTF-16 safe) |
 | `blob_ref` | `string \| null` | yes | Lowercase 64-hex digest referencing `sanitized/blobs/<digest>.txt` |
+| `reasoning` | `string \| null` | no | Optional redacted agent reasoning/scratchpad (maps cleanly to ATIF `steps[].reasoning`) |
+
+OTF serves as TraceVault's lossless archive format and maps cleanly onto **ATIF** (`harbor-framework/harbor` `trajectory.json`) and OpenTelemetry GenAI (`gen_ai.*`) during export (`tv-export`).
 
 ## 5. Data Rights, Sensitivity, and Monotonic Ratcheting
 

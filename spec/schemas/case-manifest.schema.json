@@ -3,26 +3,39 @@
   "title": "CaseManifest",
   "type": "object",
   "properties": {
-    "artifacts": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/ManifestArtifactEntry"
-      }
+    "schema_version": {
+      "type": "string"
     },
     "case_id": {
       "$ref": "#/$defs/CaseId"
     },
+    "revision": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 1
+    },
     "data_rights": {
       "$ref": "#/$defs/DataRights"
     },
-    "files_blake3": {
-      "type": "object",
-      "additionalProperties": false,
-      "default": {},
-      "patternProperties": {
-        "^(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.[^/\\\\\\x00]+))(?:/(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.[^/\\\\\\x00]+)))*$": {
-          "$ref": "#/$defs/Blake3Digest"
-        }
+    "sensitivity": {
+      "$ref": "#/$defs/Sensitivity"
+    },
+    "link_confidence": {
+      "$ref": "#/$defs/LinkConfidence"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectMetadata"
+    },
+    "provenance": {
+      "$ref": "#/$defs/ProvenanceMetadata"
+    },
+    "signals": {
+      "$ref": "#/$defs/CaseSignals"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ManifestArtifactEntry"
       }
     },
     "files_sha256": {
@@ -34,28 +47,15 @@
         }
       }
     },
-    "link_confidence": {
-      "$ref": "#/$defs/LinkConfidence"
-    },
-    "project": {
-      "$ref": "#/$defs/ProjectMetadata"
-    },
-    "provenance": {
-      "$ref": "#/$defs/ProvenanceMetadata"
-    },
-    "revision": {
-      "type": "integer",
-      "format": "uint32",
-      "minimum": 1
-    },
-    "schema_version": {
-      "type": "string"
-    },
-    "sensitivity": {
-      "$ref": "#/$defs/Sensitivity"
-    },
-    "signals": {
-      "$ref": "#/$defs/CaseSignals"
+    "files_blake3": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.[^/\\\\\\x00]+))(?:/(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.[^/\\\\\\x00]+)))*$": {
+          "$ref": "#/$defs/Blake3Digest"
+        }
+      },
+      "default": {}
     }
   },
   "required": [
@@ -72,46 +72,11 @@
     "files_sha256"
   ],
   "$defs": {
-    "Blake3Digest": {
-      "type": "string",
-      "maxLength": 64,
-      "minLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
-    },
     "CaseId": {
       "type": "string",
-      "maxLength": 128,
       "minLength": 3,
+      "maxLength": 128,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
-    },
-    "CaseSignals": {
-      "type": "object",
-      "properties": {
-        "benchmark_candidate": {
-          "type": "boolean"
-        },
-        "human_corrections": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "outcome": {
-          "type": "string"
-        },
-        "tests_passed": {
-          "type": "boolean"
-        },
-        "verification_ran": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "outcome",
-        "verification_ran",
-        "tests_passed",
-        "human_corrections",
-        "benchmark_candidate"
-      ]
     },
     "DataRights": {
       "type": "string",
@@ -121,11 +86,12 @@
         "client_nda"
       ]
     },
-    "HexDigest64": {
+    "Sensitivity": {
       "type": "string",
-      "maxLength": 64,
-      "minLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "enum": [
+        "normal",
+        "secret"
+      ]
     },
     "LinkConfidence": {
       "type": "string",
@@ -134,49 +100,10 @@
         "heuristic"
       ]
     },
-    "ManifestArtifactEntry": {
-      "type": "object",
-      "properties": {
-        "artifact_id": {
-          "type": "string"
-        },
-        "raw_sha256": {
-          "$ref": "#/$defs/HexDigest64"
-        },
-        "size_bytes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "source": {
-          "type": "string"
-        },
-        "source_path": {
-          "type": "string"
-        },
-        "storage_kind": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "artifact_id",
-        "source",
-        "storage_kind",
-        "source_path",
-        "raw_sha256",
-        "size_bytes"
-      ]
-    },
     "ProjectMetadata": {
       "type": "object",
       "properties": {
-        "base_commit": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "branch": {
+        "repo_id": {
           "type": [
             "string",
             "null"
@@ -188,13 +115,19 @@
             "null"
           ]
         },
-        "final_commit": {
+        "branch": {
           "type": [
             "string",
             "null"
           ]
         },
-        "repo_id": {
+        "base_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "final_commit": {
           "type": [
             "string",
             "null"
@@ -211,18 +144,6 @@
             "type": "string"
           }
         },
-        "dotfiles_sha": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "home_rules_sha": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "models": {
           "type": [
             "array",
@@ -231,18 +152,97 @@
           "items": {
             "type": "string"
           }
+        },
+        "home_rules_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dotfiles_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "clients"
       ]
     },
-    "Sensitivity": {
-      "type": "string",
-      "enum": [
-        "normal",
-        "secret"
+    "CaseSignals": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string"
+        },
+        "verification_ran": {
+          "type": "boolean"
+        },
+        "tests_passed": {
+          "type": "boolean"
+        },
+        "human_corrections": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "benchmark_candidate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "outcome",
+        "verification_ran",
+        "tests_passed",
+        "human_corrections",
+        "benchmark_candidate"
       ]
+    },
+    "ManifestArtifactEntry": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "storage_kind": {
+          "type": "string"
+        },
+        "source_path": {
+          "type": "string"
+        },
+        "raw_sha256": {
+          "$ref": "#/$defs/HexDigest64"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "artifact_id",
+        "source",
+        "storage_kind",
+        "source_path",
+        "raw_sha256",
+        "size_bytes"
+      ]
+    },
+    "HexDigest64": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Blake3Digest": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
     }
   }
 }

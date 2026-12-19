@@ -22,12 +22,12 @@ Every vault maintains two independent key domains:
 
 ### Key Invariants
 1. `tv-gateway` and `tracevaultd` receive **only** `SanitizedKeyRing` (never `RawKeyRing`). Attempting to decrypt a `raw` object fails cryptographically.
-2. Secret material (`rclone.conf`, Keychain passwords, `age` private identities) is **never** logged, printed to `stdout`/`stderr`, serialized into `manifest.json`, or exposed to agent tools.
+2. Secret material (`rclone.conf`, Keychain passwords, `age` private identities) is wrapped in `secrecy` (`ZeroizeOnDrop`), **never** logged, printed to `stdout`/`stderr`, serialized into `manifest.json`, or exposed to agent tools.
 3. Local cache (`~/.local/share/tracevault/cache/` or `~/.local/share/case-vault/cache/`) stores only `sanitized/` and `distilled/` plaintext with `0700` directories and `0600` files, rejecting symlinks component-wise.
 
 ## 3. Content-Addressed Storage (CAS) Layout
 
-Every backend (local filesystem/ZFS, SFTP, S3/R2/B2/MinIO/Garage, WebDAV, Google Drive) exposes the same key-value namespace via `opendal::Operator` wrapped with `RetryLayer`:
+Every backend (local filesystem/ZFS, SFTP, S3/R2/B2/MinIO/Garage, WebDAV, Google Drive) exposes the same key-value namespace via `opendal::Operator` wrapped with `RetryLayer` and `ConcurrencyLimitLayer`. For high-latency / quota-limited backends (such as Google Drive's ~1,000 req/100s quota), `tv-vault` also supports packed-revision bundles (`packs/<domain>/<case_id>_rev-<N>.tvpack.zst.age`) so a revision uploads in 2–3 HTTP requests while keeping the exact same split-key encryption and BLAKE3 verification invariants:
 
 ```text
 <vault-root>/

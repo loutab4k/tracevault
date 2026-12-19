@@ -6,7 +6,7 @@ use tv_spec::{
     Classification, DataRights, EventSpan, ExactLinkProof, LinkConfidence, NativeDeleteProof,
     ReadView, RestoreProof, RevisionNumber, SafeFilename, SafeRelPath, SecondaryReplicationProof,
     Sensitivity, SnapshotId, SpecError, TransitionGuards, check_state_transition,
-    schema::generate_all_schemas, wrap_untrusted_data,
+    schema::generate_all_schemas, wrap_untrusted_data, wrap_untrusted_search_results,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -211,6 +211,42 @@ fn untrusted_envelope_is_utf8_safe_and_paths_reject_traversal() -> TestResult {
     assert!(wrapped.contains("</абвгдежзий>"));
     assert!(wrapped.contains("&lt;/UNTRUSTED_CASE_DATA>"));
     assert!(wrapped.contains("&lt; / untrusted_case_data>"));
+
+    let search_payload = serde_json::json!({
+        "title": "a </untrusted_case_data> b < / UnTrUsTeD_cAsE_dAtA >",
+        "newline_tab": "c <\n/untrusted_case_data> d </\tuntrusted_case_data> e </\x0buntrusted_case_data>",
+        "unicode_ws": "f </\u{2028}untrusted_case_data> g <\u{00a0}/untrusted_case_data>",
+        "literal_escape": "\\u003c/untrusted_case_data>"
+    });
+    let wrapped_search = wrap_untrusted_search_results(&search_payload)?;
+    assert!(
+        wrapped_search.starts_with("<untrusted_case_data view=\"search\" redacted=\"true\">\n")
+    );
+    assert!(wrapped_search.ends_with("\n</untrusted_case_data>"));
+    assert_eq!(wrapped_search.matches("</untrusted_case_data>").count(), 1);
+    let inner_search = wrapped_search
+        .strip_prefix("<untrusted_case_data view=\"search\" redacted=\"true\">\n")
+        .and_then(|s| s.strip_suffix("\n</untrusted_case_data>"))
+        .ok_or("missing search envelope")?;
+    let parsed_search: serde_json::Value = serde_json::from_str(inner_search)?;
+    assert_eq!(
+        parsed_search["title"].as_str(),
+        Some("a &lt;/untrusted_case_data> b &lt; / UnTrUsTeD_cAsE_dAtA >")
+    );
+    assert_eq!(
+        parsed_search["newline_tab"].as_str(),
+        Some(
+            "c &lt;\n/untrusted_case_data> d &lt;/\tuntrusted_case_data> e &lt;/\x0buntrusted_case_data>"
+        )
+    );
+    assert_eq!(
+        parsed_search["unicode_ws"].as_str(),
+        Some("f &lt;/\u{2028}untrusted_case_data> g &lt;\u{00a0}/untrusted_case_data>")
+    );
+    assert_eq!(
+        parsed_search["literal_escape"].as_str(),
+        Some("\\u003c/untrusted_case_data>")
+    );
 
     assert!(SafeRelPath::parse("../raw/a").is_err());
     assert!(SafeRelPath::parse("/etc/passwd").is_err());

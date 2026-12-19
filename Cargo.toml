@@ -16,21 +16,42 @@ members = [
 [workspace.package]
 version = "0.2.0-dev"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/loutab4k/tracevault"
 
 [workspace.dependencies]
+age = "0.13"
+aho-corasick = "1"
+blake3 = "1"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+opendal = { version = "0.60", features = ["services-fs", "services-memory", "services-s3", "services-sftp", "services-webdav", "services-gdrive"] }
+proptest = "1"
+ratatui = "0.30"
+regex = "1"
+rmcp = { version = "3.16", features = ["server", "transport-io"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup", "modern_sqlite"] }
 schemars = "1"
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-std", "io-util", "sync", "time", "process"] }
 toml = "1"
+url = "2"
+zstd = "0.14"
 
 tv-spec = { path = "crates/tv-spec" }
+tv-redact = { path = "crates/tv-redact" }
+tv-adapters = { path = "crates/tv-adapters" }
 tv-vault = { path = "crates/tv-vault" }
 tv-index = { path = "crates/tv-index" }
+tv-gateway = { path = "crates/tv-gateway" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

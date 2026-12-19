@@ -3,8 +3,66 @@
   "title": "EventSpan",
   "type": "object",
   "properties": {
+    "case_id": {
+      "$ref": "#/$defs/CaseId"
+    },
+    "seq": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 1
+    },
+    "span_id": {
+      "type": "string"
+    },
+    "parent_span_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ts": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
     "actor": {
       "$ref": "#/$defs/Actor"
+    },
+    "type": {
+      "$ref": "#/$defs/EventType"
+    },
+    "tool_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int32"
+    },
+    "tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "duration_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "content": {
+      "type": "string"
     },
     "blob_ref": {
       "anyOf": [
@@ -16,82 +74,36 @@
         }
       ]
     },
-    "case_id": {
-      "$ref": "#/$defs/CaseId"
-    },
-    "content": {
-      "type": "string"
-    },
-    "duration_ms": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "uint64",
-      "minimum": 0
-    },
-    "exit_code": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "int32"
-    },
-    "parent_span_id": {
+    "reasoning": {
       "type": [
         "string",
         "null"
       ]
-    },
-    "seq": {
-      "type": "integer",
-      "format": "uint64",
-      "minimum": 1
-    },
-    "source": {
-      "type": "string"
-    },
-    "span_id": {
-      "type": "string"
-    },
-    "tokens": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "uint64",
-      "minimum": 0
-    },
-    "tool_name": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "ts": {
-      "type": "string"
-    },
-    "type": {
-      "$ref": "#/$defs/EventType"
     }
   },
   "required": [
-    "actor",
-    "blob_ref",
     "case_id",
-    "content",
-    "duration_ms",
-    "exit_code",
-    "parent_span_id",
     "seq",
-    "source",
     "span_id",
-    "tokens",
-    "tool_name",
+    "parent_span_id",
     "ts",
-    "type"
+    "source",
+    "actor",
+    "type",
+    "tool_name",
+    "exit_code",
+    "tokens",
+    "duration_ms",
+    "content",
+    "blob_ref"
   ],
   "$defs": {
+    "CaseId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
     "Actor": {
       "type": "string",
       "enum": [
@@ -100,12 +112,6 @@
         "tool",
         "system"
       ]
-    },
-    "CaseId": {
-      "type": "string",
-      "maxLength": 128,
-      "minLength": 3,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
     },
     "EventType": {
       "type": "string",
@@ -119,8 +125,8 @@
     },
     "HexDigest64": {
       "type": "string",
-      "maxLength": 64,
       "minLength": 64,
+      "maxLength": 64,
       "pattern": "^[0-9a-f]{64}$"
     }
   }

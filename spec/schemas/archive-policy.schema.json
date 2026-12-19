@@ -3,9 +3,9 @@
   "title": "ArchivePolicy",
   "type": "object",
   "properties": {
-    "allow_export": {
-      "type": "boolean",
-      "default": false
+    "schema_version": {
+      "type": "string",
+      "default": "0.2"
     },
     "data_rights": {
       "$ref": "#/$defs/DataRights",
@@ -15,23 +15,23 @@
       "$ref": "#/$defs/Sensitivity",
       "default": "normal"
     },
-    "exclude_paths": {
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
+    "allow_export": {
+      "type": "boolean",
+      "default": false
     },
     "redact_extra_patterns": {
       "type": "array",
-      "default": [],
       "items": {
         "type": "string"
-      }
+      },
+      "default": []
     },
-    "schema_version": {
-      "type": "string",
-      "default": "0.2"
+    "exclude_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
     }
   },
   "additionalProperties": false,

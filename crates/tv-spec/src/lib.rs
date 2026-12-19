@@ -23,5 +23,5 @@ pub use trajectory::{
     Actor, BLOB_THRESHOLD_BYTES, CaseCard, CaseManifest, CaseManifestInit, CaseMetrics,
     CaseSignals, EventSpan, EventType, KeyDomain, ManifestArtifactEntry, OTF_SCHEMA_VERSION,
     ProjectMetadata, ProvenanceMetadata, ReadView, neutralize_untrusted_closing_tags,
-    wrap_untrusted_data,
+    wrap_untrusted_data, wrap_untrusted_search_results,
 };

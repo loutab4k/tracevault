@@ -1,7 +1,12 @@
+pub mod engine;
+pub mod entropy;
+
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 use tv_spec::{Classification, Sensitivity};
+
+pub use engine::RedactionEngine;
 
 #[derive(Debug, Error)]
 pub enum RedactionError {
