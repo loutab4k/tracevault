@@ -1,46 +1,40 @@
 # Contributing to TraceVault
 
-**Human contributors only.** Using LLMs and coding agents as development
-tools is completely fine, but only human contributors may appear as commit
-authors, co-authors, reviewers or pull request submitters. Do not add AI or
-LLM `Co-Authored-By:` trailers or bot accounts to commits; you are personally
-responsible for understanding, testing and standing behind every change you
-submit.
+This guide covers contributor policy, Rust coding standards, local verification gates, and release-isolation checks for changes to TraceVault.
 
-Start with the [architecture](docs/architecture.md) and reproduce the behavior
-using the [synthetic session](fixtures/t3-codex-basic/README.md). For a security
-issue, follow the [private reporting process](SECURITY.md) before sharing details.
+> [!IMPORTANT]
+> **Human contributors only.** Using LLMs and coding agents as development tools is completely welcome, but only human contributors may appear as commit authors, co-authors, reviewers, or pull request submitters. Do not add AI or LLM `Co-Authored-By:` trailers or bot accounts to commits — you are personally responsible for understanding, testing, and standing behind every change you submit.
 
-## Development environment
+Before making changes, read the [architecture guide](docs/architecture.md) and reproduce behavior against the [synthetic T3 + Codex fixture](fixtures/t3-codex-basic/README.md). For security bugs, follow the [private reporting process](SECURITY.md#reporting-a-vulnerability) instead of opening a public issue.
 
-Use Rust **1.95 or newer**, Cargo, rustfmt, Clippy and a native linker with a
-C toolchain. The [workspace](Cargo.toml) uses edition 2024 and commits
-[Cargo.lock](Cargo.lock). Run the following checks from the workspace root.
-The shell examples for feature and binary inspection use Bash, `awk`, `nm`
-and `strings`.
+---
 
-Use a fresh `TRACEVAULT_HOME` and synthetic inputs for manual checks.
-Avoid real client databases, identity files, tokens, exports and local
-paths in fixtures, screenshots, logs and pull requests.
+## Prerequisites
+
+- **Rust 1.95 or newer** (Edition 2024), Cargo, `rustfmt`, Clippy, and a native C toolchain / linker.
+- For feature and binary isolation checks on Unix: Bash, `awk`, `nm`, and `strings`.
+- The [workspace manifest](Cargo.toml) commits [`Cargo.lock`](Cargo.lock) — pass `--locked` on checks and builds.
+
+Always test manually against a fresh temporary `TRACEVAULT_HOME` and synthetic inputs. Never commit real transcripts, client databases, key files, bearer tokens, exports, or identifying local paths in fixtures, screenshots, logs, or pull requests.
+
+---
 
 ## Rust conventions
 
-- Keep `unsafe_code = "forbid"`. The workspace warns on missing `Debug`
-  implementations and enables `clippy::pedantic`. CI treats warnings as
-  errors. Preserve the workspace lint configuration.
-- Use no `.unwrap()`, `.expect()`, `panic!` or `dbg!` in Rust code,
-  including tests. Propagate errors and give callers enough context to act
-  without echoing private input.
-- Keep source free of `#[allow]` and `#[expect]` lint suppressions. Fix the
-  cause of the warning. Keep tests deterministic and exercise failure paths.
-- Keep raw key operations gated in `tv-vault`. The only workspace consumer
-  that enables `raw-custody` is `tv-cli`. Use the narrow sanitized reader
-  for agent-facing code.
+| Rule | Expectation |
+| :--- | :--- |
+| **Memory safety** | `unsafe_code = "forbid"` across the entire workspace. |
+| **Strict lints** | Workspace enables `clippy::pedantic` and warns on missing `Debug`; CI runs with `-D warnings`. |
+| **No lint suppressions** | Zero `#[allow(...)]` or `#[expect(...)]` attributes in source or tests — fix the underlying issue instead. |
+| **No panics in code or tests** | No `.unwrap()`, `.expect()`, `panic!`, or `dbg!`. Propagate errors with actionable context and never echo secrets or private input. |
+| **Deterministic tests** | Cover failure paths cleanly without flaky timing assumptions or real user state. |
+| **Raw-custody isolation** | Keep raw key operations behind `tv-vault`'s non-default `raw-custody` feature. Only `tv-cli` enables it; agent-facing crates use `SanitizedVaultReader`. |
+
+---
 
 ## Verify the workspace
 
-These commands mirror the [CI workflow](.github/workflows/ci.yml). The
-second Clippy and test passes exercise `tv-vault` explicitly with raw custody.
+Run the same checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The second Clippy and test passes explicitly exercise `tv-vault` with `raw-custody`:
 
 ```sh
 cargo fmt --all -- --check
@@ -51,22 +45,26 @@ cargo test --locked --workspace
 cargo test --locked -p tv-vault --features raw-custody
 ```
 
-The [schema emitter](crates/tv-spec/src/bin/emit_schemas.rs) compares
-generated JSON with the committed [manifest](spec/schemas/case-manifest.schema.json),
-[card](spec/schemas/case-card.schema.json), [event](spec/schemas/event-span.schema.json)
-and [policy](spec/schemas/archive-policy.schema.json) schemas. For an
-intentional schema change, regenerate them with the command below, review
-the diff and rerun the checks above.
+### Updating JSON Schemas
+
+[`emit-schemas`](crates/tv-spec/src/bin/emit_schemas.rs) verifies that committed schemas match the Rust types in `tv-spec`:
+
+- [`spec/schemas/case-manifest.schema.json`](spec/schemas/case-manifest.schema.json)
+- [`spec/schemas/case-card.schema.json`](spec/schemas/case-card.schema.json)
+- [`spec/schemas/event-span.schema.json`](spec/schemas/event-span.schema.json)
+- [`spec/schemas/archive-policy.schema.json`](spec/schemas/archive-policy.schema.json)
+
+When making an intentional schema change, regenerate them, review the diff, and re-run the full verification suite:
 
 ```sh
 cargo run --locked -p tv-spec --bin emit-schemas
 ```
 
+---
+
 ## Verify release isolation
 
-Inspect each dependency tree in a separate invocation. The explicit feature
-list also exposes features enabled directly on a package. Every command
-must succeed with a nonempty tree and zero `raw-custody` matches.
+Check that none of the four non-raw crates depend on `raw-custody` (every invocation must print a non-empty tree with zero matches):
 
 ```bash
 (
@@ -79,28 +77,24 @@ must succeed with a nonempty tree and zero `raw-custody` matches.
 )
 ```
 
-**Always build `tv-cli` and `tv-daemon` in separate Cargo invocations.**
-A workspace or multi-package release build can unify `tv-vault` features
-and link raw custody into the server. Workspace checks and tests are useful
-for development, but their artifacts are unsuitable for distribution.
+> [!IMPORTANT]
+> **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** A combined workspace or multi-package release build can unify `tv-vault` features and link `raw-custody` into `tracevaultd`. Workspace checks and tests are fine for development, but their build artifacts are unsuitable for distribution. Keep this separation in [`.github/workflows/release.yml`](.github/workflows/release.yml) and any downstream packaging.
 
 ```sh
 cargo build --release --locked -p tv-cli
 cargo build --release --locked -p tv-daemon
 ```
 
-Run the [binary symbol and string checks](SECURITY.md) against the resulting
-`target/release/tracevaultd`. The dependency tree alone cannot establish
-which features were compiled into a particular binary. Keep this separation
-in the [release workflow](.github/workflows/release.yml) and downstream
-packaging.
+Then run the [binary symbol and string checks](SECURITY.md#release-isolation) on `target/release/tracevaultd` — a dependency tree check alone cannot verify what was compiled into a binary artifact.
+
+---
 
 ## Pull request checklist
 
-- [ ] Describe a reproducible input, the expected result and the observed behavior.
-- [ ] Include a focused regression test for behavior changes and mention any platform limits.
-- [ ] Run formatting, both Clippy passes, schema verification and both test passes.
-- [ ] Verify all four dependency trees and inspect the separately built daemon.
-- [ ] Check that fixtures and diagnostics contain only synthetic, non-identifying data.
-- [ ] Update affected documentation, schema files and the [unreleased changelog](CHANGELOG.md).
-- [ ] Call out compatibility, migration, custody or [data rights](docs/privacy-and-data-rights.md) implications.
+- [ ] Describe a reproducible input, expected result, and observed behavior.
+- [ ] Add focused regression tests for behavior changes and note any platform limits.
+- [ ] Pass `rustfmt`, both Clippy passes, `emit-schemas --check`, and both test suites.
+- [ ] Verify all four non-raw dependency trees and inspect the separately built `tracevaultd` binary.
+- [ ] Confirm fixtures, tests, and diagnostics contain only synthetic, non-identifying data (assemble synthetic token patterns with `concat!` so static secret scanners do not trigger false positives).
+- [ ] Update affected docs, JSON schemas, and [`CHANGELOG.md`](CHANGELOG.md).
+- [ ] Call out compatibility, migration, key-custody, or [data-rights](docs/privacy-and-data-rights.md) impacts.

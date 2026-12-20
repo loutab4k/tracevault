@@ -1,31 +1,26 @@
 # Adapter plugin protocol
 
-A plugin is an executable that returns session data on stdout. Implement
-`discover` to enumerate sessions and `load <native_id>` to return one full
-session. The [adapter](../crates/tv-adapters/src/plugin.rs) starts a new
-process for each operation. It runs the executable directly, passes arguments
-without a shell, connects stdin to the null device and captures stdout
-and stderr.
+Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into TraceVault. Read this guide when implementing a plugin adapter or wiring one into `tracevault collect`.
 
-**Only run trusted plugins.** They inherit the caller's environment, working
-directory and operating system permissions. TraceVault provides no process
-sandbox. Keep diagnostics on stderr and avoid printing credentials on either
-stream.
+> [!WARNING]
+> **Only run trusted plugins.** TraceVault provides no process sandbox: plugins inherit the caller's environment, working directory, and operating system permissions. Keep diagnostics on stderr and never print credentials on either stream.
 
-## Finding and selecting a plugin
+The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process per operation directly without a shell, connects stdin to `/dev/null`, and captures stdout and stderr.
 
-Name the executable `tracevault-adapter-<name>`. The name must match
-`^[a-z0-9_-]{1,48}$`. On Unix the target must be a regular file with at
-least one execute bit set. File metadata follows symlinks.
+## Protocol overview
 
-[Discovery](../crates/tv-cli/src/doctor.rs) scans directories in `PATH`
-order, skipping unreadable entries and filenames that cannot be read as
-UTF-8. It keeps the first valid executable per name and sorts the results
-by name. `tracevault doctor` lists `plugin:<name>` without running the
-executable or enumerating its sessions.
+| Subcommand | Purpose | Stdout format | Invoked by |
+| --- | --- | --- | --- |
+| `discover` | Enumerate available sessions | UTF-8 NDJSON (one object per nonblank line) | `SourceAdapter::discover` |
+| `load <native_id>` | Return one complete session | Single UTF-8 JSON object | `tracevault collect` (and `SourceAdapter::load_session`) |
 
-To try an installed `demo` adapter, inspect its two responses and then
-collect the same synthetic session.
+## Discovery and selection
+
+Name the executable `tracevault-adapter-<name>`, where `<name>` matches `^[a-z0-9_-]{1,48}$`. On Unix, the target must be a regular file with at least one execute bit set; file metadata follows symlinks.
+
+[Discovery](../crates/tv-cli/src/doctor.rs) scans directories in `PATH` order, skipping unreadable entries and non-UTF-8 filenames. It keeps the first valid executable per name and sorts the results by name. `tracevault doctor` lists each discovered plugin as `plugin:<name>` without running the executable or enumerating its sessions.
+
+To verify an installed `demo` adapter and collect a synthetic session:
 
 ```sh
 tracevault-adapter-demo discover
@@ -34,33 +29,37 @@ tracevault collect --plugin-bin tracevault-adapter-demo \
   --plugin-name demo --plugin-session p1
 ```
 
-[Collection](../crates/tv-cli/src/commands.rs) requires all three plugin
-flags together and accepts only one source selector per invocation. It
-calls `load` directly. `--plugin-bin` can name a program on `PATH` or give
-an explicit path. The CLI validates `--plugin-name` independently of the
-filename. Use a stable, distinct name and native ID because both contribute
-to the [case ID](../crates/tv-adapters/src/linker.rs).
+[Collection](../crates/tv-cli/src/commands.rs) enforces these rules:
+
+- `--plugin-bin`, `--plugin-name`, and `--plugin-session` are **all three required together**, and only one source selector is allowed per invocation.
+- Collection invokes `load <native_id>` directly (it does not call `discover`).
+- `--plugin-bin` accepts either a program name on `PATH` or an explicit path.
+- `--plugin-name` is validated against `^[a-z0-9_-]{1,48}$` independently of the binary filename.
+
+> [!TIP]
+> Use a stable, distinct `--plugin-name` and `native_id`—both contribute to the [case ID](../crates/tv-adapters/src/linker.rs).
 
 ## `discover`
 
-Return UTF-8 newline-delimited JSON (NDJSON), one object per nonblank line.
-An empty stream means no sessions. A malformed record fails the whole call.
+Write UTF-8 newline-delimited JSON (NDJSON) to stdout, one object per nonblank line. An empty stream means zero sessions; any malformed record fails the entire call.
 
 ```jsonl
 {"native_id":"p1","title":"Check parser output","updated_at":"2026-12-03T08:55:02Z"}
 {"native_id":"p2","title":"Review logging","cwd":null}
 ```
 
-Each object requires the string fields `native_id` and `title`. The
-optional `cwd` is a path string or `null`. Omitted `updated_at` defaults to
-the empty string and must be a string when supplied. Discovery does not
-apply the ID checks used by `load`. Emit only IDs you can load.
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `native_id` | `string` | Yes | Session identifier. `discover` does not apply `load`'s ID checks—emit only IDs that `load` can accept. |
+| `title` | `string` | Yes | Session title. |
+| `cwd` | `string \| null` | No | Working directory path string or `null`. |
+| `updated_at` | `string` | No | Defaults to `""` when omitted; must be a string (not `null`) when supplied. |
 
 ## `load <native_id>`
 
-The adapter passes the ID as one argument. An empty ID, a leading hyphen
-or a NUL byte is rejected before execution. Return one UTF-8 JSON object
-whose `native_id` exactly equals that argument. Pretty printing is allowed.
+The adapter passes `<native_id>` as a single argument and rejects an empty ID, a leading hyphen (`-`), or a NUL byte (`\0`) before spawning the executable.
+
+Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exactly equals that argument:
 
 ```json
 {
@@ -94,73 +93,73 @@ whose `native_id` exactly equals that argument. Pretty printing is allowed.
 
 ### Session fields
 
-- **Required** fields are `native_id` and `title` as strings and `events`
-  as an array of event objects. The decoder accepts an empty array.
-- **Optional, non-null** strings `created_at` and `updated_at` default to
-  `""`. `models` is an array of strings and defaults to `[]`.
-- **Optional, nullable** strings are `cwd`, `repo_id`, `branch`,
-  `base_commit`, `final_commit`, `outcome` and `source_path`. Missing or
-  null `outcome` becomes `"success"`. Missing or null `source_path`
-  becomes the executable path supplied to the adapter.
+| Field | Type | Requirement | Default / behavior |
+| --- | --- | --- | --- |
+| `native_id` | `string` | Required | Must exactly equal the `<native_id>` argument. |
+| `title` | `string` | Required | Session title. |
+| `events` | `array<Event>` | Required | Array of event objects (empty array `[]` is accepted). |
+| `created_at` | `string` | Optional, non-null | Defaults to `""`. |
+| `updated_at` | `string` | Optional, non-null | Defaults to `""`. |
+| `models` | `array<string>` | Optional, non-null | Defaults to `[]`. |
+| `cwd` | `string \| null` | Optional, nullable | Working directory path. |
+| `repo_id` | `string \| null` | Optional, nullable | Remote URL or SCP-style address (normalized below). |
+| `branch` | `string \| null` | Optional, nullable | Git branch name. |
+| `base_commit` | `string \| null` | Optional, nullable | Starting commit hash. |
+| `final_commit` | `string \| null` | Optional, nullable | Ending commit hash. |
+| `outcome` | `string \| null` | Optional, nullable | Missing or `null` becomes `"success"`. |
+| `source_path` | `string \| null` | Optional, nullable | Missing or `null` becomes the executable path supplied to the adapter. |
 
-Use the actual session working directory for `cwd`. It determines where
-TraceVault looks for a [project policy](privacy-and-data-rights.md). Use
-consistent UTC timestamps with the same precision. The plugin decoder
-accepts strings without parsing dates. Event ordering compares timestamp
-strings, and a missing or malformed date prefix in `created_at` gives the
-case ID a `1970-01-01` prefix.
+> [!NOTE]
+> - **Project policy lookup:** Set `cwd` to the session's actual working directory—TraceVault uses it to walk for a [project policy](privacy-and-data-rights.md).
+> - **UTC timestamps:** Emit consistent UTC timestamps with uniform precision. The plugin decoder accepts timestamp strings without parsing dates; event ordering compares timestamp strings directly, and a missing or malformed date prefix in `created_at` gives the case ID a `1970-01-01` prefix.
 
 ### Event fields
 
-Every event requires five strings. `span_id` identifies the span, `ts`
-holds its timestamp and `content` carries its text. The other two use
-[fixed values](../crates/tv-spec/src/trajectory.rs).
+| Field | Type | Requirement | Allowed values / notes |
+| --- | --- | --- | --- |
+| `span_id` | `string` | Required | Span identifier within the session. |
+| `ts` | `string` | Required | Event timestamp string (UTC, uniform precision). |
+| `actor` | `string` | Required | [Fixed enum](../crates/tv-spec/src/trajectory.rs): `user`, `assistant`, `tool`, or `system`. |
+| `type` | `string` | Required | [Fixed enum](../crates/tv-spec/src/trajectory.rs): `message`, `tool_call`, `tool_result`, `error`, or `compaction`. |
+| `content` | `string` | Required | Event text content. |
+| `parent_span_id` | `string \| null` | Optional, nullable | Parent span identifier. |
+| `tool_name` | `string \| null` | Optional, nullable | Invoked tool name. |
+| `exit_code` | `i32 \| null` | Optional, nullable | Signed 32-bit integer. |
+| `tokens` | `u64 \| null` | Optional, nullable | Unsigned 64-bit integer. |
+| `duration_ms` | `u64 \| null` | Optional, nullable | Unsigned 64-bit integer. |
+| `reasoning` | `string \| null` | Optional, nullable | Model reasoning text. |
 
-- **`actor`** accepts `user`, `assistant`, `tool` or `system`.
-- **`type`** accepts `message`, `tool_call`, `tool_result`, `error` or `compaction`.
+The adapter sets `source` from the plugin name. The packager assigns case and sequence information and handles redaction and blob references.
 
-All other event fields are optional and nullable. `parent_span_id`,
-`tool_name` and `reasoning` are strings. `exit_code` is a signed 32-bit
-integer. `tokens` and `duration_ms` are unsigned 64-bit integers. The
-adapter sets the source from the plugin name. The packager assigns case
-and sequence information and handles redaction and blob references.
+## Repository identifiers and raw artifacts
 
-## Repository identifiers and raw bytes
+### `repo_id` normalization
 
-The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id`
-from a remote URL or an SCP-style address. It trims surrounding whitespace
-and discards an empty value or one containing internal whitespace or
-control characters.
+The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a remote URL or an SCP-style address. It trims surrounding whitespace and discards empty values or any value containing internal whitespace or control characters.
 
-- A URL needs a host. The parser removes user information, rejects residual
-  `@` characters and keeps the host and trimmed path without the trailing
-  `.git`. Ports, queries and fragments are omitted. An empty path gives
-  the host alone.
-- `git@example.org:team/parser.git` and `example.org:team/parser.git`
-  both become `example.org/team/parser`, as does the sample URL above.
-  SCP-style hosts use ASCII letters, digits, dots and hyphens. The path
-  must be nonempty and cannot contain whitespace, `@`, `?` or `#`.
-- An unrecognized value, including bare `example.org/team/parser`, yields
-  no repository ID. The session can still load.
+- **URLs** (such as `https://example.org/team/parser.git`) must include a host. The parser strips userinfo, rejects residual `@` characters, drops ports, queries, and fragments, and keeps the host plus trimmed path without a trailing `.git` (an empty path yields the host alone).
+- **SCP-style addresses** (`git@example.org:team/parser.git` and `example.org:team/parser.git`) both normalize to `example.org/team/parser`, matching the URL above. Hosts allow ASCII letters, digits, dots, and hyphens; the path must be nonempty and cannot contain whitespace, `@`, `?`, or `#`.
+- **Unrecognized values** (including bare `example.org/team/parser`) yield no repository ID, and the session still loads.
 
-The typed decoder ignores unknown fields. The **entire original load
-response** remains in the raw artifact, including unknown fields and any
-credentials present before normalization. Its storage kind is
-`plugin_export` and its artifact ID is `<name>:<native_id>`. The staged
-filename uses `<name>_<safe-id>.json`. The [ID sanitizer](../crates/tv-adapters/src/hash.rs)
-keeps ASCII letters, digits, dots, underscores and hyphens, replaces runs
-of other characters with an underscore, trims edge underscores and keeps
-up to 96 characters. An empty result becomes `thread`.
+### Raw artifact retention
+
+> [!IMPORTANT]
+> The typed decoder ignores unknown JSON fields, but TraceVault keeps the **entire original `load` response** in the raw artifact—including unknown fields and any credentials present before normalization.
+
+| Property | Value / rule |
+| --- | --- |
+| **Storage kind** | `plugin_export` |
+| **Artifact ID** | `<name>:<native_id>` |
+| **Staged filename** | `<name>_<safe-id>.json` |
+| **ID sanitizer** | [`safe_id_part`](../crates/tv-adapters/src/hash.rs): keeps ASCII letters, digits, dots, underscores, and hyphens; replaces runs of other characters with `_`; trims leading/trailing `_`; keeps at most 96 characters; falls back to `thread` if empty. |
 
 ## Process limits and failures
 
-- **stdout** has a 32 MiB cap per invocation across the entire response.
-  Exceeding it fails the operation, including for multi-line discovery.
-- **stderr** capture stops at 64 KiB. A nonzero exit fails the operation
-  and can include this trimmed diagnostic text with invalid UTF-8 replaced.
-  Keep diagnostics short and free of private information.
-- **Timeout** defaults to 30 seconds for the direct child. The adapter
-  attempts to kill and wait for that child on timeout. Rust callers can
-  change it with `PluginAdapter::with_timeout`. There is no CLI override.
-  Ensure descendants close inherited pipes. The adapter joins its readers
-  after the direct child exits.
+| Constraint | Limit / default | Behavior |
+| --- | --- | --- |
+| **stdout** | 32 MiB per invocation | Hard cap across the entire response. Exceeding it fails the call, including for multi-line `discover` output. |
+| **stderr** | 64 KiB captured | Capture stops at 64 KiB. A nonzero exit fails the call and may surface the trimmed diagnostic text (with invalid UTF-8 replaced). Keep diagnostics concise and free of private information. |
+| **Timeout** | 30 seconds (default) | Applies to the direct child; on timeout the adapter attempts to kill and wait for it. Rust callers can override via `PluginAdapter::with_timeout`; there is no CLI override. |
+
+> [!NOTE]
+> Ensure any descendant processes spawned by your plugin close inherited pipes. The adapter joins its stdout and stderr reader threads after the direct child exits.
