@@ -1,0 +1,29 @@
+name: Kani
+
+"on":
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/tv-spec/**"
+      - ".github/workflows/kani.yml"
+  pull_request:
+    paths:
+      - "crates/tv-spec/**"
+      - ".github/workflows/kani.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: cargo install --locked kani-verifier
+      - run: cargo kani setup
+      - run: cargo kani -p tv-spec
+      - run: git diff --exit-code -- Cargo.lock
