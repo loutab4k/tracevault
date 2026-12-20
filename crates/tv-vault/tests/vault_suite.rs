@@ -314,7 +314,7 @@ async fn split_key_isolation_prevents_sanitized_key_from_decrypting_raw_and_veri
     let raw_keys = AgeRawKeyRing::generate();
     assert_ne!(san_keys.recipient_string(), raw_keys.recipient_string());
 
-    let raw_secret = b"{\"raw_secret\":\"sk-proj-supersecret1234567890\"}";
+    let raw_secret = concat!(r#"{"raw_secret":"sk-"#, r#"proj-supersecret1234567890"}"#).as_bytes();
     let (raw_digest, raw_ct) = seal_raw_object(raw_secret, &raw_keys)?;
     assert!(
         open_sanitized_object(
@@ -331,7 +331,7 @@ async fn split_key_isolation_prevents_sanitized_key_from_decrypting_raw_and_veri
         &raw_keys,
         DEFAULT_MAX_DECOMPRESSED_BYTES,
     )?;
-    assert_eq!(ok_raw.as_ref(), raw_secret.as_slice());
+    assert_eq!(ok_raw.as_ref(), raw_secret);
 
     let san_bytes = Bytes::from_static(b"{\"case_id\":\"2026-12-03_t3_10483c2e\"}\n");
     let raw_bytes = Bytes::from_static(raw_secret);

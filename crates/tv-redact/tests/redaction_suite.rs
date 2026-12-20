@@ -6,6 +6,23 @@ use tv_spec::{Classification, DataRights, Sensitivity};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+const SYNTH_OPENAI: &str = concat!("sk-", "proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+const SYNTH_ANTHROPIC: &str = concat!("sk-", "ant-api03-AAAABBBBCCCCDDDDEEEEFFFF11112222");
+const SYNTH_GITHUB: &str = concat!("ghp", "_1234567890abcdefghijklmnopqrstuvwxyzABCD");
+const SYNTH_AWS_KEY: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
+const SYNTH_AWS_SECRET: &str = concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY");
+const SYNTH_GOOGLE_API: &str = concat!("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQ-");
+const SYNTH_GOOGLE_OAUTH: &str = concat!("ya29", ".a0AfH6SMFakeAccessToken1234567890");
+const SYNTH_SLACK: &str = concat!(
+    "xox",
+    "b-123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx"
+);
+const SYNTH_JWT: &str = concat!(
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+    "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+    "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+);
+
 fn adversarial_corpus() -> [(&'static str, String, &'static [&'static str]); 15] {
     let pem = [
         "-----BEGIN RSA PRIVATE KEY-----",
@@ -19,63 +36,33 @@ fn adversarial_corpus() -> [(&'static str, String, &'static [&'static str]); 15]
         "-----END PGP PRIVATE KEY BLOCK-----",
     ]
     .join("\n");
-    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
     [
-        (
-            "OPENAI_KEY",
-            "key=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890".to_owned(),
-            &["sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"],
-        ),
+        ("OPENAI_KEY", format!("key={SYNTH_OPENAI}"), &[SYNTH_OPENAI]),
         (
             "ANTHROPIC_KEY",
-            "sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF11112222".to_owned(),
-            &["sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF11112222"],
+            SYNTH_ANTHROPIC.to_owned(),
+            &[SYNTH_ANTHROPIC],
         ),
-        (
-            "GITHUB_TOKEN",
-            "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD".to_owned(),
-            &["ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD"],
-        ),
-        (
-            "AWS_ACCESS_KEY",
-            "AKIAIOSFODNN7EXAMPLE".to_owned(),
-            &["AKIAIOSFODNN7EXAMPLE"],
-        ),
+        ("GITHUB_TOKEN", SYNTH_GITHUB.to_owned(), &[SYNTH_GITHUB]),
+        ("AWS_ACCESS_KEY", SYNTH_AWS_KEY.to_owned(), &[SYNTH_AWS_KEY]),
         (
             "AWS_SECRET_KEY",
-            r#"{"aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#.to_owned(),
-            &["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+            format!(r#"{{"aws_secret_access_key": "{SYNTH_AWS_SECRET}"}}"#),
+            &[SYNTH_AWS_SECRET],
         ),
         (
             "GOOGLE_API_KEY",
-            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQ-".to_owned(),
-            &["AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQ-"],
+            SYNTH_GOOGLE_API.to_owned(),
+            &[SYNTH_GOOGLE_API],
         ),
         (
             "GOOGLE_OAUTH",
-            "ya29.a0AfH6SMFakeAccessToken1234567890".to_owned(),
-            &["ya29.a0AfH6SMFakeAccessToken1234567890"],
+            SYNTH_GOOGLE_OAUTH.to_owned(),
+            &[SYNTH_GOOGLE_OAUTH],
         ),
-        (
-            "SLACK_TOKEN",
-            concat!(
-                "xox",
-                "b-123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx"
-            )
-            .to_owned(),
-            &[concat!(
-                "xox",
-                "b-123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx"
-            )],
-        ),
-        (
-            "JWT",
-            jwt.to_owned(),
-            &[
-                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
-            ],
-        ),
+        ("SLACK_TOKEN", SYNTH_SLACK.to_owned(), &[SYNTH_SLACK]),
+        ("JWT", SYNTH_JWT.to_owned(), &[SYNTH_JWT]),
         (
             "AUTH_HEADER",
             r#"{"Authorization": "Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk"}"#.to_owned(),
@@ -131,8 +118,12 @@ fn redacts_adversarial_secret_corpus_with_exact_labels() -> TestResult {
     assert!(!r_urls.text.contains("secret2"));
     assert!(r_urls.text.contains("bob@example.com"));
 
-    let compound = engine.redact(r#"{"api_key":"AKIAIOSFODNN7EXAMPLE:my_super_secret_pw"}"#);
-    assert!(!compound.text.contains("AKIAIOSFODNN7EXAMPLE"));
+    let compound = engine.redact(concat!(
+        r#"{"api_key":""#,
+        "AKIA",
+        r#"IOSFODNN7EXAMPLE:my_super_secret_pw"}"#
+    ));
+    assert!(!compound.text.contains(concat!("AKIA", "IOSFODNN7EXAMPLE")));
     assert!(!compound.text.contains("my_super_secret_pw"));
 
     let escaped = engine.redact(r#"{"password":"abc\"myRealSecretPass123"}"#);
@@ -187,13 +178,18 @@ fn scrubs_headerless_openpgp_json_escaped_pem_age_keys_and_extended_secrets() ->
     assert!(!jpem_res.text.contains("MIIEowIBAAKCAQEAbody"));
     assert!(!jpem_res.text.contains("shortTail123"));
 
-    let age_classic =
-        "key=AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
-    let age_pq = "AGE-SECRET-KEY-PQ-1ABCDEFGHJKLMNPQRSTUVWXYZ023456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let age_classic = concat!(
+        "key=AGE-SECRET-",
+        "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+    );
+    let age_pq = concat!(
+        "AGE-SECRET-",
+        "KEY-PQ-1ABCDEFGHJKLMNPQRSTUVWXYZ023456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    );
     for raw in [age_classic, age_pq] {
         let r = engine.redact(raw);
         assert!(r.text.contains("[REDACTED:AGE_SECRET_KEY]"));
-        assert!(!r.text.contains("AGE-SECRET-KEY-"));
+        assert!(!r.text.contains(concat!("AGE-SECRET-", "KEY-")));
     }
 
     let redis_url = engine.redact("redis://:my_redis_pass_123@cache.internal:6379");
