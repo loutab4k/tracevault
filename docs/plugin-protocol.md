@@ -1,40 +1,43 @@
 # Adapter plugin protocol
 
-Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into TraceVault. Read this guide when implementing a plugin adapter or wiring one into `tracevault collect`.
+Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into TraceVault. Read this guide when implementing a plugin adapter or wiring one into `tracevault discover`, `tracevault sync`, or `tracevault collect`.
 
 > [!WARNING]
-> **Only run trusted plugins.** TraceVault provides no process sandbox: plugins inherit the caller's environment, working directory, and operating system permissions. Keep diagnostics on stderr and never print credentials on either stream.
+> **Only run trusted plugins.** TraceVault provides no OS process sandbox yet (planned post-v0.2 in the [roadmap](roadmap.md)): plugins inherit the caller's environment, working directory, and operating system permissions. Keep diagnostics on stderr and never print credentials on either stream.
 
-The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process per operation directly without a shell, connects stdin to `/dev/null`, and captures stdout and stderr.
+The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process per operation directly without a shell, connects stdin to `/dev/null`, and captures stdout and stderr. For a complete working reference, inspect the shipped sample plugin [`examples/plugins/tracevault-adapter-sample`](../examples/plugins/tracevault-adapter-sample).
 
 ## Protocol overview
 
 | Subcommand | Purpose | Stdout format | Invoked by |
 | --- | --- | --- | --- |
-| `discover` | Enumerate available sessions | UTF-8 NDJSON (one object per nonblank line) | `SourceAdapter::discover` |
-| `load <native_id>` | Return one complete session | Single UTF-8 JSON object | `tracevault collect` (and `SourceAdapter::load_session`) |
+| `discover` | Enumerate available sessions | UTF-8 NDJSON (one object per nonblank line) | `tracevault discover`, `tracevault sync`, and `SourceAdapter::discover` |
+| `load <native_id>` | Return one complete session | Single UTF-8 JSON object | `tracevault collect`, `tracevault sync`, and `SourceAdapter::load_session` |
 
 ## Discovery and selection
 
-Name the executable `tracevault-adapter-<name>`, where `<name>` matches `^[a-z0-9_-]{1,48}$`. On Unix, the target must be a regular file with at least one execute bit set; file metadata follows symlinks.
+Name the executable `tracevault-adapter-<name>`, where `<name>` matches `^[a-z0-9_-]{1,48}$` and is not one of the reserved built-in adapter names (`t3`, `codex`, `claude`, `opencode`). On Unix, the target must be a regular file with at least one execute bit set; file metadata follows symlinks.
 
-[Discovery](../crates/tv-cli/src/doctor.rs) scans directories in `PATH` order, skipping unreadable entries and non-UTF-8 filenames. It keeps the first valid executable per name and sorts the results by name. `tracevault doctor` lists each discovered plugin as `plugin:<name>` without running the executable or enumerating its sessions.
-
-To verify an installed `demo` adapter and collect a synthetic session:
+- **PATH auto-discovery:** [`discover_plugin_adapters`](../crates/tv-adapters/src/plugin.rs) scans directories in `PATH` order, skipping unreadable entries and non-UTF-8 filenames, keeping the first valid executable per name, and sorting results by name.
+- **Health check (`tracevault doctor`):** [Doctor](../crates/tv-cli/src/doctor.rs) lists each discovered plugin as `plugin:<name>` without executing it or enumerating its sessions.
+- **Batch discovery & sync:** [`tracevault discover`](../crates/tv-cli/src/commands/discover_cmd.rs) and [`tracevault sync`](../crates/tv-cli/src/commands/sync_cmd.rs) automatically discover non-reserved `tracevault-adapter-*` executables on `PATH` (pass `--source plugin` to target plugins alone). `discover` runs `<plugin> discover`, while `sync` discovers and loads new or updated sessions via `<plugin> load <native_id>`.
+- **Single-session collection:** Try the shipped sample plugin directly or place it on `PATH`:
 
 ```sh
-tracevault-adapter-demo discover
-tracevault-adapter-demo load p1
-tracevault collect --plugin-bin tracevault-adapter-demo \
-  --plugin-name demo --plugin-session p1
+examples/plugins/tracevault-adapter-sample discover
+examples/plugins/tracevault-adapter-sample load sample-001
+tracevault collect \
+  --plugin-bin examples/plugins/tracevault-adapter-sample \
+  --plugin-name sample \
+  --plugin-session sample-001
 ```
 
-[Collection](../crates/tv-cli/src/commands.rs) enforces these rules:
+[Collection](../crates/tv-cli/src/commands/collect_cmd.rs) enforces these rules:
 
 - `--plugin-bin`, `--plugin-name`, and `--plugin-session` are **all three required together**, and only one source selector is allowed per invocation.
 - Collection invokes `load <native_id>` directly (it does not call `discover`).
 - `--plugin-bin` accepts either a program name on `PATH` or an explicit path.
-- `--plugin-name` is validated against `^[a-z0-9_-]{1,48}$` independently of the binary filename.
+- `--plugin-name` is validated against `^[a-z0-9_-]{1,48}$` independently of the binary filename and cannot reuse a reserved built-in name (`t3`, `codex`, `claude`, `opencode`).
 
 > [!TIP]
 > Use a stable, distinct `--plugin-name` and `native_id`—both contribute to the [case ID](../crates/tv-adapters/src/linker.rs).
@@ -110,8 +113,8 @@ Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exact
 | `source_path` | `string \| null` | Optional, nullable | Missing or `null` becomes the executable path supplied to the adapter. |
 
 > [!NOTE]
-> - **Project policy lookup:** Set `cwd` to the session's actual working directory—TraceVault uses it to walk for a [project policy](privacy-and-data-rights.md).
-> - **UTC timestamps:** Emit consistent UTC timestamps with uniform precision. The plugin decoder accepts timestamp strings without parsing dates; event ordering compares timestamp strings directly, and a missing or malformed date prefix in `created_at` gives the case ID a `1970-01-01` prefix.
+> - **Project policy lookup:** Set `cwd` to the session's actual working directory—TraceVault uses it to walk for a [project policy](privacy-and-data-rights.md) and enforce `exclude_paths`.
+> - **UTC timestamps:** Emit consistent RFC 3339 UTC timestamps with uniform precision. The plugin decoder accepts timestamp strings without rejecting unknown layouts; event ordering parses RFC 3339 timestamps into UTC instants (sorting chronologically even across mixed fractional-second precisions or offsets), and a missing or malformed date prefix in `created_at` gives the case ID a `1970-01-01` prefix.
 
 ### Event fields
 
@@ -129,7 +132,7 @@ Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exact
 | `duration_ms` | `u64 \| null` | Optional, nullable | Unsigned 64-bit integer. |
 | `reasoning` | `string \| null` | Optional, nullable | Model reasoning text. |
 
-The adapter sets `source` from the plugin name. The packager assigns case and sequence information and handles redaction and blob references.
+The adapter sets `source` from the plugin name. The packager assigns case and sequence information and handles path exclusions, redaction, and blob references.
 
 ## Repository identifiers and raw artifacts
 
@@ -157,9 +160,9 @@ The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a re
 
 | Constraint | Limit / default | Behavior |
 | --- | --- | --- |
-| **stdout** | 32 MiB per invocation | Hard cap across the entire response. Exceeding it fails the call, including for multi-line `discover` output. |
-| **stderr** | 64 KiB captured | Capture stops at 64 KiB. A nonzero exit fails the call and may surface the trimmed diagnostic text (with invalid UTF-8 replaced). Keep diagnostics concise and free of private information. |
-| **Timeout** | 30 seconds (default) | Applies to the direct child; on timeout the adapter attempts to kill and wait for it. Rust callers can override via `PluginAdapter::with_timeout`; there is no CLI override. |
+| **stdout** | `32 MiB` per invocation | Hard cap across the entire response. Exceeding it terminates the plugin and fails the call, including for multi-line `discover` output. |
+| **stderr** | `64 KiB` captured | Capture stops at `64 KiB`. A nonzero exit fails the call; the CLI replaces raw plugin error text with a generic diagnostic so stderr cannot leak sensitive input. Keep diagnostics concise and free of private information. |
+| **Timeout & process groups** | `30 seconds` (default) | On Unix, each plugin runs in its own process group (`process_group(0)`). Stdout and stderr are received over channels with `recv_timeout` against a single overall deadline, so even a fast-exiting child whose background descendant keeps pipes open cannot hang the adapter. On timeout or error, the adapter sends `SIGKILL` to the entire Unix process group (`kill -KILL -- -<pid>`), kills the direct child, and reaps it. Rust callers can override the deadline via `PluginAdapter::with_timeout`; there is no CLI override. |
 
 > [!NOTE]
-> Ensure any descendant processes spawned by your plugin close inherited pipes. The adapter joins its stdout and stderr reader threads after the direct child exits.
+> Even with process-group cleanup on timeout, well-behaved plugins should still close inherited pipes or avoid leaving detached background descendants so `discover` and `load` finish promptly without waiting for the 30-second deadline.

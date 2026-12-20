@@ -1,13 +1,12 @@
 # Privacy and data rights
 
-This guide explains how TraceVault classifies sessions, enforces `vault_only` boundaries, redacts secrets, and gates dataset exports. Read it before collecting real sessions or configuring repository and vault-home policies.
+This guide explains how TraceVault classifies sessions, enforces path exclusions and `vault_only` boundaries, redacts secrets, and gates dataset exports. Read it before collecting real sessions or configuring repository and vault-home policies.
 
 > [!WARNING]
-> **Understand these three limits before collecting real data:**
+> **Understand these two local storage boundaries before collecting real data:**
 >
-> 1. **Staging retains unredacted data locally.** Redaction protects derived views, and encryption protects CAS payloads — neither removes private data from the source client database or local staging directory.
-> 2. **`exclude_paths` does not filter files yet.** The field is parsed and merged, but the collector does not filter source files with it. Do not rely on it for access control.
-> 3. **Repository `allow_export` is not a lasting export veto.** `tracevault export` reads `<vault_home>/policy.toml`, not source repositories' `.archive-policy.toml`. Set `<vault_home>/policy.toml` explicitly and keep material you cannot archive out of your selected inputs.
+> 1. **Source databases and staging retain unredacted data locally.** Redaction protects derived views, and encryption protects CAS payloads — neither alters native client databases, and `staging/` keeps plaintext copies until you run `tracevault upload-and-verify --purge-staging`, `tracevault sync --upload --purge-staging`, or `tracevault purge-staging`.
+> 2. **Path exclusions target workspaces and tool events, not `raw/` bytes or free-form prose.** When `exclude_paths` matches a linked session's `cwd`, collection is refused outright; when it matches a path inside a tool call/result/error, the sanitized event is replaced with `[REDACTED:EXCLUDED_PATH]` and sensitivity escalates to `secret`, but the encrypted `raw/` artifact still preserves the adapter's source payload.
 
 ## Policy files
 
@@ -22,70 +21,79 @@ redact_extra_patterns = []
 exclude_paths = []
 ```
 
-| Field | Accepted values | Default | Rules & caveats |
+| Field | Accepted values | When omitted | Rules & caveats |
 | --- | --- | --- | --- |
 | `schema_version` | `"0.2"`, `"0.1"` | `"0.2"` | Other versions are rejected. |
-| `data_rights` | `own_open`, `own_private`, `client_nda` | `own_private` | Asserted ownership tier. `client_nda` unconditionally forces `secret`. |
-| `default_sensitivity` | `normal`, `secret` | `normal` | Starting sensitivity before redaction escalation. |
-| `allow_export` | `true`, `false` | `false` | Combining `true` with `client_nda` or `secret` is rejected as invalid. |
-| `redact_extra_patterns` | Array of Rust regex strings | `[]` | Example: `['INTERNAL-[0-9]{6}']`. Masks matching text without auto-escalating sensitivity. |
-| `exclude_paths` | Array of strings | `[]` | Reserved for future path exclusions; **not enforced** during collection. |
+| `data_rights` | `own_open`, `own_private`, `client_nda` | Unset (`None`) | Optional axis: omitting it does **not** inject `own_private` or silently veto `--data-rights own-open`. `client_nda` unconditionally forces `secret`. |
+| `default_sensitivity` | `normal`, `secret` | Unset (`None`) | Optional axis: starting sensitivity before redaction or path-exclusion escalation. |
+| `allow_export` | `true`, `false` | Unset (`None`) | Combining `true` with `client_nda` or `secret` is rejected. In `.archive-policy.toml`, omitting it does not veto export, while explicit `allow_export = false` persists a monotonic export veto on the manifest and index. In `<vault_home>/policy.toml`, omitting it stays **fail-closed** (`false`). |
+| `redact_extra_patterns` | Array of Rust regex strings | `[]` | Example: `['INTERNAL-[0-9]{6}']`. Masks matching text (`[REDACTED:CUSTOM_SECRET]`) without auto-escalating sensitivity. |
+| `exclude_paths` | Array of `globset` glob strings | `[]` | Relative globs match anywhere via `**/`. Refuses collection if a session `cwd` matches; replaces matching tool events with `[REDACTED:EXCLUDED_PATH]` and escalates sensitivity to `secret`. |
 
-The [parser](../crates/tv-spec/src/policy.rs) rejects unknown fields, unsupported schema versions, and blank or NUL-containing array entries. Policy files must be regular files; symlinks at the policy file path are rejected.
+The [parser](../crates/tv-spec/src/policy.rs) rejects unknown fields, unsupported schema versions, and blank or NUL-containing array entries; [`exclusions.rs`](../crates/tv-adapters/src/packager/exclusions.rs) and `tracevault doctor` validate `exclude_paths` glob syntax. Policy files must be regular files; symlinks at the policy file path are rejected.
+
+### How `exclude_paths` is enforced
+
+During staging, [`exclusions.rs`](../crates/tv-adapters/src/packager/exclusions.rs) compiles every glob from both the merged project `.archive-policy.toml` and `<vault_home>/policy.toml` using `globset` (normalizing relative entries with a leading `**/`):
+
+- **Excluded workspace (`cwd`):** Before redacting or staging anything, TraceVault checks every linked session's `cwd`. If any matches an excluded glob, collection aborts with an `ExcludedPath` error and writes nothing.
+- **Excluded tool paths:** For `tool_call`, `tool_result`, and `error` events, TraceVault inspects JSON payloads, shell commands, unified/patch diffs, and `file:` URLs (resolving relative paths against the session `cwd`). Any matching tool event — and any child tool event sharing its `parent_span_id` — has its sanitized content replaced with `[REDACTED:EXCLUDED_PATH]` (clearing `reasoning`) and **escalates the case's sensitivity to `secret`**.
 
 ## Classification resolution and the monotonic ratchet
 
 ```mermaid
 flowchart TD
     cwd["Linked session working directories"] --> walk["Walk up at most 16 dirs (stop after .git)"]
-    walk --> proj["Merge project .archive-policy.toml files (strictest wins)"]
+    walk --> proj["Merge project .archive-policy.toml files (explicit axes only)"]
     home["Vault home policy.toml"] --> combine["Monotonic combination"]
     proj --> combine
-    prev["Existing indexed classification"] --> combine
+    prev["Existing indexed classification + allow_export"] --> combine
     cli["Explicit CLI flags (--data-rights, --sensitivity)"] --> combine
-    combine --> redact["Redaction gate (can raise sensitivity)"]
-    redact --> final["Final classification (client_nda forces secret)"]
+    combine --> gate["exclude_paths + Redaction gate (can raise sensitivity)"]
+    gate --> final["Final classification + persisted allow_export"]
 ```
 
 1. **Project lookup.** [Path resolution](../crates/tv-cli/src/paths.rs) inspects each distinct nonempty working directory recorded in the linked sessions. For each directory, it checks the starting path and walks up at most **16 directories**, stopping after checking the directory containing `.git`. A session with no working directory contributes no project policy.
-2. **Multi-project merge.** [Collection](../crates/tv-cli/src/commands.rs) merges multiple discovered project policies by taking the strictest classification, requiring **all** policies to set `allow_export = true` for the merged flag to be true, and combining `redact_extra_patterns` and `exclude_paths`. The redactor receives patterns from both user and project policies.
-3. **Monotonic combination.** The [packager](../crates/tv-adapters/src/packager.rs) combines the merged project classification, `<vault_home>/policy.toml`, any existing indexed classification, and explicit CLI flags. Values can only move right along each axis:
+2. **Multi-project merge.** [Collection](../crates/tv-cli/src/commands/collect_cmd.rs) merges multiple discovered project policies across their explicit (`Option`) axes: taking the strictest explicit `data_rights` and `default_sensitivity`, taking the minimum explicit `allow_export` (so any explicit `false` vetoes export while omitted fields stay neutral), and unioning `redact_extra_patterns` and `exclude_paths`. The redactor and path-exclusion matcher receive entries from both user and project policies.
+3. **Monotonic combination.** The [packager](../crates/tv-adapters/src/packager.rs) combines explicit axes from project policies, `<vault_home>/policy.toml`, any existing indexed classification/export veto, and explicit CLI flags. Values can only move right along each axis:
 
 ```text
-data_rights:  own_open  <  own_private  <  client_nda
-sensitivity:  normal    <  secret
+data_rights:   own_open  <  own_private  <  client_nda
+sensitivity:   normal    <  secret
+allow_export:  allowed   ->  vetoed (false)
 ```
 
-- **Defaults:** With no policy file and no prior revision, a case defaults to `own_private` and `normal`. In that case, `--data-rights own-open` can set initial ownership.
+- **Optional axes & defaults:** Because `data_rights`, `default_sensitivity`, and `allow_export` are optional in TOML, a `.archive-policy.toml` or `policy.toml` that sets only `redact_extra_patterns` or `exclude_paths` does **not** silently inject `own_private` or veto export. Only when every layer leaves an axis unset does a new case fall back to `own_private` and `normal`.
 - **CLI spelling:** CLI flags use hyphens (`own-open`, `own-private`, `client-nda`), whereas TOML policies use underscores (`own_open`, `own_private`, `client_nda`).
-- **No downgrades:** Once a policy or prior revision applies, the strictest value wins. Neither `--sensitivity normal` nor a later edit to a policy file can downgrade a `secret` case on recollection. `client_nda` always forces `secret`, and redaction can raise sensitivity further.
+- **No downgrades:** Once any policy, prior revision, or escalation applies, the strictest value wins. Neither `--sensitivity normal` nor editing a `.archive-policy.toml` later can downgrade a `secret` case or clear a persisted `allow_export = false` veto on recollection. `client_nda` always forces `secret`, and both unclosed PEM keys and excluded tool paths raise sensitivity to `secret`.
 
 > [!IMPORTANT]
-> **Escalation is retroactive across indexed revisions, but TOML edits alone do nothing.** Recollecting an open case from a project marked `client_nda` escalates **all indexed revisions** of that case to `secret` when the index updates. Editing a `.toml` file alone does not rescan old data, rewrite encrypted CAS bundles, or revoke existing plaintext exports, proposal drafts, or separate index copies.
+> **Escalation is retroactive across indexed revisions, but TOML edits alone do nothing.** Recollecting an open case from a project marked `client_nda` (or `allow_export = false`) updates **all indexed revisions** of that case when SQLite commits. Editing a `.toml` file alone does not rescan old data, rewrite encrypted CAS bundles, or revoke existing plaintext exports, proposal drafts, or separate index copies.
 
 ## Vault-only enforcement
 
-Any case with `client_nda` rights **or** `secret` sensitivity is [`vault_only`](../crates/tv-spec/src/classification.rs). The CLI can still archive, verify, and replicate it, while every read, export, and improvement interface blocks access:
+Any case with `client_nda` rights **or** `secret` sensitivity is [`vault_only`](../crates/tv-spec/src/classification.rs). The CLI can still archive, verify, replicate, and purge staging for it, while every read, export, and improvement interface blocks access:
 
 | Surface | Enforcement behavior | Operational caveat |
 | --- | --- | --- |
-| **SQLite & FTS5** ([`sqlite.rs`](../crates/tv-index/src/sqlite.rs)) | Raises the classification of prior revisions and removes the FTS5 entry in the same transaction; search queries also filter out restricted cases. | SQLite retains metadata and card rows; local `tracevault list` can still display case titles. |
-| **Gateway, TUI & MCP** ([`gateway.rs`](../crates/tv-gateway/src/gateway.rs), [`mcp.rs`](../crates/tv-gateway/src/mcp.rs)) | `AgentReadGateway` checks effective case and revision rights before serving even a cached file. Denied reads trigger a cache purge attempt. Neither `search_cases` nor `read_case` exposes raw artifacts. | Shared across CLI `read`, TUI, stdio MCP, and daemon HTTP MCP. |
-| **Dataset export** ([`exporter.rs`](../crates/tv-export/src/exporter.rs)) | Excludes restricted cases, checks rights before reading, and rechecks eligibility before publishing output. Explicitly selecting a prohibited case fails the export; bulk selection skips ineligible cases. | — |
-| **Improvement** ([`cards.rs`](../crates/tv-improve/src/cards.rs)) | Reads searchable cards and excludes any case that has a restricted revision across clustering, proposal evidence, and holdout evaluation. | Draft files for permitted cases can still disclose case IDs or project details. |
+| **SQLite & FTS5** ([`sqlite/mod.rs`](../crates/tv-index/src/sqlite/mod.rs), [`writer.rs`](../crates/tv-index/src/sqlite/writer.rs)) | On insert or monotonic ratchet to `vault_only`, blanks `title = "[vault_only]"`, `card_json = "{}"`, `error_tags_json = "[]"`, and `sanitized_excerpt = ""`, removes `cases_fts`, `case_fts_map`, and `case_error_tags` rows in the same transaction, and runs `PRAGMA secure_delete = ON` + `PRAGMA wal_checkpoint(TRUNCATE)`. | If an active reader pins the WAL during a ratchet, `pending_purges` retries the truncate checkpoint the next time the writable index opens. |
+| **`tracevault list`** ([`query_cmd.rs`](../crates/tv-cli/src/commands/query_cmd.rs)) | Masks `vault_only` titles as `[vault_only]` and omits `repo_id` by default. | Pass `--include-vault-only` when the owner explicitly wants verified sanitized titles and `repo_id`s (reads directly without populating the read cache). |
+| **Gateway, TUI & MCP** ([`gateway.rs`](../crates/tv-gateway/src/gateway.rs), [`mcp.rs`](../crates/tv-gateway/src/mcp.rs)) | `AgentReadGateway` checks effective case and revision rights before serving even a cached file, and purges the case's cache directory on denial. Neither `search_cases` nor `read_case` exposes raw artifacts. The TUI's GC tab ([`gc.rs`](../crates/tv-cli/src/gc.rs)) uses `visible_gc`, filtering out `vault_only` cases. | Shared across CLI `read`, TUI, stdio MCP, and daemon HTTP MCP. CLI `tracevault gc` still inspects all artifacts for the workstation owner. |
+| **Dataset export** ([`exporter.rs`](../crates/tv-export/src/exporter.rs)) | Excludes `vault_only` and `allow_export = false` cases, checks rights before reading, and rechecks eligibility and digest bindings before publishing output. Explicit `--case-id` fails closed; bulk selection skips ineligible cases. | — |
+| **Improvement** ([`cards.rs`](../crates/tv-improve/src/cards.rs)) | Reads searchable cards through `SearchableCardSource`, excluding any case with a restricted revision across clustering, proposal evidence, and holdout evaluation; supports `--allow-rights` and `--repo` filters. | Draft files for permitted cases can still disclose case IDs or project details. |
 
 > [!WARNING]
-> **Index checks are not a cryptographic wall against key holders.** Anyone holding `keys/sanitized.agekey` and access to the CAS can decrypt sanitized objects directly without going through SQLite. Restrict key distribution and keep any server's `index.sqlite` snapshot up to date before tightening access.
+> **Index checks are not a cryptographic wall against key holders.** Anyone holding `keys/sanitized.agekey` and access to the CAS can decrypt sanitized objects directly without going through SQLite. Restrict key distribution, purge verified plaintext staging with `--purge-staging` / `tracevault purge-staging`, and refresh any server's `index.sqlite` snapshot promptly when tightening access.
 
 ## Redaction gate
 
-The [redaction engine](../crates/tv-redact/src/engine.rs) runs before card distillation across event content, reasoning, titles, repository IDs, and branches. File paths, identifiers, and other metadata can still carry sensitive details, and the `raw/` artifact preserves the adapter's unredacted session export or source file bytes.
+The [redaction engine](../crates/tv-redact/src/engine.rs) runs before card distillation across event content, reasoning, tool names, titles, outcomes, repository IDs, branches, commits, and model names. An ASCII case-insensitive Aho-Corasick [prefilter](../crates/tv-redact/src/prefilter.rs) computes a bitmask of candidate rule groups in one pass so only triggered regexes execute, and clean text is returned via `Cow::Borrowed` without allocating.
 
 | Stage | Mechanism & limits | Replacement & escalation |
 | --- | --- | --- |
-| 1. Built-in rules | Aho-Corasick prefilter selects linear-time patterns covering provider tokens, age identities, JWTs, private keys, `Authorization` headers, credentials in URLs, and secret assignments in JSON or environment variables. Closed PEM private-key blocks enforce a `65,536`-byte body limit. | Masks matched secrets. An unclosed PEM private-key match outputs `[REDACTED:PRIVATE_KEY_UNCLOSED]` and **escalates sensitivity to `secret`**. |
+| 1. Built-in rules | Bitmask-prefiltered linear-time rules covering provider tokens (age secret keys, JWTs, Anthropic, OpenAI, GitHub, AWS access/secret keys, Google API/OAuth, Slack), PEM private keys (`65,536`-byte closed body limit), HTTP secret headers (`Authorization` with `Bearer`/`Basic`/`Token`/`ApiKey`, plus `X-API-Key`, `X-Auth-Token`, `access-token`, `client-secret`), hyphenated CLI flags (`--api-key`, `--token`, `--password`, `--passwd`, `--secret`, `--auth-token`, `--access-token`, `--client-secret`, ignoring `$VAR` references), `curl -u` / `--user` `user:password` values, URL credentials, and JSON / environment secret assignments (including JSON-serialized / escaped tool-call strings). | Masks matched secrets (`[REDACTED:<KIND>]`). An unclosed PEM private-key match outputs `[REDACTED:PRIVATE_KEY_UNCLOSED]` and **escalates sensitivity to `secret`**. |
 | 2. Custom patterns | `redact_extra_patterns` from user and project policies; each Rust regex has a `1 MiB` compiled size limit (invalid patterns fail redactor creation). | Outputs `[REDACTED:CUSTOM_SECRET]`. Does **not** automatically raise sensitivity. |
-| 3. Entropy check ([`entropy.rs`](../crates/tv-redact/src/entropy.rs)) | Evaluates tokens of `>= 32` characters containing uppercase, lowercase, and digits with Shannon entropy `>= 4.4` bits/byte. Exempts hexadecimal values, recognized placeholders, and safe paths. | Masks qualifying high-entropy tokens. |
+| 3. Entropy & 64-hex check ([`entropy.rs`](../crates/tv-redact/src/entropy.rs)) | Evaluates tokens of `>= 32` characters containing uppercase, lowercase, and digits with Shannon entropy `>= 4.4` bits/byte. Also masks **unlabeled 64-character hex secrets** unless preceded by an explicit digest context (`sha256`, `sha-256`, `blake3`, `digest`, `blob_ref`, `commit`, `revision`, `checksum`, `tree`, `parent`, `git rev-parse HEAD`) or inside stored blob/object paths (`blobs/`, `objects/raw/`, `objects/sanitized/`). Exempts `7–40` char git hex SHAs, `[REDACTED:...]` placeholders, and safe Unix paths. | Outputs `[REDACTED:HIGH_ENTROPY]`. |
 | 4. Blob offload ([`blobs.rs`](../crates/tv-adapters/src/blobs.rs)) | Runs on redacted event content exceeding `8,192` UTF-8 bytes. Stores full redacted text separately under `sanitized/blobs/<sha256>.txt`. | Keeps the first `500` and last `500` characters, an offload marker, and a SHA-256 `blob_ref` in the event. |
 
 Built-in rules use bounded scans and linear-time fixed-pattern searches exercised by the [regression suite](../crates/tv-redact/tests/redaction_suite.rs) against adversarial inputs; repeated matches and arbitrary custom regexes carry [different complexity bounds](https://docs.rs/regex/latest/regex/#iterating-over-matches).
@@ -95,16 +103,21 @@ Built-in rules use bounded scans and linear-time fixed-pattern searches exercise
 
 ## Export authorization
 
-The [export command](../crates/tv-cli/src/commands/export_cmd.rs) requires **both** a valid export grant and an explicit rights filter:
+The [export command](../crates/tv-cli/src/commands/export_cmd.rs) enforces **three** independent gates before writing a single byte:
 
 | Gate | Requirement | Behavior |
 | --- | --- | --- |
-| **Export grant** | `<vault_home>/policy.toml` or `--allow-export` | If `<vault_home>/policy.toml` exists, it **must** set `allow_export = true` — `--allow-export` cannot override `false`. If the file is absent, `--allow-export` grants permission for that single invocation. Export does **not** reload `.archive-policy.toml` from source repositories. |
-| **Rights filter** | `--allow-rights` (required) | Accepts `own-open`, `own-private`, or both (repeated or comma-separated). An empty list or any list containing `client-nda` is rejected. Optionally pass `--case-id` (repeatable) to target specific cases. |
+| **Vault-home grant** | `<vault_home>/policy.toml` or `--allow-export` | If `<vault_home>/policy.toml` exists, it **must** explicitly set `allow_export = true` (omitting `allow_export` fails closed and `--allow-export` cannot override it). If `policy.toml` is absent, `--allow-export` grants permission for that invocation. |
+| **Persisted repo veto** | `cases.allow_export` / `revisions.allow_export` | Any case whose `.archive-policy.toml` (or prior revision) set `allow_export = false` is permanently ineligible for export — even when `<vault_home>/policy.toml` sets `allow_export = true`. |
+| **Rights & verification gate** | `--allow-rights` (required) + `RestoredVerified` (or later) | Accepts `own-open`, `own-private`, or both (`client-nda` and empty lists are rejected). Selects each case's `latest_verified_revision` (requiring `verified_at` and state `RestoredVerified` or beyond). Bulk exports skip unverified, vetoed, or restricted cases (`skipped_cases`); explicit `--case-id` exports fail with `UnverifiedRevision`, `CaseNotFound`, or `RightsViolation`. |
 
-- **Verified latest revision only:** Export selects the latest revision of each matching case; complete `upload-and-verify` for that revision first.
+- **Post-write recheck & atomic publish:** The [exporter](../crates/tv-export/src/exporter.rs) streams output to a temporary file in the destination directory, syncs it, re-verifies every exported case's current rights, `allow_export`, and verified revision digests against SQLite, and only then persists the file atomically.
 - **Sanitized inputs only:** The exporter reads only sanitized cards and events. Offloaded blobs remain represented by their head/tail previews and `blob_ref` digests.
-- **Six output [formats](../crates/tv-export/src/formats.rs):** Parquet, ATIF JSON array, and JSONL for SFT, DPO, RLVR, and SWE-bench.
+- **Six output [formats](../crates/tv-export/src/formats.rs):**
+  - **`parquet`** ([`parquet_writer.rs`](../crates/tv-export/src/parquet_writer.rs)): ZSTD-compressed Apache Parquet with bounded row groups (flushed at `4,096` rows or `~8 MiB` per row group).
+  - **`atif`**: Valid JSON array of trajectories, each pinned to exact `schema_version: "ATIF-v1.6"` with per-step `reasoning`.
+  - **`dpo`**: Non-degenerate JSONL preference pairs — cases lacking non-blank `what_worked` (`chosen`) or `dead_ends` (`rejected`) are skipped and counted in `skipped_cases`.
+  - **`sft`**, **`rlvr`**, **`swe-bench`**: JSON Lines tailored for supervised fine-tuning, verifiable-reward RL, and SWE-bench workflows.
 
 > [!WARNING]
 > **Exports are plaintext.** Output files are written unencrypted and can overwrite an existing regular file. Choose a private destination and try the [synthetic example](../README.md) before working with real sessions.
