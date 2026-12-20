@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "tv_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "tracevaultd"
 path = "src/main.rs"
@@ -15,4 +19,23 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+axum.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+opendal.workspace = true
+rmcp = { workspace = true, features = ["transport-streamable-http-server"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tv-gateway.workspace = true
+tv-index.workspace = true
 tv-spec.workspace = true
+tv-vault.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

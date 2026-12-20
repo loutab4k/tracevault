@@ -11,5 +11,17 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tv-index.workspace = true
 tv-spec.workspace = true
+tv-vault.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

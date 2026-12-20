@@ -1,6 +1,7 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -8,9 +9,12 @@ use sha2::{Digest, Sha256};
 use tv_spec::{Blake3Digest, CaseId, HexDigest64, RevisionNumber, SafeRelPath};
 
 use crate::IndexError;
+use crate::directory::{MissingDirectory, ensure_directory_component};
 
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHE_READ_BYTES: u64 = 128 * 1024 * 1024;
+const CACHE_TMP_PREFIX: &str = ".tmp-cache-";
+static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct SecureCache {
@@ -60,7 +64,7 @@ fn ensure_root_0700_non_symlink(root: &Path) -> Result<(), IndexError> {
     set_mode(root, 0o700)
 }
 
-fn ensure_rel_dirs_0700(root: &Path, rel_dir: &Path) -> Result<PathBuf, IndexError> {
+fn ensure_rel_dirs_0700(root: &Path, rel_dir: &Path) -> Result<(), IndexError> {
     let mut cur = root.to_path_buf();
     for comp in rel_dir.components() {
         let Component::Normal(part) = comp else {
@@ -69,34 +73,11 @@ fn ensure_rel_dirs_0700(root: &Path, rel_dir: &Path) -> Result<PathBuf, IndexErr
             ));
         };
         cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(IndexError::Storage(format!(
-                    "refusing symlink in cache path: {}",
-                    cur.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(&cur).map_err(|err| {
-                    IndexError::Storage(format!("create cache subdir failed: {err}"))
-                })?;
-            }
-            Err(e) => {
-                return Err(IndexError::Storage(format!(
-                    "stat cache subdir failed: {e}"
-                )));
-            }
-        }
+        ensure_directory_component(&cur, MissingDirectory::CreatePrivate)
+            .map_err(|e| IndexError::Storage(format!("ensure cache subdir failed: {e}")))?;
         set_mode(&cur, 0o700)?;
     }
-    Ok(cur)
+    Ok(())
 }
 
 fn reject_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, IndexError> {
@@ -172,7 +153,7 @@ fn verify_digests(
     Ok(())
 }
 
-fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
+fn collect_cache_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -185,8 +166,16 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
             continue;
         }
         if meta.is_dir() {
-            collect_cache_files(&path, out);
+            collect_cache_files(root, &path, out);
         } else if meta.is_file() {
+            if dir.parent() == Some(root)
+                && entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(CACHE_TMP_PREFIX.as_bytes())
+            {
+                continue;
+            }
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             out.push((path, meta.len(), mtime));
         }
@@ -301,36 +290,33 @@ impl SecureCache {
         let rel_parent = rel_pb
             .parent()
             .ok_or_else(|| IndexError::Storage("missing cache parent dir".to_owned()))?;
-        let parent = ensure_rel_dirs_0700(&self.root, rel_parent)?;
-        let _ = reject_symlink_components(&self.root, &rel_pb)?;
+        ensure_rel_dirs_0700(&self.root, rel_parent)?;
+        reject_symlink_components(&self.root, &rel_pb)?;
 
         let pid = std::process::id();
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let tmp = parent.join(format!(".tmp-cache-{pid}-{nonce}"));
-
+        let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join(case_id.as_str())
+            .join(format!("{CACHE_TMP_PREFIX}{pid}-{nonce}-{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| IndexError::Storage(format!("create cache tmp: {e}")))?;
-            f.write_all(bytes)
-                .map_err(|e| IndexError::Storage(format!("write cache tmp: {e}")))?;
-            f.sync_all()
-                .map_err(|e| IndexError::Storage(format!("sync cache tmp: {e}")))?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp, bytes)
-                .map_err(|e| IndexError::Storage(format!("write cache tmp: {e}")))?;
-        }
-
-        if let Err(e) = fs::rename(&tmp, &full) {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| IndexError::Storage(format!("create cache tmp: {e}")))?;
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            reject_symlink_components(&self.root, &rel_pb).map_err(std::io::Error::other)?;
+            fs::rename(&tmp, &full)
+        })();
+        if let Err(e) = result {
             let _ = fs::remove_file(&tmp);
             return Err(IndexError::Storage(format!("commit cache file: {e}")));
         }
@@ -351,7 +337,7 @@ impl SecureCache {
 
     fn evict_lru(&self) {
         let mut files = Vec::new();
-        collect_cache_files(&self.root, &mut files);
+        collect_cache_files(&self.root, &self.root, &mut files);
         let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
         if total <= self.max_bytes {
             return;

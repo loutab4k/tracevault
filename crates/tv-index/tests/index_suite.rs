@@ -93,6 +93,81 @@ fn sample_write(
 }
 
 #[test]
+fn searchable_card_lookup_excludes_restricted_or_missing_evidence() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let writer = SqliteIndex::open(&path)?;
+    let reader = SqliteIndex::open_readonly(&path)?;
+    for (name, rights) in [
+        ("nda-evidence", DataRights::ClientNda),
+        ("secret-evidence", DataRights::OwnOpen),
+    ] {
+        let write = sample_write(
+            name,
+            1,
+            DataRights::OwnOpen,
+            Sensitivity::Normal,
+            "TLS",
+            &["tls"],
+        )?;
+        let id = &write.card.case_id;
+        assert_eq!(reader.get_searchable_card_json(id)?, None);
+        writer.record_distilled_revision(&write)?;
+        assert_eq!(
+            reader.get_searchable_card_json(id)?,
+            Some(serde_json::to_string(&write.card)?)
+        );
+        writer.ratchet_classification(id, Classification::new(rights, Sensitivity::Secret))?;
+        assert_eq!(reader.get_searchable_card_json(id)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn restricted_older_revision_vetoes_an_otherwise_searchable_card() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let writer = SqliteIndex::open(&path)?;
+    let reader = SqliteIndex::open_readonly(&path)?;
+    let db = rusqlite::Connection::open(&path)?;
+    for id in ["open-b", "stale", "open-a"] {
+        for revision in 1..=2 {
+            writer.record_distilled_revision(&sample_write(
+                id,
+                revision,
+                DataRights::OwnOpen,
+                Sensitivity::Normal,
+                "TLS",
+                &["tls"],
+            )?)?;
+        }
+    }
+    let id = CaseId::parse("stale")?;
+    assert!(reader.get_searchable_card_json(&id)?.is_some());
+    for rights in ["own_private", "client_nda"] {
+        assert_eq!(
+            db.execute(
+                "UPDATE revisions SET data_rights = ?1, sensitivity = 'secret' \
+                 WHERE case_id = 'stale' AND revision = 1",
+                [rights],
+            )?,
+            1
+        );
+        assert!(reader.get_card_json(&id)?.is_some());
+        assert_eq!(reader.get_searchable_card_json(&id)?, None);
+        let cards = reader.list_searchable_cards_json()?;
+        assert_eq!(
+            cards.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["open-a", "open-b"]
+        );
+        for (case_id, json) in cards {
+            assert_eq!(reader.get_searchable_card_json(&case_id)?, Some(json));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn index_enforces_fts_exclusion_immutability_ratchet_and_state_machine() -> TestResult {
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("index.sqlite");
@@ -185,6 +260,73 @@ fn index_enforces_fts_exclusion_immutability_ratchet_and_state_machine() -> Test
         ro.ratchet_classification(&cid, Classification::default()),
         Err(IndexError::ReadOnly)
     ));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn directory_checks_accept_only_the_system_temp_aliases() -> TestResult {
+    use std::path::Path;
+    use tv_index::directory::{MissingDirectory, checked_directory};
+    for (alias, target) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+        assert_eq!(
+            checked_directory(Path::new(alias), MissingDirectory::Reject)?,
+            Path::new(target)
+        );
+    }
+    let dir = TempDir::new_in("/tmp")?;
+    let link = dir.path().join("var");
+    std::os::unix::fs::symlink("/private/var", &link)?;
+    assert!(checked_directory(&link, MissingDirectory::Allow).is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_cache_writers_can_publish_the_same_first_entry() -> TestResult {
+    let dir = TempDir::new()?;
+    let data = b"concurrent cache entry";
+    let cache = SecureCache::new(dir.path().join("cache"), data.len() as u64)?;
+    let id = CaseId::parse("concurrent")?;
+    let revision = RevisionNumber::new(1)?;
+    let rel = SafeRelPath::parse("distilled/card.json")?;
+    let digest = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| -> TestResult {
+        let workers = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    cache.write_verified_atomic(&id, revision, &rel, data, Some(&digest), None)
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().map_err(|_| "cache writer failed")??;
+        }
+        Ok(())
+    })?;
+    let read = cache.read_verified(&id, revision, &rel, Some(&digest), None)?;
+    assert_eq!(read.as_deref(), Some(data.as_slice()));
+    let output = cache.root().join("concurrent/rev-1/distilled");
+    assert_eq!(std::fs::read_dir(output)?.count(), 1);
+    assert_eq!(
+        std::fs::read_dir(cache.root().join("concurrent"))?.count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn cache_quota_still_counts_published_files_named_like_temporary_files() -> TestResult {
+    let dir = TempDir::new()?;
+    let cache = SecureCache::new(dir.path().join("cache"), 1)?;
+    let id = CaseId::parse("quota")?;
+    let revision = RevisionNumber::new(1)?;
+    let rel = SafeRelPath::parse("distilled/.tmp-cache-1-2-3")?;
+    let data = b"oversized";
+    let digest = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
+    let output = cache.write_verified_atomic(&id, revision, &rel, data, Some(&digest), None)?;
+    assert!(!output.exists());
     Ok(())
 }
 

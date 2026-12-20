@@ -181,6 +181,36 @@ fn parse_sanitized_objects(raw: &str) -> Result<BTreeMap<SafeRelPath, Blake3Dige
     Ok(out)
 }
 
+impl From<rusqlite::Error> for IndexError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+const CASE_SUMMARIES: &str = "SELECT case_id, latest_revision, data_rights, sensitivity, link_confidence, \
+     repo_id, outcome, title, updated_at FROM cases";
+
+const SEARCHABLE_CARDS: &str = "SELECT c.case_id, c.card_json FROM cases c \
+    WHERE c.data_rights != 'client_nda' AND c.sensitivity != 'secret' \
+    AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.case_id = c.case_id \
+                    AND (r.data_rights = 'client_nda' OR r.sensitivity = 'secret'))";
+
+fn case_summary(row: &rusqlite::Row<'_>) -> Result<IndexedCaseSummary, IndexError> {
+    Ok(IndexedCaseSummary {
+        case_id: CaseId::parse(row.get::<_, String>(0)?)?,
+        latest_revision: RevisionNumber::new(row.get(1)?)?,
+        classification: Classification::new(
+            str_to_data_rights(&row.get::<_, String>(2)?)?,
+            str_to_sensitivity(&row.get::<_, String>(3)?)?,
+        ),
+        link_confidence: str_to_link_conf(&row.get::<_, String>(4)?)?,
+        repo_id: row.get(5)?,
+        outcome: row.get(6)?,
+        title: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
 impl SqliteIndex {
     pub fn open(db_path: &Path) -> Result<Self, IndexError> {
         if let Some(parent) = db_path.parent() {
@@ -307,49 +337,10 @@ impl SqliteIndex {
 
     pub fn list_cases(&self, limit: u32) -> Result<Vec<IndexedCaseSummary>, IndexError> {
         let conn = self.lock_conn()?;
-        let map_err = |e: rusqlite::Error| IndexError::Storage(e.to_string());
-        let mut stmt = conn
-            .prepare(
-                "SELECT case_id, latest_revision, data_rights, sensitivity, link_confidence, \
-                 repo_id, outcome, title, updated_at \
-                 FROM cases ORDER BY updated_at DESC, case_id ASC LIMIT ?1",
-            )
-            .map_err(map_err)?;
-        let rows = stmt
-            .query_map([i64::from(limit.clamp(1, 500))], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u32>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })
-            .map_err(map_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_err)?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for (cid, rev, dr, sens, lc, repo_id, outcome, title, updated_at) in rows {
-            out.push(IndexedCaseSummary {
-                case_id: CaseId::parse(cid)?,
-                latest_revision: RevisionNumber::new(rev)?,
-                classification: Classification::new(
-                    str_to_data_rights(&dr)?,
-                    str_to_sensitivity(&sens)?,
-                ),
-                link_confidence: str_to_link_conf(&lc)?,
-                repo_id,
-                outcome,
-                title,
-                updated_at,
-            });
-        }
-        Ok(out)
+        let sql = format!("{CASE_SUMMARIES} ORDER BY updated_at DESC, case_id ASC LIMIT ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        stmt.query_and_then([i64::from(limit.clamp(1, 500))], case_summary)?
+            .collect()
     }
 
     pub fn list_all_revisions(&self) -> Result<Vec<IndexedRevisionSummary>, IndexError> {
@@ -508,6 +499,27 @@ impl SqliteIndex {
         Ok(())
     }
 
+    pub fn list_searchable_cards_json(&self) -> Result<Vec<(CaseId, String)>, IndexError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&format!("{SEARCHABLE_CARDS} ORDER BY c.case_id ASC"))?;
+        stmt.query_and_then([], |row| {
+            let id = CaseId::parse(row.get::<_, String>(0)?)?;
+            Ok((id, row.get(1)?))
+        })?
+        .collect()
+    }
+
+    pub fn get_searchable_card_json(&self, case_id: &CaseId) -> Result<Option<String>, IndexError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            &format!("{SEARCHABLE_CARDS} AND c.case_id = ?1"),
+            [case_id.as_str()],
+            |row| row.get(1),
+        )
+        .optional()
+        .map_err(IndexError::from)
+    }
+
     pub fn get_card_json(&self, case_id: &CaseId) -> Result<Option<String>, IndexError> {
         let conn = self.lock_conn()?;
         conn.query_row(
@@ -629,43 +641,10 @@ impl IndexReader for SqliteIndex {
 
     fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
         let conn = self.lock_conn()?;
-        let row = conn
-            .query_row(
-                "SELECT latest_revision, data_rights, sensitivity, link_confidence, \
-                 repo_id, outcome, title, updated_at FROM cases WHERE case_id = ?1",
-                [case_id.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, u32>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| IndexError::Storage(e.to_string()))?;
-
-        let Some((rev, dr, sens, lc, repo_id, outcome, title, updated_at)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(IndexedCaseSummary {
-            case_id: case_id.clone(),
-            latest_revision: RevisionNumber::new(rev)?,
-            classification: Classification::new(
-                str_to_data_rights(&dr)?,
-                str_to_sensitivity(&sens)?,
-            ),
-            link_confidence: str_to_link_conf(&lc)?,
-            repo_id,
-            outcome,
-            title,
-            updated_at,
-        }))
+        let mut stmt = conn.prepare(&format!("{CASE_SUMMARIES} WHERE case_id = ?1"))?;
+        stmt.query_and_then([case_id.as_str()], case_summary)?
+            .next()
+            .transpose()
     }
 
     fn get_revision(

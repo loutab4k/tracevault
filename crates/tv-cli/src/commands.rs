@@ -1,9 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod export_cmd;
+mod improve_cmd;
+mod replicate_cmd;
+mod revision;
+
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -14,19 +18,20 @@ use tv_adapters::{
 };
 use tv_gateway::{AgentReadGateway, Gateway, GatewayDeps, ReadCaseRequest, serve_mcp_stdio};
 use tv_index::{
-    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter,
-    IndexedRevisionRecord, SearchQuery, SecureCache, SqliteIndex,
+    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter, SearchQuery,
+    SecureCache, SqliteIndex,
 };
 use tv_redact::RedactionEngine;
 use tv_spec::{
-    ArchivePolicy, ArtifactState, CaseId, CaseManifest, DataRights, HexDigest64, LinkConfidence,
-    ReadView, RevisionNumber, SafeRelPath, Sensitivity, TransitionGuards,
+    ArchivePolicy, CaseId, DataRights, HexDigest64, LinkConfidence, ReadView, RevisionNumber,
+    Sensitivity,
 };
-use tv_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, OpenDalVault, SanitizedVaultReader, scrub_revision,
-    upload_and_verify_revision,
-};
+use tv_vault::{AgeSanitizedKeyRing, OpenDalVault, SanitizedVaultReader};
 
+pub use self::export_cmd::{CliExportFormat, ExportArgs};
+pub use self::improve_cmd::{ImproveArgs, ImproveCommand};
+pub use self::replicate_cmd::ReplicateArgs;
+use self::revision::{cmd_scrub, cmd_upload_and_verify};
 use crate::doctor::run_doctor;
 use crate::gc::evaluate_gc_dry_run;
 use crate::paths::{
@@ -129,6 +134,12 @@ pub enum Command {
     },
     Search(SearchArgs),
     Read(ReadArgs),
+    #[command(about = "Export sanitized trajectories under an explicit rights policy")]
+    Export(ExportArgs),
+    #[command(about = "Analyze searchable failures and draft proposals for manual review")]
+    Improve(ImproveArgs),
+    #[command(about = "Copy a verified revision to a distinct vault and verify the ciphertext")]
+    Replicate(ReplicateArgs),
     Gc {
         #[arg(long)]
         dry_run: bool,
@@ -229,7 +240,27 @@ impl CommandOutput {
     }
 }
 
-fn from_result(res: Result<String, (u8, String)>) -> CommandOutput {
+type CommandResult<T = String> = Result<T, (u8, String)>;
+
+fn failure(error: impl std::fmt::Display) -> (u8, String) {
+    (1, error.to_string())
+}
+
+fn invalid_argument(error: impl std::fmt::Display) -> (u8, String) {
+    (2, error.to_string())
+}
+
+fn json_output(value: &impl serde::Serialize) -> CommandResult {
+    serde_json::to_string_pretty(value).map_err(failure)
+}
+
+fn open_primary(paths: &VaultPaths) -> CommandResult<(OpenDalVault, AgeSanitizedKeyRing)> {
+    let vault = OpenDalVault::fs_existing("primary", &paths.vault_dir).map_err(failure)?;
+    let keys = AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(failure)?;
+    Ok((vault, keys))
+}
+
+fn from_result(res: CommandResult) -> CommandOutput {
     match res {
         Ok(out) => CommandOutput::ok(out),
         Err((code, msg)) => CommandOutput::err(code, msg),
@@ -240,10 +271,7 @@ fn open_sanitized_gateway(
     paths: &VaultPaths,
 ) -> Result<AgentReadGateway<SqliteIndex, OpenDalVault, AgeSanitizedKeyRing>, String> {
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(|e| e.to_string())?;
-    let vault =
-        OpenDalVault::fs_existing("primary", &paths.vault_dir).map_err(|e| e.to_string())?;
-    let key_ring =
-        AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(|e| e.to_string())?;
+    let (vault, key_ring) = open_primary(paths).map_err(|(_, message)| message)?;
     let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
         .map_err(|e| e.to_string())?;
     Ok(AgentReadGateway::new(
@@ -519,377 +547,6 @@ fn format_collect_output(
     }
 }
 
-fn verify_dir_tree_no_symlinks(dir: &Path) -> Result<(), (u8, String)> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| (1, format!("stat staged dir {} failed: {e}", dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err((
-            1,
-            format!("refusing symlink or non-directory at {}", dir.display()),
-        ));
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|e| (1, format!("read staged dir {} failed: {e}", dir.display())))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| (1, format!("read dir entry failed: {e}")))?;
-        let path = entry.path();
-        let entry_meta = fs::symlink_metadata(&path).map_err(|e| {
-            (
-                1,
-                format!("stat staged entry {} failed: {e}", path.display()),
-            )
-        })?;
-        if entry_meta.file_type().is_symlink() {
-            return Err((
-                1,
-                format!("refusing symlink inside staging dir: {}", path.display()),
-            ));
-        }
-        if entry_meta.is_dir() {
-            verify_dir_tree_no_symlinks(&path)?;
-        } else if !entry_meta.is_file() {
-            return Err((
-                1,
-                format!(
-                    "refusing non-regular entry in staging dir: {}",
-                    path.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn read_regular_rel_file(base: &Path, rel: &SafeRelPath) -> Result<Vec<u8>, (u8, String)> {
-    let mut cur = base.to_path_buf();
-    for comp in Path::new(rel.as_str()).components() {
-        let Component::Normal(part) = comp else {
-            return Err((1, format!("invalid staged relative path: {}", rel.as_str())));
-        };
-        cur.push(part);
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|e| (1, format!("stat staged {}: {e}", rel.as_str())))?;
-        if meta.file_type().is_symlink() {
-            return Err((1, format!("refusing symlink at staged {}", rel.as_str())));
-        }
-    }
-    let meta = fs::symlink_metadata(&cur)
-        .map_err(|e| (1, format!("stat staged {}: {e}", rel.as_str())))?;
-    if !meta.is_file() {
-        return Err((
-            1,
-            format!("staged path is not a regular file: {}", rel.as_str()),
-        ));
-    }
-    fs::read(&cur).map_err(|e| (1, format!("read staged {}: {e}", rel.as_str())))
-}
-
-fn validate_manifest_binding(
-    manifest: &CaseManifest,
-    expected_case_id: &CaseId,
-    expected_rev: RevisionNumber,
-) -> Result<(), (u8, String)> {
-    if manifest.case_id() != expected_case_id {
-        return Err((
-            1,
-            format!(
-                "manifest case_id mismatch: expected {}, got {}",
-                expected_case_id.as_str(),
-                manifest.case_id().as_str()
-            ),
-        ));
-    }
-    if manifest.revision() != expected_rev {
-        return Err((
-            1,
-            format!(
-                "manifest revision mismatch: expected rev-{}, got rev-{}",
-                expected_rev.get(),
-                manifest.revision().get()
-            ),
-        ));
-    }
-    if manifest.files_blake3().is_empty() {
-        return Err((1, "manifest files_blake3 must not be empty".to_owned()));
-    }
-    if manifest.files_blake3().len() != manifest.files_sha256().len()
-        || !manifest
-            .files_blake3()
-            .keys()
-            .all(|k| manifest.files_sha256().contains_key(k))
-    {
-        return Err((
-            1,
-            "manifest files_blake3 and files_sha256 key sets do not match".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn resolve_stage_dir_no_symlinks(
-    staging_root: &Path,
-    case_id: &CaseId,
-    rev: RevisionNumber,
-) -> Result<PathBuf, (u8, String)> {
-    let rev_name = format!("rev-{}", rev.get());
-    let mut cur = staging_root.to_path_buf();
-    let root_meta = fs::symlink_metadata(&cur).map_err(|e| {
-        (
-            1,
-            format!("stat staging root {} failed: {e}", cur.display()),
-        )
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err((
-            1,
-            format!("refusing symlink or non-directory at {}", cur.display()),
-        ));
-    }
-    for segment in ["cases", case_id.as_str(), rev_name.as_str()] {
-        cur.push(segment);
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|e| (1, format!("stat staged dir {} failed: {e}", cur.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err((
-                1,
-                format!("refusing symlink or non-directory at {}", cur.display()),
-            ));
-        }
-    }
-    Ok(cur)
-}
-
-fn load_staged_bundle(
-    paths: &VaultPaths,
-    rev_rec: &IndexedRevisionRecord,
-) -> Result<(CaseManifest, BTreeMap<SafeRelPath, Bytes>), (u8, String)> {
-    let stage_dir =
-        resolve_stage_dir_no_symlinks(&paths.staging_dir, &rev_rec.case_id, rev_rec.revision)?;
-    verify_dir_tree_no_symlinks(&stage_dir)?;
-    let manifest_rel = SafeRelPath::parse("manifest.json").map_err(|e| (1, e.to_string()))?;
-    let manifest_bytes = read_regular_rel_file(&stage_dir, &manifest_rel)?;
-    let actual_manifest_sha = sha256_digest(&manifest_bytes).map_err(|e| (1, e.to_string()))?;
-    if actual_manifest_sha != rev_rec.manifest_sha256 {
-        return Err((
-            1,
-            format!(
-                "staged manifest sha256 mismatch: expected {}, got {}",
-                rev_rec.manifest_sha256.as_str(),
-                actual_manifest_sha.as_str()
-            ),
-        ));
-    }
-    let manifest: CaseManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| (1, format!("parse staged manifest failed: {e}")))?;
-    validate_manifest_binding(&manifest, &rev_rec.case_id, rev_rec.revision)?;
-    if manifest.classification() != rev_rec.classification {
-        return Err((
-            1,
-            "staged manifest classification does not match indexed classification".to_owned(),
-        ));
-    }
-    let mut files = BTreeMap::new();
-    for rel in manifest.files_blake3().keys() {
-        let data = read_regular_rel_file(&stage_dir, rel)?;
-        files.insert(rel.clone(), Bytes::from(data));
-    }
-    Ok((manifest, files))
-}
-
-async fn verify_vault_split_keys(
-    vault: &OpenDalVault,
-    san_keys: &AgeSanitizedKeyRing,
-    raw_keys: &AgeRawKeyRing,
-) -> Result<(), (u8, String)> {
-    if san_keys.recipient_string() == raw_keys.recipient_string() {
-        return Err((
-            1,
-            "split-key violation: sanitized and raw keys must be distinct".to_owned(),
-        ));
-    }
-    let meta = vault
-        .get_vault_meta()
-        .await
-        .map_err(|e| (1, format!("read vault.meta.json failed: {e}")))?;
-    if meta.sanitized_recipient != san_keys.recipient_string()
-        || meta.raw_recipient != raw_keys.recipient_string()
-        || meta.sanitized_recipient == meta.raw_recipient
-    {
-        return Err((
-            1,
-            "vault.meta.json recipients do not match local split-key files".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-async fn cmd_upload_and_verify(
-    paths: &VaultPaths,
-    case_id_str: &str,
-    rev_opt: Option<u32>,
-    as_json: bool,
-) -> Result<String, (u8, String)> {
-    ensure_vault_initialized(paths).await.map_err(|e| (1, e))?;
-    let case_id = CaseId::parse(case_id_str).map_err(|e| (2, e.to_string()))?;
-    let index = SqliteIndex::open(&paths.index_db).map_err(|e| (1, e.to_string()))?;
-    let rev_param = rev_opt
-        .map(RevisionNumber::new)
-        .transpose()
-        .map_err(|e| (2, e.to_string()))?;
-    let rev_rec = index
-        .get_revision(&case_id, rev_param)
-        .map_err(|e| (1, e.to_string()))?
-        .ok_or_else(|| (1, format!("case or revision not found: {case_id_str}")))?;
-    let rev = rev_rec.revision;
-
-    let curr_state = index
-        .get_revision_state(&case_id, rev)
-        .map_err(|e| (1, e.to_string()))?
-        .ok_or_else(|| (1, "revision missing in index".to_owned()))?;
-    match curr_state {
-        ArtifactState::Distilled
-        | ArtifactState::UploadedPrimary
-        | ArtifactState::RestoredVerified
-        | ArtifactState::ReplicatedSecondary => {}
-        other => {
-            return Err((
-                1,
-                format!(
-                    "refusing upload-and-verify from revision state {}",
-                    other.as_str()
-                ),
-            ));
-        }
-    }
-
-    let (manifest, files) = load_staged_bundle(paths, &rev_rec)?;
-    let vault =
-        OpenDalVault::fs("primary", paths.vault_dir.clone()).map_err(|e| (1, e.to_string()))?;
-    let san_keys =
-        AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(|e| (1, e.to_string()))?;
-    let raw_keys = AgeRawKeyRing::load_file(&paths.raw_key).map_err(|e| (1, e.to_string()))?;
-    verify_vault_split_keys(&vault, &san_keys, &raw_keys).await?;
-
-    let (report, proof) =
-        upload_and_verify_revision(&vault, &san_keys, &raw_keys, &manifest, &files)
-            .await
-            .map_err(|e| (1, e.to_string()))?;
-    index
-        .update_sanitized_objects(&case_id, rev, &report.sanitized_objects)
-        .map_err(|e| (1, e.to_string()))?;
-
-    let base_guards = TransitionGuards {
-        link_confidence: manifest.link_confidence(),
-        restore_verified: false,
-        replicated_secondary: false,
-        native_delete_supported: false,
-    };
-    if curr_state == ArtifactState::Distilled {
-        index
-            .transition_revision_state(&case_id, rev, ArtifactState::UploadedPrimary, base_guards)
-            .map_err(|e| (1, e.to_string()))?;
-    }
-    if matches!(
-        curr_state,
-        ArtifactState::Distilled | ArtifactState::UploadedPrimary
-    ) {
-        index
-            .transition_revision_state(
-                &case_id,
-                rev,
-                ArtifactState::RestoredVerified,
-                TransitionGuards {
-                    restore_verified: true,
-                    ..base_guards
-                },
-            )
-            .map_err(|e| (1, e.to_string()))?;
-    }
-    let verified_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    index
-        .record_verification_metadata(&case_id, rev, proof.snapshot_id(), &verified_at)
-        .map_err(|e| (1, e.to_string()))?;
-
-    if as_json {
-        Ok(serde_json::to_string_pretty(&report).unwrap_or_default())
-    } else {
-        Ok(format!(
-            "Uploaded and verified {} rev-{} (snapshot {}, {} uploaded, {} dedup, {} verified -> restored_verified)",
-            report.case_id,
-            report.revision,
-            report.snapshot_id,
-            report.uploaded_objects,
-            report.deduplicated_objects,
-            report.verified_objects
-        ))
-    }
-}
-
-async fn cmd_scrub(
-    paths: &VaultPaths,
-    case_id_str: &str,
-    rev_opt: Option<u32>,
-    as_json: bool,
-) -> Result<String, (u8, String)> {
-    let case_id = CaseId::parse(case_id_str).map_err(|e| (2, e.to_string()))?;
-    let index = SqliteIndex::open_readonly(&paths.index_db).map_err(|e| (1, e.to_string()))?;
-    let rev_param = rev_opt
-        .map(RevisionNumber::new)
-        .transpose()
-        .map_err(|e| (2, e.to_string()))?;
-    let rev_rec = index
-        .get_revision(&case_id, rev_param)
-        .map_err(|e| (1, e.to_string()))?
-        .ok_or_else(|| (1, format!("case or revision not found: {case_id_str}")))?;
-    let rev = rev_rec.revision;
-
-    let vault =
-        OpenDalVault::fs_existing("primary", &paths.vault_dir).map_err(|e| (1, e.to_string()))?;
-    let san_keys =
-        AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(|e| (1, e.to_string()))?;
-    let raw_keys = AgeRawKeyRing::load_file(&paths.raw_key).map_err(|e| (1, e.to_string()))?;
-    verify_vault_split_keys(&vault, &san_keys, &raw_keys).await?;
-
-    let ref_ct = vault
-        .get_ref(&case_id, rev)
-        .await
-        .map_err(|e| (1, e.to_string()))?;
-    let ref_plain = tv_vault::SanitizedKeyRing::decrypt_sanitized(&san_keys, &ref_ct)
-        .map_err(|e| (1, e.to_string()))?;
-    let actual_ref_sha = sha256_digest(&ref_plain).map_err(|e| (1, e.to_string()))?;
-    if actual_ref_sha != rev_rec.manifest_sha256 {
-        return Err((
-            1,
-            format!(
-                "vault ref manifest sha256 mismatch: expected {}, got {}",
-                rev_rec.manifest_sha256.as_str(),
-                actual_ref_sha.as_str()
-            ),
-        ));
-    }
-    let manifest: CaseManifest =
-        serde_json::from_slice(&ref_plain).map_err(|e| (1, format!("parse ref manifest: {e}")))?;
-    validate_manifest_binding(&manifest, &case_id, rev)?;
-    let verified = scrub_revision(&vault, &san_keys, &raw_keys, &manifest)
-        .await
-        .map_err(|e| (1, e.to_string()))?;
-    if as_json {
-        Ok(serde_json::to_string_pretty(&json!({
-            "case_id": case_id.as_str(),
-            "revision": rev.get(),
-            "verified_objects": verified,
-            "ok": true,
-        }))
-        .unwrap_or_default())
-    } else {
-        Ok(format!(
-            "Scrubbed {} rev-{}: {verified} objects verified ok",
-            case_id.as_str(),
-            rev.get()
-        ))
-    }
-}
-
 async fn cmd_status(paths: &VaultPaths, as_json: bool) -> Result<String, (u8, String)> {
     let idx = SqliteIndex::open_readonly(&paths.index_db).map_err(|e| (1, e.to_string()))?;
     let stats = idx.stats().map_err(|e| (1, e.to_string()))?;
@@ -1142,6 +799,9 @@ pub async fn dispatch(cli: Cli) -> CommandOutput {
         }
         Command::Search(args) => from_result(cmd_search(&paths, args, as_json)),
         Command::Read(args) => from_result(cmd_read(&paths, &args, as_json).await),
+        Command::Export(args) => from_result(export_cmd::run(&paths, args, as_json).await),
+        Command::Improve(args) => from_result(improve_cmd::run(&paths, &args, as_json)),
+        Command::Replicate(args) => from_result(replicate_cmd::run(&paths, &args, as_json).await),
         Command::Gc { dry_run, execute } => from_result(cmd_gc(&paths, dry_run, execute, as_json)),
         Command::Mcp => match open_sanitized_gateway(&paths) {
             Ok(gw) => match serve_mcp_stdio(Arc::new(gw)).await {

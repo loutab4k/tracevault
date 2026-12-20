@@ -33,7 +33,8 @@ fn read_regular_policy_file(path: &Path, label: &str) -> Result<Option<ArchivePo
         return Err(format!("{label} must be a regular non-symlink file"));
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("read {label} failed: {e}"))?;
-    let parsed = ArchivePolicy::parse_toml(&raw).map_err(|e| format!("invalid {label}: {e}"))?;
+    let parsed = ArchivePolicy::parse_toml(&raw)
+        .map_err(|_| format!("invalid {label}: check TOML syntax and policy fields"))?;
     Ok(Some(parsed))
 }
 

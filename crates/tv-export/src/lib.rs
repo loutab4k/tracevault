@@ -1,9 +1,15 @@
+mod exporter;
+mod formats;
+mod parquet_writer;
+
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+pub use exporter::VaultTrajectoryExporter;
+use serde::Serialize;
 use thiserror::Error;
-use tv_spec::{Classification, DataRights, SpecError};
+use tv_spec::{CaseId, Classification, DataRights, SpecError};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -18,11 +24,33 @@ pub enum ExportError {
     #[error("output error: {0}")]
     Io(String),
 
+    #[error("invalid or inconsistent trajectory: {0}")]
+    InvalidTrajectory(&'static str),
+
+    #[error(transparent)]
+    Index(#[from] tv_index::IndexError),
+
+    #[error(transparent)]
+    Vault(#[from] tv_vault::VaultError),
+
+    #[error(transparent)]
+    Parquet(#[from] parquet::errors::ParquetError),
+
+    #[error(transparent)]
+    Arrow(#[from] arrow_schema::ArrowError),
+
     #[error(transparent)]
     Spec(#[from] SpecError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl From<std::io::Error> for ExportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     Parquet,
     AtifJson,
@@ -30,6 +58,24 @@ pub enum ExportFormat {
     DpoJsonl,
     RlvrJsonl,
     SweBench,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportFilter {
+    pub repo_id: Option<String>,
+    pub outcome: Option<String>,
+    pub case_ids: Vec<CaseId>,
+    pub limit: Option<u32>,
+    pub policy_allow_export: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportReport {
+    pub format: ExportFormat,
+    pub output_path: PathBuf,
+    pub exported_cases: usize,
+    pub exported_events: usize,
+    pub skipped_cases: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
