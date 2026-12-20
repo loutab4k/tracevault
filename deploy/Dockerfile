@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.99-slim-bookworm AS builder
 WORKDIR /build
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update --error-on=any && apt-get install -y --no-install-recommends pkg-config binutils build-essential
