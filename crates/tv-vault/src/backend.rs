@@ -3,11 +3,10 @@ mod config;
 pub use config::BackendConfig;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer};
-use opendal::{ErrorKind, Operator, services};
+use opendal::{ErrorKind, Operator};
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 
 use crate::local_fs::LocalFsVault;
@@ -73,25 +72,13 @@ impl std::fmt::Debug for OpenDalVault {
 #[derive(Clone)]
 enum Storage {
     Operator(Operator),
-    Local {
-        vault: LocalFsVault,
-        writer: Arc<OnceLock<Operator>>,
-    },
+    Local(LocalFsVault),
 }
 
 fn fs_path(path: &Path) -> Result<&str, VaultError> {
     path.to_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| VaultError::Backend("expected a nonempty UTF-8 vault path".into()))
-}
-
-fn fs_write_operator(root: &Path) -> Result<Operator, VaultError> {
-    let builder = services::Fs::default()
-        .root(fs_path(root)?)
-        .atomic_write_dir(fs_path(&root.join(".tmp"))?);
-    let op = Operator::new(builder)
-        .map_err(|e| VaultError::Backend(format!("init fs backend: {}", e.kind())))?;
-    Ok(apply_resilience_layers(op, DEFAULT_CONCURRENCY))
 }
 
 impl OpenDalVault {
@@ -108,39 +95,21 @@ impl OpenDalVault {
     pub fn fs(backend_id: impl Into<String>, root: PathBuf) -> Result<Self, VaultError> {
         fs_path(&root)?;
         let vault = LocalFsVault::open_or_create(root)?;
-        let writer = OnceLock::from(fs_write_operator(vault.root())?);
-        Ok(Self::local(backend_id.into(), vault, writer))
+        Ok(Self::local(backend_id.into(), vault))
     }
 
     pub fn fs_existing(backend_id: impl Into<String>, root: &Path) -> Result<Self, VaultError> {
         fs_path(root)?;
         let vault = LocalFsVault::open_existing(root)?;
-        Ok(Self::local(backend_id.into(), vault, OnceLock::new()))
+        Ok(Self::local(backend_id.into(), vault))
     }
 
-    fn local(backend_id: String, vault: LocalFsVault, writer: OnceLock<Operator>) -> Self {
+    fn local(backend_id: String, vault: LocalFsVault) -> Self {
         Self {
-            storage: Storage::Local {
-                vault: vault.with_backend_id(backend_id.clone()),
-                writer: Arc::new(writer),
-            },
+            storage: Storage::Local(vault.with_backend_id(backend_id.clone())),
             backend_id,
             scheme: "fs",
             fingerprint: None,
-        }
-    }
-
-    fn write_operator(&self, path: &str) -> Result<&Operator, VaultError> {
-        match &self.storage {
-            Storage::Operator(op) => Ok(op),
-            Storage::Local { vault, writer } => {
-                vault.prepare_legacy_write(path)?;
-                if let Some(op) = writer.get() {
-                    return Ok(op);
-                }
-                let op = fs_write_operator(vault.root())?;
-                Ok(writer.get_or_init(|| op))
-            }
         }
     }
 
@@ -150,14 +119,12 @@ impl OpenDalVault {
         data: Bytes,
         if_absent: bool,
     ) -> Result<bool, VaultError> {
-        let op = self.write_operator(path)?;
+        let op = match &self.storage {
+            Storage::Local(vault) => return vault.write_legacy_entry(path, &data, if_absent),
+            Storage::Operator(op) => op,
+        };
         match op.write_with(path, data).if_not_exists(if_absent).await {
-            Ok(_) => {
-                if let Storage::Local { vault, .. } = &self.storage {
-                    vault.sync_legacy_write(path)?;
-                }
-                Ok(true)
-            }
+            Ok(_) => Ok(true),
             Err(e)
                 if if_absent
                     && matches!(
@@ -215,14 +182,14 @@ impl Store for OpenDalVault {
 
     fn root_path(&self) -> Option<&Path> {
         match &self.storage {
-            Storage::Local { vault, .. } => Some(vault.root()),
+            Storage::Local(vault) => Some(vault.root()),
             Storage::Operator(_) => None,
         }
     }
 
     async fn read(&self, entry: Entry<'_>) -> Result<Bytes, VaultError> {
         match &self.storage {
-            Storage::Local { vault, .. } => vault.read(entry).await,
+            Storage::Local(vault) => vault.read(entry).await,
             Storage::Operator(op) => read_bounded(op, &entry.path(), entry.limit()).await,
         }
     }
@@ -243,7 +210,7 @@ impl Store for OpenDalVault {
         digest: &Blake3Digest,
     ) -> Result<Option<u64>, VaultError> {
         let op = match &self.storage {
-            Storage::Local { vault, .. } => return vault.head(domain, digest).await,
+            Storage::Local(vault) => return vault.head(domain, digest).await,
             Storage::Operator(op) => op,
         };
         let path = object_rel_path(domain, digest);
@@ -256,7 +223,7 @@ impl Store for OpenDalVault {
 
     async fn refs(&self, case: Option<&CaseId>) -> Result<Vec<RefKey>, VaultError> {
         let op = match &self.storage {
-            Storage::Local { vault, .. } => return vault.refs(case).await,
+            Storage::Local(vault) => return vault.refs(case).await,
             Storage::Operator(op) => op,
         };
         let prefix = match case {
@@ -276,7 +243,7 @@ impl Store for OpenDalVault {
 
     async fn health(&self) -> Result<BackendHealth, VaultError> {
         let status = match &self.storage {
-            Storage::Local { vault, .. } => return vault.health().await,
+            Storage::Local(vault) => return vault.health().await,
             Storage::Operator(op) => op.exists(VAULT_META_PATH).await,
         };
         Ok(BackendHealth {

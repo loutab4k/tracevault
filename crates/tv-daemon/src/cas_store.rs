@@ -3,15 +3,9 @@ use std::{fs::File, io::Read, path::Path};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
-use tv_vault::{
-    LocalFsVault, RefKey, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
-    object_rel_path, proof_rel_path,
-};
+use tv_vault::{LocalFsVault, RefKey, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta};
 
-use crate::{
-    DaemonError,
-    paths::{open_checked, resolve_config_path},
-};
+use crate::{DaemonError, paths::resolve_config_path};
 
 pub(crate) const MAX_META: usize = 1024 * 1024;
 pub(crate) const MAX_PROOF_BYTES: usize = 64 * 1024;
@@ -132,21 +126,8 @@ impl OpaqueCasStore {
         domain: KeyDomain,
         digest: &Blake3Digest,
     ) -> Result<(File, u64), DaemonError> {
-        let size = self
-            .head_object(domain, digest)?
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        let path = self.vault.root().join(object_rel_path(domain, digest));
-        let (file, meta) = open_checked(&path)?;
-        if meta.len() != size || self.head_object(domain, digest)? != Some(size) {
-            return Err(DaemonError::Conflict);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o7777 != 0o600 {
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-        }
+        let (file, size) = self.vault.open_object_file(domain, digest)?;
+        check_size(size, self.max_object_bytes)?;
         Ok((file, size))
     }
 
@@ -194,8 +175,8 @@ impl OpaqueCasStore {
 
     /// Read the last published proof with the upload cap.
     pub fn get_proof(&self, id: &CaseId, rev: RevisionNumber) -> Result<Bytes, DaemonError> {
-        let (file, meta) = open_checked(&self.vault.root().join(proof_rel_path(id, rev)))?;
-        check_size(meta.len(), MAX_PROOF_BYTES)?;
+        let (file, size) = self.vault.open_proof_file(id, rev)?;
+        check_size(size, MAX_PROOF_BYTES)?;
         let mut bytes = Vec::new();
         file.take(MAX_PROOF_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;

@@ -251,3 +251,49 @@ async fn existing_vault_paths_become_private_before_streaming() -> Result {
     assert_ne!(refused.body, bytes);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn concurrent_proof_updates_and_reads_never_fail() -> Result {
+    use std::sync::{Arc, Barrier};
+
+    let tmp = TempDir::new()?;
+    let cfg = config(&tmp)?;
+    let store = Arc::new(OpaqueCasStore::new(&cfg.vault_dir, 1024)?);
+    let id = CaseId::parse(CASE)?;
+    let rev = RevisionNumber::new(1)?;
+    let proof_a = br#"{"status":"a"}"#;
+    let proof_b = br#"{"status":"longer-b"}"#;
+    store.put_proof(&id, rev, proof_a)?;
+    for _ in 0..60 {
+        let start = Arc::new(Barrier::new(4));
+        std::thread::scope(|scope| -> Result {
+            let mut handles = Vec::new();
+            for worker in 0..4_u32 {
+                let start = Arc::clone(&start);
+                let store = Arc::clone(&store);
+                let id = id.clone();
+                handles.push(scope.spawn(
+                    move || -> std::result::Result<(), tv_daemon::DaemonError> {
+                        start.wait();
+                        if worker < 2 {
+                            let body: &[u8] = if worker == 0 { proof_a } else { proof_b };
+                            store.put_proof(&id, rev, body)?;
+                        } else {
+                            for _ in 0..6 {
+                                let bytes = store.get_proof(&id, rev)?;
+                                assert!(bytes.as_ref() == proof_a || bytes.as_ref() == proof_b);
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+            }
+            for handle in handles {
+                handle.join().map_err(|_| "proof worker panicked")??;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

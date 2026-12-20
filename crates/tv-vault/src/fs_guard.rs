@@ -9,6 +9,12 @@ use crate::VaultError;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
+#[cfg(unix)]
+pub(crate) type VaultLock = File;
+
+#[cfg(not(unix))]
+pub(crate) struct VaultLock;
+
 #[derive(Debug, Clone)]
 pub(crate) struct FsRoot {
     path: PathBuf,
@@ -164,6 +170,57 @@ impl FsRoot {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(unix)]
+    fn open_lock_handle(&self) -> io::Result<File> {
+        let expected = directory_metadata(&self.path, false)?;
+        let handle = File::open(&self.path)?;
+        check_identity(&expected, &handle)?;
+        check_identity(&expected, &self.directory)?;
+        Ok(handle)
+    }
+
+    pub(crate) fn lock_shared(&self) -> io::Result<VaultLock> {
+        #[cfg(unix)]
+        {
+            let handle = self.open_lock_handle()?;
+            loop {
+                match handle.lock_shared() {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    result => {
+                        result?;
+                        return Ok(handle);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            directory_metadata(&self.path, false)?;
+            Ok(VaultLock)
+        }
+    }
+
+    pub(crate) fn lock_exclusive(&self) -> io::Result<VaultLock> {
+        #[cfg(unix)]
+        {
+            let handle = self.open_lock_handle()?;
+            loop {
+                match handle.lock() {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    result => {
+                        result?;
+                        return Ok(handle);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            directory_metadata(&self.path, false)?;
+            Ok(VaultLock)
+        }
     }
 
     pub(crate) fn directory(&self, rel: &Path, create: bool) -> io::Result<PathBuf> {

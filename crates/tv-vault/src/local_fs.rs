@@ -8,7 +8,7 @@ use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 
 use crate::fs_guard::{FsRoot, check_identity, file_metadata, private_file, sync_directory};
 use crate::store::{Entry, Store, VAULT_META_PATH, parse_meta};
-use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path};
+use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path, proof_rel_path};
 
 /// A dedicated filesystem CAS. Its futures perform blocking filesystem I/O when polled.
 #[derive(Debug, Clone)]
@@ -54,7 +54,34 @@ impl LocalFsVault {
         self
     }
 
-    pub(crate) fn prepare_legacy_write(&self, rel: &str) -> Result<(), VaultError> {
+    /// Opens a verified private object file under the vault shared lock.
+    pub fn open_object_file(
+        &self,
+        domain: KeyDomain,
+        digest: &Blake3Digest,
+    ) -> Result<(File, u64), VaultError> {
+        let _lock = self.root.lock_shared()?;
+        let (file, meta) = self.open_entry(&object_rel_path(domain, digest))?;
+        Ok((file, meta.len()))
+    }
+
+    /// Opens a verified private proof file under the vault shared lock.
+    pub fn open_proof_file(
+        &self,
+        id: &CaseId,
+        rev: RevisionNumber,
+    ) -> Result<(File, u64), VaultError> {
+        let _lock = self.root.lock_shared()?;
+        let (file, meta) = self.open_entry(&proof_rel_path(id, rev))?;
+        Ok((file, meta.len()))
+    }
+
+    pub(crate) fn write_legacy_entry(
+        &self,
+        rel: &str,
+        data: &[u8],
+        if_absent: bool,
+    ) -> Result<bool, VaultError> {
         let path = self.root.entry(rel, true)?;
         match path.symlink_metadata() {
             Ok(meta) if meta.is_file() => {}
@@ -62,8 +89,40 @@ impl LocalFsVault {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(VaultError::from(e)),
         }
-        self.root.directory(Path::new(".tmp"), true)?;
-        Ok(())
+        let tmp = self.root.directory(Path::new(".tmp"), true)?;
+        let mut staged = NamedTempFile::new_in(&tmp)?;
+        self.root.directory(Path::new(".tmp"), false)?;
+        private_file(staged.as_file())?;
+        staged.write_all(data)?;
+        staged.as_file().sync_all()?;
+
+        let installed = {
+            let _lock = self.root.lock_exclusive()?;
+            self.root.directory(Path::new(".tmp"), false)?;
+            let temp_meta = file_metadata(staged.path())?
+                .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
+            check_identity(&temp_meta, staged.as_file())?;
+            self.root.entry(rel, false)?;
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Err(VaultError::Backend("invalid filesystem vault entry".into())),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(VaultError::from(e)),
+            }
+            if if_absent {
+                staged.persist_noclobber(&path)
+            } else {
+                staged.persist(&path)
+            }
+        };
+        match installed {
+            Ok(_) => {
+                self.sync_parent(rel)?;
+                Ok(true)
+            }
+            Err(e) if if_absent && e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(VaultError::from(e.error)),
+        }
     }
 
     fn open_entry(&self, rel: &str) -> io::Result<(File, Metadata)> {
@@ -77,12 +136,6 @@ impl LocalFsVault {
         Ok((file, current))
     }
 
-    pub(crate) fn sync_legacy_write(&self, rel: &str) -> Result<(), VaultError> {
-        let (file, _) = self.open_entry(rel)?;
-        file.sync_all()?;
-        self.sync_parent(rel)
-    }
-
     fn sync_parent(&self, rel: &str) -> Result<(), VaultError> {
         let path = self.root.entry(rel, false)?;
         let parent = path
@@ -93,6 +146,7 @@ impl LocalFsVault {
     }
 
     fn read_entry(&self, entry: Entry<'_>) -> io::Result<Bytes> {
+        let _lock = self.root.lock_shared()?;
         let (file, meta) = self.open_entry(&entry.path())?;
         if meta.len() > entry.limit() {
             return Err(io::Error::other("vault entry exceeds read cap"));
@@ -108,6 +162,7 @@ impl LocalFsVault {
     }
 
     fn head_entry(&self, path: &str) -> Result<Option<u64>, VaultError> {
+        let _lock = self.root.lock_shared()?;
         match self.root.entry(path, false) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             result => Ok(file_metadata(&result?)?.map(|meta| meta.len())),
@@ -115,6 +170,7 @@ impl LocalFsVault {
     }
 
     fn matches_bytes(&self, rel: &str, data: &[u8]) -> io::Result<bool> {
+        let _lock = self.root.lock_shared()?;
         let (mut file, meta) = self.open_entry(rel)?;
         if meta.len() != data.len() as u64 {
             return Ok(false);
@@ -156,7 +212,10 @@ impl LocalFsVault {
         }
         let rel = entry.path();
         let path = self.root.entry(&rel, true)?;
-        let exists = file_metadata(&path)?.is_some();
+        let exists = {
+            let _lock = self.root.lock_shared()?;
+            file_metadata(&path)?.is_some()
+        };
         let tmp = self.root.directory(Path::new(".tmp"), true)?;
         let immutable = self.noclobber && matches!(entry, Entry::Object(..) | Entry::Ref(..));
         if exists && immutable {
@@ -167,17 +226,20 @@ impl LocalFsVault {
         private_file(staged.as_file())?;
         staged.write_all(data)?;
         staged.as_file().sync_all()?;
-        self.root.directory(Path::new(".tmp"), false)?;
-        let temp_meta = file_metadata(staged.path())?
-            .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
-        check_identity(&temp_meta, staged.as_file())?;
-        self.root.entry(&rel, false)?;
-        file_metadata(&path)?;
 
-        let installed = if matches!(entry, Entry::Meta) || immutable {
-            staged.persist_noclobber(&path)
-        } else {
-            staged.persist(&path)
+        let installed = {
+            let _lock = self.root.lock_exclusive()?;
+            self.root.directory(Path::new(".tmp"), false)?;
+            let temp_meta = file_metadata(staged.path())?
+                .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
+            check_identity(&temp_meta, staged.as_file())?;
+            self.root.entry(&rel, false)?;
+            file_metadata(&path)?;
+            if matches!(entry, Entry::Meta) || immutable {
+                staged.persist_noclobber(&path)
+            } else {
+                staged.persist(&path)
+            }
         };
         match installed {
             Ok(_) => self.sync_parent(&rel),
@@ -189,6 +251,7 @@ impl LocalFsVault {
     }
 
     fn list_case(&self, id: &CaseId, refs: &mut Vec<RefKey>) -> io::Result<()> {
+        let _lock = self.root.lock_shared()?;
         let case_dir = Path::new("refs").join(id.as_str());
         let dir = self.root.directory(&case_dir, false)?;
         for entry in fs::read_dir(dir)? {
@@ -241,6 +304,7 @@ impl LocalFsVault {
     }
 
     fn local_health(&self) -> Result<BackendHealth, VaultError> {
+        let _lock = self.root.lock_shared()?;
         let path = self.root.entry(VAULT_META_PATH, false)?;
         let present = file_metadata(&path)?.is_some();
         Ok(BackendHealth {

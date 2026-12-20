@@ -359,3 +359,112 @@ async fn noclobber_compares_the_last_byte_of_a_partial_block() -> TestResult {
     assert_eq!(fs::read_dir(dir.path().join(".tmp"))?.count(), 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_writes_and_reads_never_hit_transient_swap_or_hardlink_error() -> TestResult {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tokio::task::JoinSet;
+
+    let dir = TempDir::new()?;
+    for noclobber in [false, true] {
+        let sub = dir
+            .path()
+            .join(if noclobber { "noclobber" } else { "replace" });
+        let vault = LocalFsVault::open_or_create(&sub)?.with_noclobber_writes(noclobber);
+        let domain = KeyDomain::Sanitized;
+        let payload_a = Bytes::from_static(b"concurrent-vault-ciphertext");
+        let payload_b = Bytes::from_static(b"concurrent-vault-ciphertext-longer-replacement");
+        for round in 0..80_u32 {
+            let digest = blake3_of(&round.to_le_bytes())?;
+            let start = Arc::new(Barrier::new(6));
+            let mut tasks = JoinSet::new();
+            for task_id in 0..6_u32 {
+                let start = Arc::clone(&start);
+                let vault = vault.clone();
+                let digest = digest.clone();
+                let payload_a = payload_a.clone();
+                let payload_b = payload_b.clone();
+                tasks.spawn(async move {
+                    start.wait().await;
+                    if task_id < 3 {
+                        let data = if !noclobber && task_id % 2 == 1 {
+                            payload_b
+                        } else {
+                            payload_a
+                        };
+                        vault.put_object(domain, &digest, data).await
+                    } else {
+                        for _ in 0..8 {
+                            let _ = vault.head_sanitized_object(&digest).await?;
+                            match vault.get_sanitized_object(&digest).await {
+                                Ok(bytes) => {
+                                    assert!(
+                                        bytes == payload_a || (!noclobber && bytes == payload_b)
+                                    );
+                                }
+                                Err(VaultError::NotFound(_)) => {}
+                                Err(other) => return Err(other),
+                            }
+                        }
+                        Ok(())
+                    }
+                });
+            }
+            while let Some(res) = tasks.join_next().await {
+                res??;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn legacy_opendal_fs_concurrent_writes_and_reads_stay_synchronized() -> TestResult {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tokio::task::JoinSet;
+
+    let dir = TempDir::new()?;
+    let vault = OpenDalVault::fs("legacy", dir.path().to_path_buf())?;
+    let domain = KeyDomain::Sanitized;
+    let payload_a = Bytes::from_static(b"legacy-v1");
+    let payload_b = Bytes::from_static(b"legacy-v2-longer-bytes");
+    for round in 0..60_u32 {
+        let digest = blake3_of(&round.to_le_bytes())?;
+        let start = Arc::new(Barrier::new(6));
+        let mut tasks = JoinSet::new();
+        for task_id in 0..6_u32 {
+            let start = Arc::clone(&start);
+            let vault = vault.clone();
+            let digest = digest.clone();
+            let payload_a = payload_a.clone();
+            let payload_b = payload_b.clone();
+            tasks.spawn(async move {
+                start.wait().await;
+                if task_id < 3 {
+                    let data = if task_id % 2 == 1 {
+                        payload_b
+                    } else {
+                        payload_a
+                    };
+                    vault.put_object(domain, &digest, data).await
+                } else {
+                    for _ in 0..8 {
+                        let _ = vault.head_sanitized_object(&digest).await?;
+                        match vault.get_sanitized_object(&digest).await {
+                            Ok(bytes) => assert!(bytes == payload_a || bytes == payload_b),
+                            Err(VaultError::NotFound(_)) => {}
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    Ok(())
+                }
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res??;
+        }
+    }
+    Ok(())
+}
