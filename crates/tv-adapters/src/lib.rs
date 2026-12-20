@@ -2,6 +2,7 @@ pub mod blobs;
 pub mod claude;
 pub mod codex;
 pub mod distiller;
+pub mod gemini_cli;
 pub mod hash;
 pub mod linker;
 pub mod opencode;
@@ -9,6 +10,7 @@ pub mod packager;
 pub mod plugin;
 pub mod sqlite_snapshot;
 pub mod t3;
+pub mod zed;
 
 use std::path::PathBuf;
 
@@ -20,12 +22,14 @@ pub use blobs::{BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offloa
 pub use claude::ClaudeAdapter;
 pub use codex::{CodexAdapter, CodexThreadSummary, normalize_repo_id};
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
+pub use gemini_cli::GeminiCliAdapter;
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
 pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patterns};
 pub use plugin::{PluginAdapter, discover_plugin_adapters};
 pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
 pub use t3::T3Adapter;
+pub use zed::ZedAdapter;
 
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 

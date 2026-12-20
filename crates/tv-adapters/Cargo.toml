@@ -1,6 +1,6 @@
 [package]
 name = "tv-adapters"
-description = "Read-only client adapters (T3, Codex, Claude, OpenCode) and Tier-2 external plugin runner"
+description = "Read-only client adapters (T3, Codex, Claude, OpenCode, Gemini CLI, Zed) and Tier-2 external plugin runner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
