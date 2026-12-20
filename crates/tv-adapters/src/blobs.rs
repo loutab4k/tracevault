@@ -48,14 +48,13 @@ pub fn offload_event_content(
     }
 
     let digest = sha256_digest(encoded)?;
-    let blob_bytes = Bytes::copy_from_slice(encoded);
     let head = slice_head_chars(&event.content, edge_chars);
     let tail = slice_tail_chars(&event.content, edge_chars);
     let preview = format!(
         "{head}\n...[OFFLOADED {} bytes -> blob:{digest}]...\n{tail}",
         encoded.len()
     );
-    event.content = preview;
+    let blob_bytes = Bytes::from(std::mem::replace(&mut event.content, preview));
     event.blob_ref = Some(digest.clone());
 
     Ok(OffloadOutcome {

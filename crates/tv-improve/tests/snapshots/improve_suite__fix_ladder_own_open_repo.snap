@@ -1,0 +1,46 @@
+---
+source: crates/tv-improve/tests/improve_suite.rs
+expression: draft.markdown
+---
+# Fix Ladder proposal for `lint`
+
+**Manual Review Required (Never Auto-Applied)**
+
+- Proposal ID: `prop-lint-e4480edf`
+- Fix Ladder level: `TestLinterHook`
+- Target repo: `github.com/acme/demo`
+
+## Evidence case IDs
+
+- `abc`
+- `case-02`
+
+## Observed summary
+
+`2 cases. Repos: github.com/acme/demo. Outcomes: resolved.`
+
+## Root Cause
+
+Confirm the cause of `lint` against the evidence before changing the repository.
+
+## Proposed Change
+
+Add a regression test or lint check that reproduces the failure.
+
+## What worked
+
+- `fix abc`
+- `fix case-02`
+
+## Dead ends
+
+- `retry`
+
+## Verification Plan
+
+Reproduce the trigger, check a held-out case, then run regression checks.
+Review the recorded commands before running any of them.
+
+### Verification commands
+
+- `cargo test`

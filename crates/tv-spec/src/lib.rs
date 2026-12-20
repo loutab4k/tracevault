@@ -1,6 +1,8 @@
 pub mod classification;
 pub mod error;
 pub mod ids;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod policy;
 pub mod schema;
 pub mod state;
@@ -22,6 +24,7 @@ pub use state::{
 pub use trajectory::{
     Actor, BLOB_THRESHOLD_BYTES, CaseCard, CaseManifest, CaseManifestInit, CaseMetrics,
     CaseSignals, EventSpan, EventType, KeyDomain, ManifestArtifactEntry, OTF_SCHEMA_VERSION,
-    ProjectMetadata, ProvenanceMetadata, ReadView, neutralize_untrusted_closing_tags,
-    wrap_untrusted_data, wrap_untrusted_search_results,
+    ProjectMetadata, ProvenanceMetadata, ReadView, UntrustedFramePage,
+    neutralize_untrusted_closing_tags, neutralize_untrusted_tags, wrap_untrusted_case_data,
+    wrap_untrusted_case_data_paged, wrap_untrusted_data, wrap_untrusted_search_results,
 };

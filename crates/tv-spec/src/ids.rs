@@ -289,16 +289,9 @@ pub struct SafeRelPath(String);
 impl SafeRelPath {
     pub fn parse(raw: impl Into<String>) -> Result<Self, SpecError> {
         let s = raw.into();
-        if s.is_empty()
-            || s.starts_with('/')
-            || s.ends_with('/')
-            || s.contains('\0')
-            || s.contains('\\')
-        {
-            return Err(SpecError::InvalidRelativePath(s));
-        }
-        if s.split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        if s.contains('\\')
+            || s.chars().any(char::is_control)
+            || s.split('/').any(|seg| matches!(seg, "" | "." | ".."))
         {
             return Err(SpecError::InvalidRelativePath(s));
         }
@@ -332,10 +325,13 @@ impl JsonSchema for SafeRelPath {
     }
 
     fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        let non_dot = r"[^./\\\x00-\x1f\x7f-\x9f]";
+        let path_char = r"[^/\\\x00-\x1f\x7f-\x9f]";
+        let segment = format!(r"(?:\.?{non_dot}|\.\.{path_char}){path_char}*");
         json_schema!({
             "type": "string",
             "minLength": 1,
-            "pattern": "^(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.[^/\\\\\\x00]+))(?:/(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.(?:[^./\\\\\\x00][^/\\\\\\x00]*|\\.[^/\\\\\\x00]+)))*$"
+            "pattern": format!("^{segment}(?:/{segment})*$")
         })
     }
 }

@@ -1,17 +1,21 @@
+mod initialization;
+
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use tv_index::{DEFAULT_CACHE_MAX_BYTES, SecureCache, SqliteIndex};
+use crate::backend::VaultOptions;
+pub use initialization::ensure_vault_initialized;
+pub(crate) use initialization::initialize;
+use tv_index::directory::{MissingDirectory, checked_directory};
 use tv_spec::ArchivePolicy;
-use tv_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, OpenDalVault, SanitizedVaultReader, VaultBackend,
-    VaultError, VaultMeta,
-};
 
+/// Local archive paths and the active primary storage selection.
 #[derive(Debug, Clone)]
 pub struct VaultPaths {
+    pub(crate) options: VaultOptions,
+    pub(crate) explicit_vault_dir: bool,
     pub root: PathBuf,
     pub index_db: PathBuf,
     pub staging_dir: PathBuf,
@@ -23,22 +27,108 @@ pub struct VaultPaths {
     pub policy_file: PathBuf,
 }
 
-fn read_regular_policy_file(path: &Path, label: &str) -> Result<Option<ArchivePolicy>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+pub(crate) fn read_regular_text(
+    path: &Path,
+    label: &str,
+    private: bool,
+) -> Result<Option<String>, String> {
+    if private && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        checked_directory(parent, MissingDirectory::Allow)
+            .map_err(|e| format!("invalid {label} parent: {e}"))?;
+    }
+    let metadata = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(format!("{label} must be a regular non-symlink file")),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("stat {label} failed: {e}")),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("{label} must be a regular non-symlink file"));
+    let file = fs::File::open(path).map_err(|e| format!("open {label} failed: {e}"))?;
+    let actual = file
+        .metadata()
+        .map_err(|e| format!("stat opened {label} failed: {e}"))?;
+    if !actual.is_file() || metadata.file_type() != actual.file_type() {
+        return Err(format!("{label} changed while opening"));
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {label} failed: {e}"))?;
-    let parsed = ArchivePolicy::parse_toml(&raw)
-        .map_err(|_| format!("invalid {label}: check TOML syntax and policy fields"))?;
-    Ok(Some(parsed))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != (actual.dev(), actual.ino()) {
+            return Err(format!("{label} changed while opening"));
+        }
+        if private && (actual.nlink() != 1 || actual.mode() & 0o077 != 0) {
+            return Err(format!(
+                "{label} must be a private, single-link file (0600)"
+            ));
+        }
+    }
+    let limit = if private { 64 * 1024 } else { 1024 * 1024 };
+    let mut text = String::new();
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read {label} failed: {e}"))?;
+    if text.len() as u64 > limit {
+        return Err(format!("{label} exceeds {limit} bytes"));
+    }
+    Ok(Some(text))
+}
+
+pub(crate) fn toml_diagnostic(label: &str, raw: &str, error: &toml::de::Error) -> String {
+    let location = error
+        .span()
+        .and_then(|span| raw.get(..span.start))
+        .map(|prefix| {
+            let line = prefix.lines().count().max(1) + usize::from(prefix.ends_with('\n'));
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .map_or(1, |s| s.chars().count() + 1);
+            format!(" at line {line}, column {column}")
+        })
+        .unwrap_or_default();
+    // TOML's Display includes the source line and serde can quote input values in message().
+    let message = error.message();
+    let reason = if message.starts_with("invalid type") {
+        message
+            .rsplit_once(", expected ")
+            .map_or("invalid field type".to_owned(), |(_, expected)| {
+                format!("invalid field type, expected {expected}")
+            })
+    } else if message.starts_with("unknown field") {
+        "unknown field".into()
+    } else if message.starts_with("unknown variant") {
+        "unrecognized value for this field".into()
+    } else if message.starts_with("duplicate") {
+        "duplicate key or table".into()
+    } else if message.contains("unsupported schema_version") {
+        "unsupported schema_version, expected 0.1 or 0.2".into()
+    } else if message.contains("vault_only")
+        || message.contains("entries must be non-empty")
+        || message.starts_with("missing field")
+    {
+        message.to_owned()
+    } else {
+        message
+            .split(['\n', '\r', '\x60', '\'', '"'])
+            .next()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("TOML parse error")
+            .trim()
+            .to_owned()
+    };
+    format!("invalid {label}{location}: {reason}. Check TOML syntax and fields")
+}
+
+fn read_regular_policy_file(path: &Path, label: &str) -> Result<Option<ArchivePolicy>, String> {
+    let Some(raw) = read_regular_text(path, label, false)? else {
+        return Ok(None);
+    };
+    toml::from_str::<ArchivePolicy>(&raw)
+        .map(Some)
+        .map_err(|error| toml_diagnostic(label, &raw, &error))
 }
 
 impl VaultPaths {
+    /// Resolve explicit paths before environment overrides and platform defaults.
     #[must_use]
     pub fn resolve(override_home: Option<&Path>, override_vault_dir: Option<&Path>) -> Self {
         let root = override_home
@@ -51,6 +141,8 @@ impl VaultPaths {
         let keys_dir = root.join("keys");
 
         Self {
+            options: VaultOptions::default(),
+            explicit_vault_dir: override_vault_dir.is_some(),
             index_db: root.join("index.sqlite"),
             staging_dir: root.join("staging"),
             cache_dir: root.join("cache"),
@@ -63,11 +155,22 @@ impl VaultPaths {
         }
     }
 
+    pub(crate) fn checked_root(&self) -> Result<PathBuf, String> {
+        let root = checked_directory(&self.root, MissingDirectory::Allow)
+            .map_err(|e| format!("invalid vault home: {e}"))?;
+        if root.parent().is_none() {
+            return Err("vault home must be a dedicated directory".into());
+        }
+        Ok(root)
+    }
+
+    /// Read and validate an optional user policy, without echoing its contents.
     pub fn load_policy(&self) -> Result<Option<ArchivePolicy>, String> {
         read_regular_policy_file(&self.policy_file, "policy.toml")
     }
 }
 
+/// Find the nearest archive policy up to the repository boundary.
 pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, String> {
     let Some(start) = cwd else {
         return Ok(None);
@@ -89,152 +192,32 @@ pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, Str
     Ok(None)
 }
 
+/// Home directory used for default session and archive locations.
 #[must_use]
 pub fn default_home_dir() -> PathBuf {
     env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
+/// Default T3 Code state database.
 #[must_use]
 pub fn default_t3_db() -> PathBuf {
     default_home_dir().join(".t3/userdata/statev2.sqlite")
 }
 
+/// Default Codex state and rollout directory.
 #[must_use]
 pub fn default_codex_dir() -> PathBuf {
     default_home_dir().join(".codex")
 }
 
+/// Default Claude Code project logs.
 #[must_use]
 pub fn default_claude_dir() -> PathBuf {
     default_home_dir().join(".claude/projects")
 }
 
+/// Default `OpenCode` session database.
 #[must_use]
 pub fn default_opencode_db() -> PathBuf {
     default_home_dir().join(".local/share/opencode/opencode.db")
-}
-
-#[cfg(unix)]
-fn chmod_0700(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("chmod 0700 {} failed: {e}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn chmod_0700(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "refusing non-directory or symlink at {}",
-                    dir.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(dir)
-                .map_err(|err| format!("create dir {} failed: {err}", dir.display()))?;
-            let meta = fs::symlink_metadata(dir)
-                .map_err(|err| format!("stat dir {} failed: {err}", dir.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "refusing non-directory or symlink at {}",
-                    dir.display()
-                ));
-            }
-        }
-        Err(e) => return Err(format!("stat dir {} failed: {e}", dir.display())),
-    }
-    chmod_0700(dir)
-}
-
-fn ensure_key_file_slot(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "key path must be a regular non-symlink file: {}",
-                    path.display()
-                ));
-            }
-            Ok(true)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("stat key file {} failed: {e}", path.display())),
-    }
-}
-
-pub async fn ensure_vault_initialized(paths: &VaultPaths) -> Result<VaultMeta, String> {
-    for dir in [
-        &paths.root,
-        &paths.staging_dir,
-        &paths.cache_dir,
-        &paths.vault_dir,
-        &paths.keys_dir,
-    ] {
-        ensure_private_dir(dir)?;
-    }
-
-    let san_keys = if ensure_key_file_slot(&paths.sanitized_key)? {
-        AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(|e| e.to_string())?
-    } else {
-        let generated = AgeSanitizedKeyRing::generate();
-        generated
-            .save_file_0600(&paths.sanitized_key)
-            .map_err(|e| e.to_string())?;
-        generated
-    };
-
-    let raw_keys = if ensure_key_file_slot(&paths.raw_key)? {
-        AgeRawKeyRing::load_file(&paths.raw_key).map_err(|e| e.to_string())?
-    } else {
-        let generated = AgeRawKeyRing::generate();
-        generated
-            .save_file_0600(&paths.raw_key)
-            .map_err(|e| e.to_string())?;
-        generated
-    };
-
-    if san_keys.recipient_string() == raw_keys.recipient_string() {
-        return Err("split-key violation: sanitized and raw keys must be distinct".to_owned());
-    }
-
-    let _idx = SqliteIndex::open(&paths.index_db).map_err(|e| e.to_string())?;
-    let _cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
-        .map_err(|e| e.to_string())?;
-
-    let vault = OpenDalVault::fs("primary", paths.vault_dir.clone()).map_err(|e| e.to_string())?;
-    let meta = match vault.get_vault_meta().await {
-        Ok(existing) => {
-            if existing.sanitized_recipient != san_keys.recipient_string()
-                || existing.raw_recipient != raw_keys.recipient_string()
-                || existing.sanitized_recipient == existing.raw_recipient
-            {
-                return Err(
-                    "vault.meta.json recipients do not match local split-key files".to_owned(),
-                );
-            }
-            existing
-        }
-        Err(VaultError::NotFound(_)) => {
-            let fresh = VaultMeta {
-                format_version: "0.2".to_owned(),
-                hash_algorithm: "blake3".to_owned(),
-                raw_recipient: raw_keys.recipient_string(),
-                sanitized_recipient: san_keys.recipient_string(),
-            };
-            vault
-                .put_vault_meta(&fresh)
-                .await
-                .map_err(|e| e.to_string())?;
-            fresh
-        }
-        Err(other) => return Err(format!("read vault.meta.json failed: {other}")),
-    };
-    Ok(meta)
 }

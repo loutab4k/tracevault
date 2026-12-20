@@ -1,0 +1,6 @@
+---
+source: crates/tv-export/tests/export_suite.rs
+expression: snapshot
+---
+{"instance_id":"case-open","repo":"case-open","problem_statement":"case-open","verification_commands":["cargo test"],"outcome":"success","patch_hints":["use case-open"],"error_tags":["timeout"]}
+{"instance_id":"case-private","repo":"case-private","problem_statement":"case-private","verification_commands":["cargo test"],"outcome":"failure","patch_hints":["use case-private"],"error_tags":["timeout"]}

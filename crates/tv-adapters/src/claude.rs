@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -8,8 +9,13 @@ use tv_spec::{Actor, EventType, SafeFilename};
 use crate::hash::{safe_id_part, sha256_digest, truncate_chars};
 use crate::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
-    SourceSession,
+    SourceSession, numeric_exit_code, outcome_from_events,
 };
+
+const MAX_CLAUDE_FILE_BYTES: u64 = crate::DEFAULT_MAX_DECOMPRESSED_BYTES;
+const HEAD_BYTES: u64 = 512 * 1024;
+const HEAD_LINES: usize = 64;
+const TAIL_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeAdapter {
@@ -63,7 +69,7 @@ fn visit_jsonl(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AdapterError> {
         }
         if meta.is_dir() {
             visit_jsonl(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
             out.push(path);
         }
     }
@@ -156,16 +162,17 @@ fn push_claude_block(
                 .get("tool_use_id")
                 .and_then(Value::as_str)
                 .unwrap_or(uuid);
-            let is_error = obj
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let is_error = obj.get("is_error").and_then(Value::as_bool);
+            let exit_code = obj
+                .get("exit_code")
+                .and_then(numeric_exit_code)
+                .or_else(|| is_error.map(i32::from));
             let content = match obj.get("content") {
                 Some(Value::String(s)) => s.clone(),
                 Some(other) => serde_json::to_string(other).unwrap_or_default(),
                 None => String::new(),
             };
-            let ev_type = if is_error {
+            let ev_type = if is_error == Some(true) || exit_code.is_some_and(|code| code != 0) {
                 EventType::Error
             } else {
                 EventType::ToolResult
@@ -178,7 +185,7 @@ fn push_claude_block(
                 content,
             );
             ev.parent_span_id = Some(format!("claude:tool:{tool_use_id}"));
-            ev.exit_code = is_error.then_some(1);
+            ev.exit_code = exit_code;
             out.push(ev);
         }
         _ => {}
@@ -193,20 +200,13 @@ fn extract_claude_content(
     out: &mut Vec<RawAdapterEvent>,
 ) {
     match msg.get("content") {
-        Some(Value::String(s)) if !s.is_empty() => out.push(RawAdapterEvent {
-            span_id: format!("claude:{uuid}"),
-            parent_span_id: None,
-            ts: ts.to_owned(),
-            source: "claude".to_owned(),
+        Some(Value::String(s)) if !s.is_empty() => out.push(base_claude_event(
+            format!("claude:{uuid}"),
+            ts,
             actor,
-            event_type: EventType::Message,
-            tool_name: None,
-            exit_code: None,
-            tokens: None,
-            duration_ms: None,
-            raw_content: s.clone(),
-            reasoning: None,
-        }),
+            EventType::Message,
+            s.clone(),
+        )),
         Some(Value::Array(blocks)) => {
             for (idx, block) in blocks.iter().enumerate() {
                 if let Some(obj) = block.as_object() {
@@ -218,14 +218,156 @@ fn extract_claude_content(
     }
 }
 
-fn parse_claude_records(text: &str) -> Vec<Map<String, Value>> {
-    text.lines()
-        .filter(|ln| !ln.trim().is_empty())
-        .filter_map(|ln| match serde_json::from_str::<Value>(ln) {
-            Ok(Value::Object(m)) => Some(m),
-            _ => None,
+fn user_title(record: &Value) -> Option<String> {
+    let message = record.get("message")?;
+    if message
+        .get("role")
+        .or_else(|| record.get("type"))?
+        .as_str()?
+        != "user"
+    {
+        return None;
+    }
+    let text = match message.get("content")? {
+        Value::String(s) => s.as_str(),
+        Value::Array(blocks) => blocks.iter().find_map(|block| {
+            if block.get("type")?.as_str()? == "text" {
+                block.get("text")?.as_str().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        })?,
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then(|| truncate_chars(text.trim(), 120))
+}
+
+fn discover_file(path: &Path, stem: &str) -> io::Result<DiscoveredSession> {
+    let mut file = File::open(path)?;
+    let mut cwd = None;
+    let mut title = None;
+    let head = BufReader::new((&mut file).take(HEAD_BYTES));
+    for line in head.split(b'\n').take(HEAD_LINES) {
+        let Ok(record) = serde_json::from_slice::<Value>(&line?) else {
+            continue;
+        };
+        if cwd.is_none() {
+            cwd = record
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        if title.is_none() {
+            title = user_title(&record);
+        }
+        if cwd.is_some() && title.is_some() {
+            break;
+        }
+    }
+
+    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES + 1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES + 1).read_to_end(&mut tail)?;
+    let complete = if start == 0 {
+        tail.as_slice()
+    } else {
+        tail.splitn(2, |byte| *byte == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+    };
+    let updated_at = complete
+        .rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|r| {
+            r.get("timestamp")?
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         })
-        .collect()
+        .unwrap_or_default();
+    Ok(DiscoveredSession {
+        source: "claude".to_owned(),
+        native_id: stem.to_owned(),
+        title: title.unwrap_or_else(|| stem.to_owned()),
+        cwd,
+        updated_at,
+    })
+}
+
+fn load_transcript(path: &Path) -> Result<Bytes, AdapterError> {
+    let source_error = |e| AdapterError::SourceIo(format!("read claude session failed: {e}"));
+    let too_large = || AdapterError::MalformedRecord("Claude session exceeds 128 MiB".to_owned());
+    let file = File::open(path).map_err(source_error)?;
+    let len = file.metadata().map_err(source_error)?.len();
+    if len > MAX_CLAUDE_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
+    file.take(MAX_CLAUDE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(source_error)?;
+    if raw.len() as u64 > MAX_CLAUDE_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(Bytes::from(raw))
+}
+
+fn push_record(
+    rec: &Map<String, Value>,
+    index: usize,
+    ts: &str,
+    events: &mut Vec<RawAdapterEvent>,
+    models: &mut Vec<String>,
+) {
+    let uuid = rec
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("line-{index}"), str::to_owned);
+    if rec.get("type").and_then(Value::as_str) == Some("error")
+        || rec.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+    {
+        let content = rec
+            .get("message")
+            .map(|m| m.get("content").unwrap_or(m))
+            .map(|value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned)
+            })
+            .unwrap_or_default();
+        events.push(base_claude_event(
+            format!("claude:{uuid}"),
+            ts,
+            Actor::System,
+            EventType::Error,
+            content,
+        ));
+        return;
+    }
+    let Some(msg) = rec.get("message").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(model) = msg
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && !models.iter().any(|m| m == model)
+    {
+        models.push(model.to_owned());
+    }
+    let role = msg
+        .get("role")
+        .and_then(Value::as_str)
+        .or_else(|| rec.get("type").and_then(Value::as_str))
+        .unwrap_or("system");
+    let actor = match role {
+        "user" => Actor::User,
+        "assistant" => Actor::Assistant,
+        _ => Actor::System,
+    };
+    extract_claude_content(msg, ts, &uuid, actor, events);
 }
 
 impl SourceAdapter for ClaudeAdapter {
@@ -239,50 +381,19 @@ impl SourceAdapter for ClaudeAdapter {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let raw = fs::read_to_string(&path).unwrap_or_default();
-            let records = parse_claude_records(&raw);
-            let cwd = records
-                .iter()
-                .find_map(|r| r.get("cwd").and_then(Value::as_str))
-                .map(PathBuf::from);
-            let updated_at = records
-                .iter()
-                .rev()
-                .find_map(|r| r.get("timestamp").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_owned();
-            let title = records
-                .iter()
-                .find_map(|r| {
-                    if r.get("type").and_then(Value::as_str) == Some("user") {
-                        r.get("message")
-                            .and_then(Value::as_object)
-                            .and_then(|m| m.get("content"))
-                            .and_then(Value::as_str)
-                            .map(|s| truncate_chars(s.trim(), 120))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| stem.to_owned());
-            sessions.push(DiscoveredSession {
-                source: "claude".to_owned(),
-                native_id: stem.to_owned(),
-                title,
-                cwd,
-                updated_at,
-            });
+            sessions.push(discover_file(&path, stem).map_err(|e| {
+                AdapterError::SourceIo(format!("discover Claude session failed: {e}"))
+            })?);
         }
         Ok(sessions)
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
         let path = self.find_session_file(native_id)?;
-        let raw_vec = fs::read(&path)
-            .map_err(|e| AdapterError::SourceIo(format!("read claude session failed: {e}")))?;
-        let raw_bytes = Bytes::from(raw_vec);
-        let text = String::from_utf8_lossy(&raw_bytes);
-        let records = parse_claude_records(&text);
+        let raw_bytes = load_transcript(&path)?;
+        let records = raw_bytes
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Map<String, Value>>(line).ok());
 
         let mut events = Vec::new();
         let mut models = Vec::new();
@@ -291,9 +402,12 @@ impl SourceAdapter for ClaudeAdapter {
         let mut created_at = String::new();
         let mut updated_at = String::new();
 
-        for (idx, rec) in records.iter().enumerate() {
+        for (idx, rec) in records.enumerate() {
             if cwd.is_none()
-                && let Some(c) = rec.get("cwd").and_then(Value::as_str)
+                && let Some(c) = rec
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
             {
                 cwd = Some(PathBuf::from(c));
             }
@@ -309,32 +423,7 @@ impl SourceAdapter for ClaudeAdapter {
                 }
                 ts.clone_into(&mut updated_at);
             }
-            let uuid = rec
-                .get("uuid")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("line-{idx}"), str::to_owned);
-            let Some(msg) = rec.get("message").and_then(Value::as_object) else {
-                continue;
-            };
-            if let Some(model) = msg
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                && !models.iter().any(|m| m == model)
-            {
-                models.push(model.to_owned());
-            }
-            let role = msg
-                .get("role")
-                .and_then(Value::as_str)
-                .or_else(|| rec.get("type").and_then(Value::as_str))
-                .unwrap_or("system");
-            let actor = match role {
-                "user" => Actor::User,
-                "assistant" => Actor::Assistant,
-                _ => Actor::System,
-            };
-            extract_claude_content(msg, ts, &uuid, actor, &mut events);
+            push_record(&rec, idx, ts, &mut events, &mut models);
         }
 
         let first_user_text = events
@@ -364,7 +453,7 @@ impl SourceAdapter for ClaudeAdapter {
             models,
             linked_native_ids: Vec::new(),
             first_user_text,
-            outcome: "success".to_owned(),
+            outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("claude:{native_id}"),
                 source: "claude".to_owned(),

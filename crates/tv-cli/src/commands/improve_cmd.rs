@@ -2,47 +2,60 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use tv_improve::{
-    HoldoutConfig, ImproveError, ProposalEngine, SqliteProposalEngine, evaluate_holdout,
+    CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ProposalEngine,
     write_proposal_atomic,
 };
 use tv_index::SqliteIndex;
 
-use super::{CommandResult, failure, invalid_argument, json_output};
+use super::{CliDataRights, CommandResult, failure, invalid_argument, json_output};
 use crate::paths::VaultPaths;
 
+/// Shared analysis filters and requested operation.
 #[derive(Debug, Args)]
 pub struct ImproveArgs {
+    /// Minimum number of cases required per failure cluster.
     #[arg(long, global = true, default_value_t = HoldoutConfig::default().min_cases_per_cluster)]
     pub min_cases: usize,
+    /// Include these rights tiers, repeated or comma-separated. Client NDA is forbidden.
+    #[arg(long, global = true, value_enum, value_delimiter = ',')]
+    pub allow_rights: Vec<CliDataRights>,
+    /// Restrict every analysis step to one repository ID.
+    #[arg(long, global = true)]
+    pub repo: Option<String>,
     #[command(subcommand)]
     pub command: ImproveCommand,
 }
 
+/// Analysis and proposal operations on searchable cases.
 #[derive(Debug, Subcommand)]
 pub enum ImproveCommand {
-    #[command(about = "Group searchable cases by failure tag")]
+    /// Group searchable cases by failure tag.
     Cluster,
-    #[command(about = "Draft a Fix Ladder proposal for each cluster without applying changes")]
+    /// Draft a Fix Ladder proposal for each cluster without applying changes.
     Propose {
-        #[arg(long, help = "Also save each proposal as a Markdown file")]
+        /// Save each proposal as a Markdown file here.
+        #[arg(long)]
         output_dir: Option<PathBuf>,
     },
-    #[command(about = "Measure failure cluster coverage on held-out cases")]
+    /// Measure failure cluster coverage on held-out cases.
     Eval {
-        #[arg(long, default_value_t = HoldoutConfig::default().holdout_ratio_pct, help = "Percentage of cases to hold out (1 to 50)")]
+        /// Percentage of cases to hold out (1 to 50).
+        #[arg(long, default_value_t = HoldoutConfig::default().holdout_ratio_pct)]
         holdout_ratio: u8,
     },
 }
 
 fn improve_error(error: ImproveError) -> (u8, String) {
     match error {
-        ImproveError::InsufficientEvidence(_) => invalid_argument(error),
+        ImproveError::InsufficientEvidence(_) | ImproveError::ClientNdaNotAllowed => {
+            invalid_argument(error)
+        }
         _ => failure(error),
     }
 }
 
 fn propose(
-    engine: &SqliteProposalEngine<'_>,
+    engine: &CardProposalEngine<'_>,
     min_cases: usize,
     output_dir: Option<&Path>,
     as_json: bool,
@@ -81,8 +94,14 @@ pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> Comm
         config.holdout_ratio_pct = holdout_ratio;
     }
     config.validate().map_err(invalid_argument)?;
+    let filter = ImproveFilter {
+        allowed_rights: (!args.allow_rights.is_empty())
+            .then(|| args.allow_rights.iter().copied().map(Into::into).collect()),
+        repo_id: args.repo.clone(),
+    };
+    filter.validate().map_err(invalid_argument)?;
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
-    let engine = SqliteProposalEngine::new(&index);
+    let engine = CardProposalEngine::new(&index).with_filter(filter);
     match &args.command {
         ImproveCommand::Cluster => {
             let clusters = engine
@@ -104,7 +123,7 @@ pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> Comm
             propose(&engine, args.min_cases, output_dir.as_deref(), as_json)
         }
         ImproveCommand::Eval { .. } => {
-            let report = evaluate_holdout(&index, &config).map_err(improve_error)?;
+            let report = engine.evaluate_holdout(&config).map_err(improve_error)?;
             if as_json {
                 return json_output(&report);
             }

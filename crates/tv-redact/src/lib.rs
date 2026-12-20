@@ -1,5 +1,8 @@
 pub mod engine;
 pub mod entropy;
+mod prefilter;
+mod replacement;
+mod values;
 
 use std::collections::BTreeMap;
 

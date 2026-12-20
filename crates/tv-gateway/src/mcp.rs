@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use tv_index::SearchQuery;
 use tv_spec::{CaseId, HexDigest64, ReadView, RevisionNumber, wrap_untrusted_search_results};
 
+use crate::gateway::MAX_BLOB_CHARS;
 use crate::{Gateway, GatewayError, ReadCaseRequest};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -127,7 +128,7 @@ impl<G: Gateway + 'static> TraceVaultMcpServer<G> {
         let read = Tool::new(
             Cow::Borrowed("read_case"),
             Cow::Borrowed(
-                "Read a sanitized case view (card, outline, events, or blob). Returns untrusted data wrapped in <untrusted_case_data>. Never accesses raw/ or vault_only cases.",
+                "Read a sanitized case view (card, outline, events, or blob). Defaults to the latest verified revision when available. Offset and limit count events for outline/events or characters for blob. When has_more is true, continue at offset + returned. Returns untrusted data wrapped in <untrusted_case_data>. Never accesses raw/ or vault_only cases.",
             ),
             schema_object::<ReadCaseArgs>(),
         )
@@ -179,6 +180,7 @@ impl<G: Gateway + 'static> ServerHandler for TraceVaultMcpServer<G> {
                     date_from: parsed.date_from,
                     date_to: parsed.date_to,
                     limit: parsed.limit.unwrap_or(20).clamp(1, 100),
+                    offset: 0,
                 };
                 let hits = self
                     .gateway
@@ -227,7 +229,10 @@ impl<G: Gateway + 'static> ServerHandler for TraceVaultMcpServer<G> {
                     revision,
                     view,
                     offset: parsed.offset.unwrap_or(0),
-                    limit: parsed.limit.unwrap_or(50).clamp(1, 200),
+                    limit: parsed.limit.unwrap_or(match view {
+                        ReadView::Blob => MAX_BLOB_CHARS,
+                        ReadView::Card | ReadView::Events | ReadView::Outline => 50,
+                    }),
                     blob_ref,
                 };
                 let resp = self

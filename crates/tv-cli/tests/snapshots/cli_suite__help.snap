@@ -1,0 +1,36 @@
+---
+source: crates/tv-cli/tests/cli_suite.rs
+expression: help
+---
+Archive coding sessions, verify encrypted backups and search sanitized cases
+Usage: tracevault [OPTIONS] <COMMAND>
+Commands:
+  init               Create a private archive and bind its two keys to the vault
+  status             Show case counts and verification progress
+  doctor             Check permissions, keys, vault metadata, policy and adapters
+  discover           Find local sessions and PATH plugins without collecting data
+  sync               Collect new or updated sessions and optionally back them up
+  collect            Redact, stage and index one session and its linked artifacts
+  upload-and-verify  Encrypt a staged revision and verify a complete restore
+  scrub              Check both key domains against a stored manifest
+  replicate          Copy verified ciphertext to a separate vault and check it
+  purge-staging      Remove verified staging copies while keeping native sessions
+  list               List recent cases, masking vault-only metadata by default
+  search             Search sanitized cases in the local full-text index
+  read               Read a framed card, outline, event page or text blob
+  export             Export verified, sanitized cases under an explicit rights policy
+  improve            Analyze failures, draft proposals or evaluate held-out cases
+  gc                 Preview cleanup blockers without deleting native sessions
+  tui                Explore searchable cases and verified details in the terminal
+  mcp                Serve read-only, sanitized MCP tools over standard I/O
+  completions        Write a shell completion script to standard output
+  help               Print this message or the help of the given subcommand(s)
+Options:
+      --vault-home <PATH>        Set the directory for keys, index, staging and configuration [env: TRACEVAULT_HOME]
+      --vault-dir <PATH>         Use a local encrypted vault at PATH (default: <vault-home>/vault)
+      --vault-url <URL>          Connect to a tracevaultd HTTP(S) endpoint instead of local storage
+      --vault-token-env <VAR>    Read the primary bearer token from this environment variable
+      --vault-token-file <PATH>  Read the primary bearer token from a private file
+      --json                     Print machine-readable results and JSON errors
+  -h, --help                     Print help
+  -V, --version                  Print version

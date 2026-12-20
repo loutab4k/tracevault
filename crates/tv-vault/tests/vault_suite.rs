@@ -1,3 +1,11 @@
+#[path = "suite/observed.rs"]
+mod observed;
+#[path = "suite/replicate.rs"]
+mod replicate;
+#[cfg(feature = "raw-custody")]
+#[path = "suite/workflow.rs"]
+mod workflow;
+
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
@@ -6,7 +14,7 @@ use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 use tv_vault::{
     AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, OpenDalVault, SanitizedKeyRing,
     SanitizedVaultReader, VaultBackend, VaultError, VaultMeta, blake3_of, open_sanitized_object,
-    open_sanitized_pack, seal_sanitized_object, seal_sanitized_pack,
+    seal_sanitized_object,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -158,7 +166,7 @@ async fn filesystem_replaces_objects_refs_and_metadata_without_truncating_reader
 }
 
 #[tokio::test]
-async fn sanitized_cas_roundtrip_pack_and_tamper_detection_on_memory_and_fs() -> TestResult {
+async fn sanitized_cas_roundtrip_and_tamper_detection_on_memory_and_fs() -> TestResult {
     let keys = AgeSanitizedKeyRing::generate();
     let payload = b"sanitized trajectory event line\n".repeat(120);
     let (digest, ciphertext) = seal_sanitized_object(&payload, &keys)?;
@@ -200,15 +208,6 @@ async fn sanitized_cas_roundtrip_pack_and_tamper_detection_on_memory_and_fs() ->
     let capped = open_sanitized_object(&digest, &fetched, &keys, 64);
     assert!(matches!(capped, Err(VaultError::Crypto(_))));
 
-    let mut entries = BTreeMap::new();
-    entries.insert(digest.clone(), Bytes::from(payload.clone()));
-    let packed = seal_sanitized_pack(&entries, &keys)?;
-    let unpacked = open_sanitized_pack(&packed, &keys, DEFAULT_MAX_DECOMPRESSED_BYTES)?;
-    assert_eq!(
-        unpacked.get(&digest).map(Bytes::as_ref),
-        Some(payload.as_slice())
-    );
-
     let tmp = TempDir::new()?;
     let fs_vault = OpenDalVault::fs("fs-test", tmp.path().join("vault"))?;
     let case_id = CaseId::parse("2026-12-03_t3_10483c2e")?;
@@ -244,10 +243,10 @@ fn identity_file_enforces_0600_permissions_and_never_leaks_secret_in_debug() -> 
     Ok(())
 }
 
-#[cfg(feature = "raw-custody")]
 fn split_key_manifest(
     files: &BTreeMap<tv_spec::SafeRelPath, Bytes>,
 ) -> Result<tv_spec::CaseManifest, Box<dyn std::error::Error>> {
+    #[cfg(feature = "raw-custody")]
     use sha2::{Digest, Sha256};
     use tv_spec::{
         CaseManifest, CaseManifestInit, CaseSignals, DataRights, HexDigest64, LinkConfidence,
@@ -257,6 +256,9 @@ fn split_key_manifest(
     let mut files_sha256 = BTreeMap::new();
     let mut files_blake3 = BTreeMap::new();
     for (rel, data) in files {
+        #[cfg(not(feature = "raw-custody"))]
+        let sha_hex = "1".repeat(64);
+        #[cfg(feature = "raw-custody")]
         let sha_hex = Sha256::digest(data)
             .iter()
             .fold(String::with_capacity(64), |mut acc, b| {
@@ -274,6 +276,7 @@ fn split_key_manifest(
         revision: RevisionNumber::new(1)?,
         data_rights: DataRights::OwnPrivate,
         sensitivity: Sensitivity::Normal,
+        allow_export: true,
         link_confidence: LinkConfidence::Exact,
         project: ProjectMetadata {
             repo_id: Some("github.com/acme/demo".to_owned()),

@@ -1,5 +1,5 @@
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::classification::{Classification, DataRights, Sensitivity};
 use crate::error::SpecError;
@@ -12,12 +12,11 @@ pub const POLICY_SCHEMA_VERSION: &str = "0.2";
 struct RawArchivePolicy {
     #[serde(default = "default_policy_version")]
     schema_version: String,
-    #[serde(default)]
-    data_rights: DataRights,
-    #[serde(default)]
-    default_sensitivity: Sensitivity,
-    #[serde(default)]
-    allow_export: bool,
+    data_rights: Option<DataRights>,
+    default_sensitivity: Option<Sensitivity>,
+    #[serde(default, deserialize_with = "deserialize_export_flag")]
+    #[schemars(with = "bool", skip_serializing_if = "Option::is_none")]
+    allow_export: Option<bool>,
     #[serde(default)]
     redact_extra_patterns: Vec<String>,
     #[serde(default)]
@@ -28,9 +27,12 @@ struct RawArchivePolicy {
 #[serde(try_from = "RawArchivePolicy")]
 pub struct ArchivePolicy {
     schema_version: String,
-    data_rights: DataRights,
-    default_sensitivity: Sensitivity,
-    allow_export: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_rights: Option<DataRights>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_sensitivity: Option<Sensitivity>,
+    #[serde(rename = "allow_export", skip_serializing_if = "Option::is_none")]
+    explicit_allow_export: Option<bool>,
     redact_extra_patterns: Vec<String>,
     exclude_paths: Vec<String>,
 }
@@ -39,13 +41,19 @@ fn default_policy_version() -> String {
     POLICY_SCHEMA_VERSION.to_owned()
 }
 
+fn deserialize_export_flag<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
 impl Default for ArchivePolicy {
     fn default() -> Self {
         Self {
             schema_version: default_policy_version(),
-            data_rights: DataRights::OwnPrivate,
-            default_sensitivity: Sensitivity::Normal,
-            allow_export: false,
+            data_rights: None,
+            default_sensitivity: None,
+            explicit_allow_export: None,
             redact_extra_patterns: Vec::new(),
             exclude_paths: Vec::new(),
         }
@@ -56,12 +64,11 @@ impl TryFrom<RawArchivePolicy> for ArchivePolicy {
     type Error = SpecError;
 
     fn try_from(raw: RawArchivePolicy) -> Result<Self, Self::Error> {
-        let enforced = Classification::new(raw.data_rights, raw.default_sensitivity);
         let policy = Self {
             schema_version: raw.schema_version,
-            data_rights: enforced.data_rights(),
-            default_sensitivity: enforced.sensitivity(),
-            allow_export: raw.allow_export,
+            data_rights: raw.data_rights,
+            default_sensitivity: raw.default_sensitivity,
+            explicit_allow_export: raw.allow_export,
             redact_extra_patterns: raw.redact_extra_patterns,
             exclude_paths: raw.exclude_paths,
         };
@@ -71,6 +78,18 @@ impl TryFrom<RawArchivePolicy> for ArchivePolicy {
 }
 
 impl ArchivePolicy {
+    #[cfg(kani)]
+    pub(crate) fn from_axes(
+        data_rights: Option<DataRights>,
+        default_sensitivity: Option<Sensitivity>,
+    ) -> Self {
+        Self {
+            data_rights,
+            default_sensitivity,
+            ..Self::default()
+        }
+    }
+
     pub fn parse_toml(raw: &str) -> Result<Self, SpecError> {
         let raw_policy: RawArchivePolicy =
             toml::from_str(raw).map_err(|e| SpecError::PolicyParse(e.to_string()))?;
@@ -84,7 +103,7 @@ impl ArchivePolicy {
                 self.schema_version
             )));
         }
-        if self.allow_export && self.classification().is_vault_only() {
+        if self.allow_export() && self.classification().is_vault_only() {
             return Err(SpecError::InvalidPolicy(
                 "vault_only (client_nda or secret) policy cannot set allow_export = true"
                     .to_owned(),
@@ -116,9 +135,16 @@ impl ArchivePolicy {
         &self.schema_version
     }
 
+    /// Vault-home policy requires an explicit grant.
     #[must_use]
     pub const fn allow_export(&self) -> bool {
-        self.allow_export
+        matches!(self.explicit_allow_export, Some(true))
+    }
+
+    /// A repository vetoes export only with an explicit false.
+    #[must_use]
+    pub const fn explicit_allow_export(&self) -> Option<bool> {
+        self.explicit_allow_export
     }
 
     #[must_use]
@@ -132,8 +158,41 @@ impl ArchivePolicy {
     }
 
     #[must_use]
+    pub const fn explicit_data_rights(&self) -> Option<DataRights> {
+        self.data_rights
+    }
+
+    #[must_use]
+    pub const fn explicit_sensitivity(&self) -> Option<Sensitivity> {
+        self.default_sensitivity
+    }
+
+    #[must_use]
+    pub fn apply_to_axes(
+        &self,
+        rights: Option<DataRights>,
+        sensitivity: Option<Sensitivity>,
+    ) -> (Option<DataRights>, Option<Sensitivity>) {
+        let rights = rights.max(self.data_rights);
+        let sensitivity = sensitivity
+            .max(self.default_sensitivity)
+            .max(rights.and_then(DataRights::minimum_sensitivity));
+        (rights, sensitivity)
+    }
+
+    #[must_use]
+    pub const fn data_rights(&self) -> DataRights {
+        self.classification().data_rights()
+    }
+
+    #[must_use]
+    pub const fn default_sensitivity(&self) -> Sensitivity {
+        self.classification().sensitivity()
+    }
+
+    #[must_use]
     pub const fn classification(&self) -> Classification {
-        Classification::new(self.data_rights, self.default_sensitivity)
+        Classification::from_axes(self.data_rights, self.default_sensitivity)
     }
 
     #[must_use]
@@ -143,21 +202,12 @@ impl ArchivePolicy {
         user_policy: Option<&Self>,
         existing: Option<Classification>,
     ) -> Classification {
-        let mut eff: Option<Classification> = None;
-        for candidate in [
-            cli_override,
-            repo_policy.map(Self::classification),
-            user_policy.map(Self::classification),
+        Classification::resolve_layers(
+            cli_override.map(Classification::data_rights),
+            cli_override.map(Classification::sensitivity),
+            repo_policy,
+            user_policy,
             existing,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            eff = Some(match eff {
-                Some(prev) => prev.ratchet(candidate),
-                None => candidate,
-            });
-        }
-        eff.unwrap_or_default()
+        )
     }
 }

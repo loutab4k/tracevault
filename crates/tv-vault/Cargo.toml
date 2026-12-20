@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
@@ -13,6 +16,13 @@ workspace = true
 [features]
 default = []
 raw-custody = ["dep:chrono", "dep:sha2"]
+cloud-backends = [
+  "opendal/services-s3",
+  "opendal/services-webdav",
+  "opendal/services-gdrive",
+  "opendal/http-transport-reqwest-rustls",
+]
+remote-http = ["dep:reqwest", "dep:url"]
 
 [dependencies]
 age.workspace = true
@@ -20,12 +30,15 @@ blake3.workspace = true
 bytes.workspace = true
 chrono = { workspace = true, optional = true }
 opendal.workspace = true
+reqwest = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
+tempfile.workspace = true
 thiserror.workspace = true
 tv-spec.workspace = true
+url = { workspace = true, optional = true }
 zstd.workspace = true
 
 [dev-dependencies]

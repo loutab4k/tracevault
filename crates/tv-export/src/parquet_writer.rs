@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::BufRead;
 use std::sync::{Arc, LazyLock};
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
@@ -10,6 +11,9 @@ use tv_spec::{Actor, DataRights, EventSpan, EventType, HexDigest64};
 
 use crate::ExportError;
 use crate::exporter::Trajectory;
+
+const MAX_ROWS: usize = 4096;
+const TARGET_BYTES: usize = 8 * 1024 * 1024;
 
 static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     use DataType::{Int32, UInt32, UInt64, Utf8};
@@ -37,15 +41,93 @@ static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-pub(super) fn new(file: &mut File) -> Result<ArrowWriter<&mut File>, ExportError> {
-    let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .build();
-    Ok(ArrowWriter::try_new(
-        file,
-        Arc::clone(&SCHEMA),
-        Some(properties),
-    )?)
+pub(super) struct ParquetWriter<'a> {
+    inner: ArrowWriter<&'a mut File>,
+    // Count pending events and previously submitted batches in the same row group.
+    group_bytes: usize,
+}
+
+impl<'a> ParquetWriter<'a> {
+    pub fn new(file: &'a mut File) -> Result<Self, ExportError> {
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_max_row_group_row_count(Some(MAX_ROWS))
+            .build();
+        Ok(Self {
+            inner: ArrowWriter::try_new(file, Arc::clone(&SCHEMA), Some(properties))?,
+            group_bytes: 0,
+        })
+    }
+
+    pub fn write(&mut self, data: &Trajectory, reader: impl BufRead) -> Result<usize, ExportError> {
+        let card = &data.card;
+        let repeated_bytes = card.title.len()
+            + card.outcome.len()
+            + card.repo_id.as_deref().map_or(0, str::len)
+            + card.case_id.as_str().len()
+            + rights(data.rights).len();
+        let mut batch = Vec::new();
+        let count = data.events(reader, |event| {
+            let bytes = repeated_bytes + event_bytes(&event);
+            if self.group_bytes != 0 && self.group_bytes + bytes > TARGET_BYTES {
+                self.write_batch(data, &mut batch)?;
+                self.inner.flush()?;
+                self.group_bytes = 0;
+            }
+            batch.push(event);
+            self.group_bytes += bytes;
+            if self.inner.in_progress_rows() + batch.len() >= MAX_ROWS {
+                self.write_batch(data, &mut batch)?;
+                self.group_bytes = 0;
+            }
+            Ok(())
+        })?;
+        self.write_batch(data, &mut batch)?;
+        Ok(count)
+    }
+
+    fn write_batch(
+        &mut self,
+        data: &Trajectory,
+        events: &mut Vec<EventSpan>,
+    ) -> Result<(), ExportError> {
+        if !events.is_empty() {
+            let batch = RecordBatch::try_new(Arc::clone(&SCHEMA), columns(data, events))?;
+            self.inner.write(&batch)?;
+            events.clear();
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), ExportError> {
+        self.inner.close()?;
+        Ok(())
+    }
+}
+
+fn event_bytes(event: &EventSpan) -> usize {
+    size_of::<EventSpan>()
+        + event.content.len()
+        + event.reasoning.as_deref().map_or(0, str::len)
+        + event.span_id.len()
+        + event.parent_span_id.as_deref().map_or(0, str::len)
+        + event.ts.len()
+        + event.source.len()
+        + actor(event).len()
+        + kind(event).len()
+        + event.tool_name.as_deref().map_or(0, str::len)
+        + event
+            .blob_ref
+            .as_ref()
+            .map_or(0, |digest| digest.as_str().len())
+}
+
+fn rights(value: DataRights) -> &'static str {
+    match value {
+        DataRights::OwnOpen => "own_open",
+        DataRights::OwnPrivate => "own_private",
+        DataRights::ClientNda => "client_nda",
+    }
 }
 
 fn actor(event: &EventSpan) -> &'static str {
@@ -69,11 +151,6 @@ fn kind(event: &EventSpan) -> &'static str {
 
 fn columns(data: &Trajectory, events: &[EventSpan]) -> Vec<ArrayRef> {
     let card = &data.card;
-    let rights = match data.rights {
-        DataRights::OwnOpen => "own_open",
-        DataRights::OwnPrivate => "own_private",
-        DataRights::ClientNda => "client_nda",
-    };
     let repeated = |s: Option<&str>| -> ArrayRef {
         Arc::new(StringArray::from_iter(std::iter::repeat_n(s, events.len())))
     };
@@ -83,7 +160,7 @@ fn columns(data: &Trajectory, events: &[EventSpan]) -> Vec<ArrayRef> {
     vec![
         repeated(Some(card.case_id.as_str())),
         Arc::new(UInt32Array::from(vec![data.revision.get(); events.len()])),
-        repeated(Some(rights)),
+        repeated(Some(rights(data.rights))),
         repeated(card.repo_id.as_deref()),
         repeated(Some(&card.outcome)),
         repeated(Some(&card.title)),
@@ -104,21 +181,4 @@ fn columns(data: &Trajectory, events: &[EventSpan]) -> Vec<ArrayRef> {
         text(|e| e.reasoning.as_deref()),
         text(|e| e.blob_ref.as_ref().map(HexDigest64::as_str)),
     ]
-}
-
-pub(super) fn write(
-    writer: &mut ArrowWriter<&mut File>,
-    data: &Trajectory,
-) -> Result<(), ExportError> {
-    let card = &data.card;
-    let repeated_bytes = card.title.len()
-        + card.outcome.len()
-        + card.repo_id.as_ref().map_or(0, String::len)
-        + card.case_id.as_str().len();
-    let batch_size = (8 * 1024 * 1024 / repeated_bytes).clamp(1, 8192);
-    for events in data.events.chunks(batch_size) {
-        let batch = RecordBatch::try_new(Arc::clone(&SCHEMA), columns(data, events))?;
-        writer.write(&batch)?;
-    }
-    Ok(())
 }

@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "tracevault"
@@ -19,11 +22,13 @@ blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tv-adapters.workspace = true
 tv-export.workspace = true
 tv-gateway.workspace = true
@@ -31,7 +36,13 @@ tv-improve.workspace = true
 tv-index.workspace = true
 tv-redact.workspace = true
 tv-spec.workspace = true
-tv-vault = { workspace = true, features = ["raw-custody"] }
+tv-vault = { workspace = true, features = ["raw-custody", "cloud-backends", "remote-http"] }
 
 [dev-dependencies]
+insta.workspace = true
 tempfile.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/tracevault-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "tracevault{ binary-ext }"
+pkg-fmt = "tgz"

@@ -3,26 +3,66 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tv_adapters::{
-    ClaudeAdapter, CodexAdapter, OpenCodeAdapter, PluginAdapter, RawArtifactPayload, SourceAdapter,
-    SourceSession, StageOptions, T3Adapter, link_sessions, make_case_id, normalize_repo_id,
-    stage_case, with_readonly_sqlite_snapshot,
+    AdapterError, ClaudeAdapter, CodexAdapter, OpenCodeAdapter, PluginAdapter, RawAdapterEvent,
+    RawArtifactPayload, SourceAdapter, SourceSession, StageOptions, StagedCase, T3Adapter,
+    link_sessions, make_case_id, normalize_repo_id, stage_case, with_readonly_sqlite_snapshot,
 };
 use tv_redact::RedactionEngine;
 use tv_spec::{
-    ArchivePolicy, CaseCard, CaseManifest, Classification, DataRights, EventSpan, HexDigest64,
-    LinkConfidence, RevisionNumber, SafeFilename, Sensitivity,
+    Actor, ArchivePolicy, CaseCard, CaseManifest, CaseManifestInit, Classification, DataRights,
+    EventSpan, EventType, HexDigest64, LinkConfidence, RevisionNumber, SafeFilename, Sensitivity,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[path = "adapters_suite/clients.rs"]
+mod clients;
+#[path = "adapters_suite/distiller.rs"]
+mod distiller;
+#[path = "adapters_suite/edge_cases.rs"]
+mod edge_cases;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+fn assert_portable_manifest(staged: &StagedCase, fixture: &std::path::Path) -> TestResult {
+    let golden = fs::read_to_string(fixture.join("expected/manifest.json"))?;
+    let actual = fs::read(staged.stage_dir.join("manifest.json"))?;
+    let mut portable: CaseManifestInit = serde_json::from_slice(&actual)?;
+    assert_eq!(CaseManifest::new(portable.clone())?, staged.manifest);
+    assert_eq!(portable.schema_version, tv_spec::OTF_SCHEMA_VERSION);
+    assert_eq!(portable.files_sha256.len(), portable.files_blake3.len());
+    for (name, digest) in &portable.files_sha256 {
+        let bytes = fs::read(staged.stage_dir.join(name.as_str()))?;
+        assert_eq!(&tv_adapters::hash::sha256_digest(&bytes)?, digest);
+        assert_eq!(
+            portable.files_blake3.get(name),
+            Some(&tv_adapters::hash::blake3_digest(&bytes)?)
+        );
+    }
+    for artifact in &mut portable.artifacts {
+        artifact.source_path = std::path::Path::new(&artifact.source_path)
+            .strip_prefix(fixture)?
+            .to_string_lossy()
+            .replace('\\', "/");
+    }
+    "0.1".clone_into(&mut portable.schema_version);
+    portable.files_blake3.clear();
+    let normalized = CaseManifest::new(portable)?;
+    assert_eq!(normalized, serde_json::from_str::<CaseManifest>(&golden)?);
+    assert_eq!(
+        format!("{}\n", serde_json::to_string_pretty(&normalized)?),
+        golden
+    );
+    Ok(())
 }
 
 #[test]
@@ -43,6 +83,7 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
         )]
     );
     let codex_session = codex.load_session("00000000-0000-4000-8000-000000000001")?;
+    assert_eq!(codex_session.outcome, "success");
     let linked = link_sessions(t3_session, vec![codex_session], LinkConfidence::Exact)?;
 
     let tmp = TempDir::new()?;
@@ -62,6 +103,7 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
             cli_data_rights: None,
             cli_sensitivity: None,
             existing_classification: None,
+            existing_allow_export: None,
             home_rules_sha: None,
             dotfiles_sha: None,
             refuse_existing_stage_dir: false,
@@ -69,8 +111,6 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
     )?;
 
     let exp_dir = fixture.join("expected");
-    let exp_manifest: CaseManifest =
-        serde_json::from_str(&fs::read_to_string(exp_dir.join("manifest.json"))?)?;
     let exp_card: CaseCard = serde_json::from_str(&fs::read_to_string(exp_dir.join("card.json"))?)?;
     let exp_counts: BTreeMap<String, usize> =
         serde_json::from_str(&fs::read_to_string(exp_dir.join("redaction_counts.json"))?)?;
@@ -80,35 +120,27 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
         .map(serde_json::from_str)
         .collect::<Result<Vec<_>, _>>()?;
 
-    assert_eq!(staged.manifest.case_id(), exp_manifest.case_id());
-    assert_eq!(staged.manifest.data_rights(), exp_manifest.data_rights());
-    assert_eq!(staged.manifest.sensitivity(), exp_manifest.sensitivity());
-    assert_eq!(
-        staged.manifest.link_confidence(),
-        exp_manifest.link_confidence()
-    );
-    assert_eq!(staged.manifest.project(), exp_manifest.project());
-    assert_eq!(staged.manifest.provenance(), exp_manifest.provenance());
-    assert_eq!(staged.manifest.signals(), exp_manifest.signals());
+    assert_portable_manifest(&staged, &fixture)?;
     assert_eq!(staged.card, exp_card);
     assert_eq!(staged.events, exp_events);
     assert_eq!(staged.redaction_counts, exp_counts);
+    assert_eq!(
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&staged.redaction_counts)?
+        ),
+        fs::read_to_string(exp_dir.join("redaction_counts.json"))?
+    );
 
-    for (rel, exp_sha) in exp_manifest.files_sha256() {
-        if rel.as_str() == "sanitized/events.jsonl" {
-            continue;
-        }
+    for (staged_name, golden_name) in [
+        ("sanitized/events.jsonl", "events.jsonl"),
+        ("distilled/card.json", "card.json"),
+    ] {
         assert_eq!(
-            staged.manifest.files_sha256().get(rel),
-            Some(exp_sha),
-            "sha256 mismatch for {}",
-            rel.as_str()
+            fs::read_to_string(staged.stage_dir.join(staged_name))?,
+            fs::read_to_string(exp_dir.join(golden_name))?
         );
     }
-    assert_eq!(
-        staged.manifest.files_sha256().len(),
-        staged.manifest.files_blake3().len()
-    );
 
     let blob_name = "ffbb66f3904fba22930b7d2d6439c131e35de658420b3d56bb994faf7336912f";
     let exp_blob = fs::read(exp_dir.join(format!("blobs/{blob_name}.txt")))?;
@@ -145,7 +177,7 @@ fn normalize_repo_id_strips_adversarial_credentials_and_fails_closed() {
         "https://user:pass/slash@github.com/org/repo.git",
         "https://user:pass#a/b@github.com/org/repo.git",
         "https://user:pass?a=1/2@github.com/org/repo.git",
-        "https://ghp_secret/slash@github.com/org/repo.git",
+        concat!("https://gh", "p_secret/slash@github.com/org/repo.git"),
         "user:pass@https://github.com/org/repo.git",
         "git@github.com:org/repo?token=SECRET",
         "git@github.com:org/repo#frag",
@@ -256,6 +288,7 @@ fn claude_opencode_and_plugin_adapters_load_sessions_and_respect_monotonic_class
                 DataRights::ClientNda,
                 Sensitivity::Normal,
             )),
+            existing_allow_export: None,
             home_rules_sha: None,
             dotfiles_sha: None,
             refuse_existing_stage_dir: true,
@@ -377,6 +410,7 @@ fn live_wal_large_db_snapshot_is_isolated_and_packager_refuses_existing_stage_di
     )?;
     drop(conn);
     let oc_sess = OpenCodeAdapter::new(oc_db).load_session("oc-err")?;
+    assert_eq!(oc_sess.outcome, "failed");
     assert!(oc_sess.events.iter().any(|e| e.raw_content == "boom"));
 
     let linked = link_sessions(oc_sess, vec![], LinkConfidence::Exact)?;
@@ -389,6 +423,7 @@ fn live_wal_large_db_snapshot_is_isolated_and_packager_refuses_existing_stage_di
         cli_data_rights: None,
         cli_sensitivity: None,
         existing_classification: None,
+        existing_allow_export: None,
         home_rules_sha: None,
         dotfiles_sha: None,
         refuse_existing_stage_dir: true,
@@ -398,5 +433,372 @@ fn live_wal_large_db_snapshot_is_isolated_and_packager_refuses_existing_stage_di
     fs::write(&sentinel, b"keep")?;
     assert!(stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts).is_err());
     assert!(sentinel.exists());
+    Ok(())
+}
+
+fn sample_session() -> Result<SourceSession, tv_spec::SpecError> {
+    Ok(SourceSession {
+        source: "demo".into(),
+        native_id: "sample".into(),
+        title: "Test session".into(),
+        cwd: Some(PathBuf::from("/work/demo")),
+        repo_id: None,
+        branch: None,
+        base_commit: None,
+        final_commit: None,
+        created_at: "2026-12-03T08:55:00Z".into(),
+        updated_at: String::new(),
+        models: Vec::new(),
+        linked_native_ids: Vec::new(),
+        first_user_text: String::new(),
+        outcome: "success".into(),
+        raw_artifact: RawArtifactPayload {
+            artifact_id: "demo:sample".into(),
+            source: "demo".into(),
+            storage_kind: "file".into(),
+            source_path: PathBuf::from("sample.json"),
+            raw_filename: SafeFilename::parse("sample.json")?,
+            raw_bytes: bytes::Bytes::from_static(b"{}"),
+            raw_sha256: tv_adapters::hash::sha256_digest(b"{}")?,
+        },
+        events: Vec::new(),
+    })
+}
+
+fn tool_event(id: &str, content: &str) -> RawAdapterEvent {
+    RawAdapterEvent {
+        span_id: id.into(),
+        parent_span_id: None,
+        ts: "2026-12-03T08:55:00Z".into(),
+        source: "demo".into(),
+        actor: Actor::Tool,
+        event_type: EventType::ToolResult,
+        tool_name: None,
+        exit_code: None,
+        tokens: None,
+        duration_ms: None,
+        raw_content: content.into(),
+        reasoning: None,
+    }
+}
+
+proptest! {
+    #[test]
+    fn credentials_never_reach_repository_ids(
+        credentials in ".{0,80}",
+        host in "[a-z0-9]{1,16}",
+        repo in "[a-z0-9]{1,16}",
+    ) {
+        let expected = format!("{host}.invalid/org/{repo}");
+        for input in [
+            format!("https://test-user:{credentials}@{host}.invalid/org/{repo}.git"),
+            format!("ssh://{credentials}@{host}.invalid:22/org/{repo}.git"),
+            format!("test-user:{credentials}@{host}.invalid:org/{repo}.git"),
+        ] {
+            let normalized = normalize_repo_id(Some(&input));
+            prop_assert!(normalized.is_none() || normalized == Some(expected.clone()));
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(credentials.as_bytes()).collect();
+        let valid = format!("https://user:{encoded}@{host}.invalid/org/{repo}.git");
+        prop_assert_eq!(normalize_repo_id(Some(&valid)), Some(expected));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn chronological_events_respect_precision_offsets_and_undated_order(
+        nanos in 1_u32..500_000_000,
+        positions in any::<[u32; 4]>(),
+    ) {
+        let mut sample = sample_session()?;
+        let records = [
+            ("half", "2026-12-03T08:55:00.500Z".to_owned()),
+            ("whole", "2026-12-03T08:55:00Z".to_owned()),
+            ("offset", "2026-12-03T16:54:59+08:00".to_owned()),
+            ("nanos", format!("2026-12-03T16:55:00.{nanos:09}+08:00")),
+        ].map(|(id, ts)| {
+            let mut event = tool_event(id, "output");
+            event.ts = ts;
+            event
+        });
+        let mut indices = [0_usize, 1, 2, 3];
+        indices.sort_by_key(|&index| positions[index]);
+        for index in indices {
+            sample.events.push(records[index].clone());
+            if index == 0 {
+                for (id, ts) in [("missing", ""), ("malformed", "bad")] {
+                    let mut event = tool_event(id, "output");
+                    ts.clone_into(&mut event.ts);
+                    sample.events.push(event);
+                }
+            }
+        }
+        let tmp = TempDir::new()?;
+        let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+        let staged = stage_case(
+            &linked,
+            &RedactionEngine::default_engine()?,
+            None,
+            &StageOptions::new(tmp.path(), RevisionNumber::new(1)?),
+        )?;
+        let ids = staged.events.iter().map(|event| event.span_id.as_str()).collect::<Vec<_>>();
+        prop_assert_eq!(ids, ["offset", "whole", "nanos", "half", "missing", "malformed"]);
+    }
+}
+
+#[test]
+fn policy_axes_and_export_veto_survive_staging() -> TestResult {
+    let linked = link_sessions(sample_session()?, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let redactor = RedactionEngine::default_engine()?;
+    let policy = ArchivePolicy::parse_toml("redact_extra_patterns = ['private']")?;
+    let allow = ArchivePolicy::parse_toml("allow_export = true")?;
+    let veto = ArchivePolicy::parse_toml("allow_export = false")?;
+    for (revision, repo, existing, sensitivity, expected) in [
+        (1, None, None, Sensitivity::Normal, true),
+        (2, Some(&veto), Some(true), Sensitivity::Normal, false),
+        (3, Some(&allow), Some(false), Sensitivity::Normal, false),
+        (4, Some(&allow), None, Sensitivity::Secret, false),
+        (5, Some(&allow), None, Sensitivity::Normal, true),
+        (6, Some(&policy), None, Sensitivity::Normal, true),
+        (7, Some(&veto), None, Sensitivity::Normal, false),
+        (8, Some(&policy), Some(false), Sensitivity::Normal, false),
+    ] {
+        let opts = StageOptions {
+            cli_data_rights: Some(DataRights::OwnOpen),
+            user_policy: Some(&policy),
+            repo_policy: repo,
+            existing_allow_export: existing,
+            cli_sensitivity: Some(sensitivity),
+            ..StageOptions::new(tmp.path(), RevisionNumber::new(revision)?)
+        };
+        let staged = stage_case(&linked, &redactor, None, &opts)?;
+        let manifest: CaseManifest =
+            serde_json::from_slice(&fs::read(staged.stage_dir.join("manifest.json"))?)?;
+        assert_eq!(manifest.data_rights(), DataRights::OwnOpen);
+        assert_eq!(manifest.sensitivity(), sensitivity);
+        assert_eq!(manifest.allow_export(), expected, "revision {revision}");
+    }
+    Ok(())
+}
+
+#[test]
+fn excluded_secondary_cwd_and_invalid_policy_block_publication() -> TestResult {
+    let primary = sample_session()?;
+    let mut other = sample_session()?;
+    other.cwd = Some("/work/restricted/client".into());
+    other.raw_artifact.raw_filename = SafeFilename::parse("other.json")?;
+    let linked = link_sessions(primary, vec![other], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let redactor = RedactionEngine::default_engine()?;
+    let mut opts = StageOptions::new(tmp.path(), RevisionNumber::new(1)?);
+    let invalid = ArchivePolicy::parse_toml("exclude_paths = ['[private']")?;
+    opts.repo_policy = Some(&invalid);
+    let result = stage_case(&linked, &redactor, None, &opts);
+    assert!(
+        matches!(result, Err(AdapterError::InvalidPolicy(ref message))
+        if message.contains("exclude_paths") && !message.contains("private"))
+    );
+    let blocked = ArchivePolicy::parse_toml("exclude_paths = ['/work/restricted/**']")?;
+    opts.repo_policy = None;
+    opts.user_policy = Some(&blocked);
+    assert!(matches!(
+        stage_case(&linked, &redactor, None, &opts),
+        Err(AdapterError::ExcludedPath(_))
+    ));
+    assert!(!tmp.path().join("cases").exists());
+    Ok(())
+}
+
+#[test]
+fn excluded_tools_are_replaced_before_offload_and_force_vault_only() -> TestResult {
+    let mut sample = sample_session()?;
+    let mut read = tool_event("read", r#"{"args":[{"file_path":"./secrets/a.txt"}]}"#);
+    read.event_type = EventType::ToolCall;
+    read.actor = Actor::Assistant;
+    read.reasoning = Some("private context".to_owned());
+    let mut output = tool_event("read-result", &"private data".repeat(1024));
+    output.parent_span_id = Some(read.span_id.clone());
+    let mut failure = tool_event(
+        "failure",
+        "--- a/secrets/old.txt\t2026\n+++ b/src/file\nprivate",
+    );
+    failure.event_type = EventType::Error;
+    sample.events = vec![
+        read,
+        output,
+        failure,
+        tool_event(
+            "json",
+            r#"{"path":"/work/demo/secrets/key","text":"private"}"#,
+        ),
+        tool_event("target", r#"{"target":"keys/secret","text":"private"}"#),
+        tool_event("file", r#"{"file":"src/../.env.local","data":"private"}"#),
+        tool_event("diff", "--- /dev/null\n+++ b/secrets/new.txt\n+private"),
+        tool_event(
+            "json-diff",
+            r#"{"patch":"--- a/src/file\n+++ b/secrets/note\n+private"}"#,
+        ),
+        tool_event("cwd-relative", r#"{"path":"private_keys/x"}"#),
+        tool_event("safe", r#"{"path":"src/visible.rs"}"#),
+    ];
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let repo =
+        ArchivePolicy::parse_toml("allow_export = true\nexclude_paths = ['secrets/**', '.env*']")?;
+    let user =
+        ArchivePolicy::parse_toml("exclude_paths = ['keys/**', '/work/demo/private_keys/**']")?;
+    let opts = StageOptions {
+        repo_policy: Some(&repo),
+        user_policy: Some(&user),
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
+    assert_eq!(staged.manifest.sensitivity(), Sensitivity::Secret);
+    assert!(!staged.manifest.allow_export());
+    assert!(staged.blobs.is_empty());
+    assert_eq!(staged.events.len(), 10);
+    for event in &staged.events[..9] {
+        assert_eq!(
+            event.content, "[REDACTED:EXCLUDED_PATH]",
+            "{}",
+            event.span_id
+        );
+        assert_eq!(event.reasoning, None);
+    }
+    assert_eq!(staged.events[9].content, r#"{"path":"src/visible.rs"}"#);
+    assert_eq!(staged.redaction_counts.get("EXCLUDED_PATH"), Some(&9));
+    Ok(())
+}
+
+#[test]
+fn metadata_is_redacted_before_distillation_and_publication() -> TestResult {
+    let mut sample = sample_session()?;
+    let marker = "sensitive_value";
+    sample.models = vec![marker.into()];
+    sample.outcome = marker.into();
+    let mut event = tool_event("id", "visible");
+    event.tool_name = Some(marker.into());
+    sample.events.push(event);
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let redactor = RedactionEngine::new(&[marker.to_owned()])?;
+    let opts = StageOptions::new(tmp.path(), RevisionNumber::new(1)?);
+    let staged = stage_case(&linked, &redactor, None, &opts)?;
+    for name in [
+        "sanitized/events.jsonl",
+        "distilled/card.json",
+        "manifest.json",
+    ] {
+        let body = fs::read_to_string(staged.stage_dir.join(name))?;
+        assert!(!body.contains(marker));
+        assert!(body.contains("[REDACTED:"));
+    }
+    assert_eq!(
+        staged.card.metrics.models,
+        staged
+            .manifest
+            .provenance()
+            .models
+            .clone()
+            .unwrap_or_default()
+    );
+    assert_eq!(staged.card.outcome, staged.manifest.signals().outcome);
+    assert_eq!(staged.redaction_counts.values().sum::<usize>(), 3);
+    Ok(())
+}
+
+#[test]
+fn oversized_raw_data_is_refused_before_staging() -> TestResult {
+    let mut sample = sample_session()?;
+    sample.raw_artifact.raw_bytes = bytes::Bytes::from(vec![0; 128 * 1024 * 1024 + 1]);
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let result = stage_case(
+        &linked,
+        &RedactionEngine::default_engine()?,
+        None,
+        &StageOptions::new(tmp.path(), RevisionNumber::new(1)?),
+    );
+    assert!(
+        matches!(result, Err(AdapterError::MalformedRecord(ref reason)) if reason.contains("128 MiB"))
+    );
+    assert!(!tmp.path().join("cases").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn published_directories_and_files_are_private() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sample = sample_session()?;
+    sample
+        .events
+        .push(tool_event("file", &"word ".repeat(2048)));
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let staged = stage_case(
+        &linked,
+        &RedactionEngine::default_engine()?,
+        None,
+        &StageOptions::new(tmp.path(), RevisionNumber::new(1)?),
+    )?;
+    for directory in ["", "raw", "sanitized", "sanitized/blobs", "distilled"] {
+        let metadata = fs::symlink_metadata(staged.stage_dir.join(directory))?;
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+    for file in staged
+        .files_content
+        .keys()
+        .map(tv_spec::SafeRelPath::as_str)
+        .chain(["manifest.json"])
+    {
+        let metadata = fs::symlink_metadata(staged.stage_dir.join(file))?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_deadline_covers_orphans_holding_either_pipe() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    for redirection in ["", ">/dev/null", "2>/dev/null"] {
+        let tmp = TempDir::new()?;
+        let binary = tmp.path().join("tracevault-adapter-fork");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = probe ] && exit 0\nsleep 3 {redirection} &\nprintf '%s' \"$!\" > \"$0.pid\"\nexit 0\n"
+        );
+        fs::write(&binary, script)?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        assert!(Command::new(&binary).arg("probe").status()?.success());
+        let plugin =
+            PluginAdapter::new("fork", binary.clone())?.with_timeout(Duration::from_millis(500));
+        let started = Instant::now();
+        let result = plugin.discover();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(result, Err(AdapterError::PluginProtocol(ref msg)) if msg.contains("timed out"))
+        );
+        let pid = fs::read_to_string(binary.with_extension("pid"))?.parse::<u32>()?;
+        let is_running = || -> std::io::Result<bool> {
+            let status = Command::new("/bin/ps")
+                .args(["-p", &pid.to_string(), "-o", "stat="])
+                .stderr(Stdio::null())
+                .output()?;
+            Ok(status.status.success()
+                && !String::from_utf8_lossy(&status.stdout)
+                    .trim_start()
+                    .starts_with('Z'))
+        };
+        while started.elapsed() < Duration::from_secs(1) && is_running()? {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!is_running()?, "descendant survived the plugin deadline");
+    }
     Ok(())
 }

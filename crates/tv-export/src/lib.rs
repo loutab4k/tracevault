@@ -11,12 +11,21 @@ use serde::Serialize;
 use thiserror::Error;
 use tv_spec::{CaseId, Classification, DataRights, SpecError};
 
+/// Schema version of each trajectory in the ATIF-v1.6 JSON array.
+pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v1.6";
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Error)]
 pub enum ExportError {
     #[error("export refused: client_nda, secret, or disallowed policy cases cannot be exported")]
     RightsViolation,
+
+    #[error("case {0} has no verified revision (run upload-and-verify first)")]
+    UnverifiedRevision(CaseId),
+
+    #[error("case not found: {0}")]
+    CaseNotFound(CaseId),
 
     #[error("export request must specify at least one allowed data_rights tier")]
     EmptyRightsFilter,
@@ -53,8 +62,10 @@ impl From<std::io::Error> for ExportError {
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     Parquet,
+    /// A JSON array of trajectories, each pinned to [`ATIF_SCHEMA_VERSION`].
     AtifJson,
     SftJsonl,
+    /// One preference pair per case with nonblank chosen and rejected answers.
     DpoJsonl,
     RlvrJsonl,
     SweBench,
@@ -106,7 +117,7 @@ impl ExportRequest {
         policy_allow_export: bool,
     ) -> Result<(), ExportError> {
         self.validate()?;
-        if !policy_allow_export || classification.is_vault_only() {
+        if !classification.effective_allow_export(policy_allow_export) {
             return Err(ExportError::RightsViolation);
         }
         if !self.allowed_rights.contains(&classification.data_rights()) {

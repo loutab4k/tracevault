@@ -1,9 +1,12 @@
 use std::{
+    env,
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use secrecy::SecretString;
+
+use crate::{DaemonError, auth::load_token_file};
 
 pub const DEFAULT_BIND: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8787));
@@ -19,11 +22,19 @@ pub struct DaemonConfig {
     pub sanitized_key: PathBuf,
     pub secondary_dir: Option<PathBuf>,
     pub secondary_backend_id: String,
+    /// Ignored whenever either scoped credential is set.
     pub auth_token: SecretString,
+    pub write_token: Option<SecretString>,
+    pub mcp_read_token: Option<SecretString>,
     pub max_object_bytes: usize,
 }
 
 impl DaemonConfig {
+    pub(crate) fn scoped(&self) -> bool {
+        self.write_token.is_some() || self.mcp_read_token.is_some()
+    }
+
+    /// Use the combined legacy token with default storage paths.
     #[must_use]
     pub fn new(vault_home: PathBuf, auth_token: SecretString) -> Self {
         Self {
@@ -36,7 +47,103 @@ impl DaemonConfig {
             secondary_dir: None,
             secondary_backend_id: DEFAULT_SECONDARY_ID.to_owned(),
             auth_token,
+            write_token: None,
+            mcp_read_token: None,
             max_object_bytes: 256 * 1024 * 1024,
         }
+    }
+}
+
+/// Server options used when the CLI runs without a subcommand.
+#[derive(Debug, clap::Args)]
+pub struct DaemonArgs {
+    /// Listen on this IP address and port.
+    #[arg(long, default_value_t = DEFAULT_BIND)]
+    bind: SocketAddr,
+    /// Base directory for the index, cache, sanitized key and default vault.
+    #[arg(long, value_name = "PATH")]
+    vault_home: Option<PathBuf>,
+    /// Store primary ciphertext here instead of <vault-home>/vault.
+    #[arg(long, value_name = "PATH")]
+    vault_dir: Option<PathBuf>,
+    /// Enable replication to this separate filesystem vault.
+    #[arg(long, value_name = "PATH")]
+    secondary_dir: Option<PathBuf>,
+    /// Name the secondary backend in replication proofs.
+    #[arg(long, default_value = DEFAULT_SECONDARY_ID)]
+    secondary_backend_id: String,
+    /// Read the legacy token for both /v1/* and /mcp from this environment variable.
+    #[arg(long, value_name = "VAR", default_value = "TRACEVAULTD_TOKEN",
+        conflicts_with_all = ["auth_token_file", "write_token_env", "write_token_file", "mcp_read_token_env", "mcp_read_token_file"])]
+    auth_token_env: String,
+    /// Read the legacy token for both /v1/* and /mcp from a private file.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["write_token_env", "write_token_file", "mcp_read_token_env", "mcp_read_token_file"])]
+    auth_token_file: Option<PathBuf>,
+    /// Read a /v1/*-only token from this environment variable.
+    #[arg(long, value_name = "VAR", conflicts_with = "write_token_file")]
+    write_token_env: Option<String>,
+    /// Read a /v1/*-only token from this private file.
+    #[arg(long, value_name = "PATH")]
+    write_token_file: Option<PathBuf>,
+    /// Read a /mcp-only token from this environment variable.
+    #[arg(long, value_name = "VAR", conflicts_with = "mcp_read_token_file")]
+    mcp_read_token_env: Option<String>,
+    /// Read a /mcp-only token from this private file.
+    #[arg(long, value_name = "PATH")]
+    mcp_read_token_file: Option<PathBuf>,
+}
+
+fn read_env(name: &str) -> Result<SecretString, DaemonError> {
+    env::var(name)
+        .map(SecretString::from)
+        .map_err(|_| DaemonError::Token)
+}
+
+fn scoped_token(
+    name: Option<&str>,
+    path: Option<&Path>,
+) -> Result<Option<SecretString>, DaemonError> {
+    match (name, path) {
+        (Some(name), None) => read_env(name).map(Some),
+        (None, Some(path)) => load_token_file(path).map(Some),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(DaemonError::Token),
+    }
+}
+
+impl DaemonArgs {
+    /// Resolve paths and load only the credentials selected by the operator.
+    pub fn into_config(self) -> Result<DaemonConfig, DaemonError> {
+        let write = scoped_token(
+            self.write_token_env.as_deref(),
+            self.write_token_file.as_deref(),
+        )?;
+        let read = scoped_token(
+            self.mcp_read_token_env.as_deref(),
+            self.mcp_read_token_file.as_deref(),
+        )?;
+        let legacy = if write.is_some() || read.is_some() {
+            SecretString::default()
+        } else if let Some(path) = self.auth_token_file {
+            load_token_file(&path)?
+        } else {
+            read_env(&self.auth_token_env)?
+        };
+        let home = self
+            .vault_home
+            .or_else(|| env::var_os("TRACEVAULT_HOME").map(PathBuf::from))
+            .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
+            .or_else(|| env::home_dir().map(|p| p.join(".local/share/tracevault")))
+            .ok_or(DaemonError::Path)?;
+        let mut cfg = DaemonConfig::new(home, legacy);
+        cfg.write_token = write;
+        cfg.mcp_read_token = read;
+        cfg.bind = self.bind;
+        if let Some(dir) = self.vault_dir {
+            cfg.vault_dir = dir;
+        }
+        cfg.secondary_dir = self.secondary_dir;
+        cfg.secondary_backend_id = self.secondary_backend_id;
+        Ok(cfg)
     }
 }

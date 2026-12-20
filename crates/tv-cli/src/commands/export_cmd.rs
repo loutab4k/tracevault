@@ -8,6 +8,7 @@ use tv_spec::{ArchivePolicy, CaseId};
 use super::{CliDataRights, CommandResult, failure, invalid_argument, json_output, open_primary};
 use crate::paths::VaultPaths;
 
+/// Supported dataset formats.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliExportFormat {
     Parquet,
@@ -31,37 +32,42 @@ impl From<CliExportFormat> for ExportFormat {
     }
 }
 
+/// Export destination, rights and case selection.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
+    /// Choose the output format.
     #[arg(long, value_enum)]
     pub format: CliExportFormat,
+    /// Write the exported dataset to this file.
     #[arg(long)]
     pub output: PathBuf,
-    #[arg(
-        long,
-        value_enum,
-        value_delimiter = ',',
-        help = "Allowed tiers, repeatable or comma-separated. client-nda is always refused"
-    )]
+    /// Allow rights tiers, repeated or comma-separated. Client NDA is forbidden.
+    #[arg(long, value_enum, value_delimiter = ',')]
     pub allow_rights: Vec<CliDataRights>,
-    #[arg(long, help = "Include this case ID. Repeat to select more cases")]
+    /// Select a case ID. Repeat to include more cases.
+    #[arg(long)]
     pub case_id: Vec<String>,
+    /// Restrict export to this repository ID.
     #[arg(long)]
     pub repo: Option<String>,
+    /// Restrict export to this outcome.
     #[arg(long)]
     pub outcome: Option<String>,
+    /// Export at most this many eligible cases.
     #[arg(long)]
     pub limit: Option<u32>,
-    #[arg(
-        long,
-        help = "Permit export only when policy.toml is absent. Cannot override a policy"
-    )]
+    /// Grant export only if the vault has no policy.toml.
+    #[arg(long)]
     pub allow_export: bool,
 }
 
 fn export_error(error: ExportError) -> (u8, String) {
     match error {
         ExportError::RightsViolation | ExportError::EmptyRightsFilter => invalid_argument(error),
+        ExportError::UnverifiedRevision(id) => failure(format!(
+            "case {id} has no verified revision. Run tracevault upload-and-verify {id} first."
+        )),
+        ExportError::CaseNotFound(id) => failure(format!("case not found: {id}")),
         _ => failure(error),
     }
 }

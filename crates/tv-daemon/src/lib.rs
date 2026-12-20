@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cas_store;
 pub mod config;
 pub mod error;
+mod paths;
 pub mod replicator;
 pub mod server;
 

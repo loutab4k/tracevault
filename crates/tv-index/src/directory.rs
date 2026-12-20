@@ -49,7 +49,7 @@ pub fn checked_directory(path: &Path, missing: MissingDirectory) -> io::Result<P
             continue;
         }
         #[cfg(target_os = "macos")]
-        if matches!(dir.to_str(), Some("/tmp" | "/var")) {
+        if matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc")) {
             let target = Path::new("/private").join(part);
             if dir.canonicalize()? == target {
                 dir = target;

@@ -3,12 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use sha2::{Digest, Sha256};
-use tv_index::SqliteIndex;
+use tv_index::SearchableCardSource;
 use tv_spec::CaseCard;
 
-use crate::cards::read_card;
 use crate::cluster::{repo, summary, tags};
-use crate::{FailureCluster, FixLadderLevel, ImproveError, ProposalDraft};
+use crate::{FailureCluster, FixLadderLevel, ImproveError, ImproveFilter, ProposalDraft};
 
 fn ladder(tag: &str) -> FixLadderLevel {
     let tag = tag.to_ascii_lowercase();
@@ -180,21 +179,20 @@ Review the recorded commands before running any of them.
     )
 }
 
-pub(crate) fn draft(
-    index: &SqliteIndex,
+/// Rechecks every evidence ID under the current scope before rendering the proposal.
+pub fn draft_proposal(
+    source: &dyn SearchableCardSource,
     cluster: &FailureCluster,
+    filter: &ImproveFilter,
 ) -> Result<ProposalDraft, ImproveError> {
+    let scope = filter.cards(source)?;
     let tag = cluster.error_tag.trim();
     if tag.is_empty() || cluster.case_ids.is_empty() {
         return Err(ImproveError::InsufficientEvidence(
             "expected a tag and evidence".into(),
         ));
     }
-    let ids = cluster.case_ids.iter().collect::<BTreeSet<_>>();
-    let cards = ids
-        .into_iter()
-        .map(|id| read_card(index, id))
-        .collect::<Result<Vec<_>, _>>()?;
+    let cards = scope.evidence(&cluster.case_ids)?;
     if cards.iter().any(|card| !tags(card).contains(tag)) {
         return Err(ImproveError::InsufficientEvidence(
             "evidence does not support the selected tag".into(),

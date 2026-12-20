@@ -1,18 +1,23 @@
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tv_improve::{
-    FailureCluster, FixLadderLevel, HoldoutConfig, HoldoutReport, ImproveError, ProposalEngine,
-    SqliteProposalEngine, evaluate_holdout, write_proposal_atomic,
+    CardProposalEngine, FailureCluster, FixLadderLevel, HoldoutConfig, HoldoutReport, ImproveError,
+    ImproveFilter, ProposalEngine, SqliteProposalEngine, evaluate_holdout, write_proposal_atomic,
 };
-use tv_index::{DistilledRevisionWrite, IndexWriter, SqliteIndex};
+use tv_index::{
+    DistilledRevisionWrite, IndexError, IndexWriter, SearchableCardRecord, SearchableCardSource,
+    SqliteIndex,
+};
 use tv_spec::{
     CaseCard, CaseId, CaseManifest, CaseManifestInit, Classification, DataRights, HexDigest64,
     Sensitivity,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+const DEMO: &str = "github.com/acme/demo";
 
 fn sample(
     id: &str,
@@ -50,8 +55,340 @@ fn sample(
     })
 }
 
-fn insert(index: &SqliteIndex, id: &str, repo: Option<&str>, tags: &[&str]) -> TestResult {
+fn insert(index: &dyn IndexWriter, id: &str, repo: Option<&str>, tags: &[&str]) -> TestResult {
     index.record_distilled_revision(&sample(id, repo, tags)?)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct MemoryCards {
+    rows: Vec<DistilledRevisionWrite>,
+    reads: AtomicUsize,
+    lookup_override: Option<CaseId>,
+}
+
+impl SearchableCardSource for MemoryCards {
+    fn list_searchable_cards(
+        &self,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.rows
+            .iter()
+            .filter(|row| {
+                let class = row.manifest.classification();
+                !class.is_vault_only()
+                    && allowed_rights.is_none_or(|rights| rights.contains(&class.data_rights()))
+                    && repo_id
+                        .is_none_or(|id| row.manifest.project().repo_id.as_deref() == Some(id))
+            })
+            .map(|row| {
+                Ok(SearchableCardRecord {
+                    case_id: row.manifest.case_id().clone(),
+                    card_json: serde_json::to_string(&row.card)?,
+                })
+            })
+            .collect()
+    }
+
+    fn get_searchable_card(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        let lookup = self.lookup_override.as_ref().unwrap_or(case_id);
+        Ok(self
+            .list_searchable_cards(allowed_rights, None)?
+            .into_iter()
+            .find(|row| &row.case_id == lookup))
+    }
+}
+
+#[test]
+fn in_memory_source_supports_clustering_drafting_and_evaluation() -> TestResult {
+    let source = MemoryCards {
+        rows: vec![
+            sample("foo", Some(DEMO), &["lint"])?,
+            sample("case-02", Some(DEMO), &["lint"])?,
+            sample("abc", Some(DEMO), &["lint"])?,
+        ],
+        ..MemoryCards::default()
+    };
+    let engine = CardProposalEngine::new(&source);
+    let clusters = engine.cluster_failures(3)?;
+    assert_eq!(clusters.len(), 1);
+    let cluster = &clusters[0];
+    assert_eq!(
+        cluster
+            .case_ids
+            .iter()
+            .map(CaseId::as_str)
+            .collect::<Vec<_>>(),
+        ["abc", "case-02", "foo"]
+    );
+    let draft = engine.draft_proposal(cluster)?;
+    assert_eq!(draft.target_repo, DEMO);
+    assert_eq!(draft.fix_ladder_level, FixLadderLevel::TestLinterHook);
+    let config = HoldoutConfig {
+        holdout_ratio_pct: 50,
+        min_cases_per_cluster: 2,
+    };
+    let report = evaluate_holdout(&source, &config)?;
+    assert_eq!((report.train_cases, report.holdout_cases), (2, 1));
+    assert_eq!(report.matched_tags, ["lint"]);
+    assert_eq!(report.coverage_bps, 10_000);
+
+    let source: &dyn SearchableCardSource = &source;
+    let filter = ImproveFilter {
+        allowed_rights: Some(vec![DataRights::OwnOpen]),
+        repo_id: Some(DEMO.into()),
+    };
+    assert_eq!(tv_improve::cluster_failures(source, 3, &filter)?, clusters);
+    assert_eq!(tv_improve::draft_proposal(source, cluster, &filter)?, draft);
+    assert_eq!(
+        tv_improve::evaluate_holdout_filtered(source, &config, &filter)?,
+        report
+    );
+    Ok(())
+}
+
+#[test]
+fn a_valid_card_for_the_wrong_id_cannot_replace_the_requested_evidence() -> TestResult {
+    let source = MemoryCards {
+        rows: vec![sample("substitute", None, &["lint"])?],
+        lookup_override: Some(CaseId::parse("substitute")?),
+        ..MemoryCards::default()
+    };
+    let cluster = FailureCluster {
+        error_tag: "lint".into(),
+        case_ids: vec![CaseId::parse("requested")?],
+        summary: String::new(),
+    };
+    assert!(matches!(
+        CardProposalEngine::new(&source).draft_proposal(&cluster),
+        Err(ImproveError::InsufficientEvidence(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn open_only_rechecks_rights_before_drafting_and_before_the_holdout_split() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let engine = CardProposalEngine::new(&index).with_filter(ImproveFilter {
+        allowed_rights: Some(vec![DataRights::OwnOpen]),
+        repo_id: None,
+    });
+    for id in ["abc", "case-02", "foo"] {
+        insert(&index, id, Some(DEMO), &["lint"])?;
+    }
+    let config = HoldoutConfig {
+        holdout_ratio_pct: 50,
+        min_cases_per_cluster: 2,
+    };
+    let baseline = engine.cluster_failures(1)?;
+    let draft = engine.draft_proposal(&baseline[0])?;
+    let report = engine.evaluate_holdout(&config)?;
+    assert_eq!(report.total_searchable_cases, 3);
+
+    insert(&index, "hello", Some("internal"), &["lint", "internal-tag"])?;
+    let stale = engine.cluster_failures(4)?.remove(0);
+    index.ratchet_classification(
+        &CaseId::parse("hello")?,
+        Classification::new(DataRights::OwnPrivate, Sensitivity::Normal),
+    )?;
+    let all = CardProposalEngine::new(&index);
+    assert_eq!(all.cluster_failures(4)?, std::slice::from_ref(&stale));
+    assert_eq!(all.evaluate_holdout(&config)?.total_searchable_cases, 4);
+    assert!(all.draft_proposal(&stale)?.markdown.contains("internal"));
+
+    assert_eq!(engine.cluster_failures(1)?, baseline);
+    assert_eq!(engine.cluster_failures(4)?, []);
+    assert_eq!(engine.evaluate_holdout(&config)?, report);
+    let denied = engine
+        .draft_proposal(&stale)
+        .err()
+        .ok_or("accepted private evidence")?;
+    assert!(matches!(denied, ImproveError::InsufficientEvidence(_)));
+    assert!(!denied.to_string().contains("hello"));
+    assert!(!denied.to_string().contains("internal"));
+    let mut forged = baseline[0].clone();
+    forged.summary = stale.summary;
+    assert_eq!(engine.draft_proposal(&forged)?, draft);
+    Ok(())
+}
+
+#[test]
+fn repo_scope_uses_the_index_even_if_a_foreign_card_claims_the_selected_repo() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    insert(&index, "abc", Some(DEMO), &["lint"])?;
+    insert(
+        &index,
+        "other",
+        Some("github.com/acme/demo-tools"),
+        &["lint"],
+    )?;
+    insert(&index, "unbound", None, &["lint"])?;
+    let mut foreign = sample("foreign", Some("elsewhere"), &["lint"])?;
+    foreign.card.repo_id = Some(DEMO.into());
+    index.record_distilled_revision(&foreign)?;
+
+    let engine = CardProposalEngine::new(&index).with_filter(ImproveFilter {
+        repo_id: Some(DEMO.into()),
+        ..ImproveFilter::default()
+    });
+    let clusters = engine.cluster_failures(1)?;
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].case_ids, [CaseId::parse("abc")?]);
+    let draft = engine.draft_proposal(&clusters[0])?;
+    assert_eq!(draft.target_repo, DEMO);
+    assert_eq!(
+        engine
+            .evaluate_holdout(&HoldoutConfig::default())?
+            .total_searchable_cases,
+        1
+    );
+    for id in ["other", "unbound", "foreign"] {
+        assert!(!draft.markdown.contains(id));
+        let mut forged = clusters[0].clone();
+        forged.case_ids.push(CaseId::parse(id)?);
+        assert!(matches!(
+            engine.draft_proposal(&forged),
+            Err(ImproveError::InsufficientEvidence(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_reads_reject_card_metadata_that_disagrees_with_the_index() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let mut row = sample("evidence", Some(DEMO), &["lint"])?;
+    row.card.repo_id = Some("private-repo".into());
+    index.record_distilled_revision(&row)?;
+    let engine = CardProposalEngine::new(&index).with_filter(ImproveFilter {
+        repo_id: Some(DEMO.into()),
+        ..ImproveFilter::default()
+    });
+    assert_evaluation_failure(&engine)
+}
+
+#[test]
+fn open_repo_proposal_excludes_private_secret_and_foreign_evidence() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    insert(&index, "abc", Some(DEMO), &["lint"])?;
+    insert(&index, "case-02", Some(DEMO), &["lint"])?;
+    insert(&index, "other", Some("elsewhere"), &["lint"])?;
+    for (id, rights, sensitivity) in [
+        ("internal", DataRights::OwnPrivate, Sensitivity::Normal),
+        ("secret", DataRights::OwnOpen, Sensitivity::Secret),
+        ("nda", DataRights::ClientNda, Sensitivity::Secret),
+    ] {
+        insert(&index, id, Some(DEMO), &["lint"])?;
+        index.ratchet_classification(
+            &CaseId::parse(id)?,
+            Classification::new(rights, sensitivity),
+        )?;
+    }
+    let engine = CardProposalEngine::new(&index).with_filter(ImproveFilter {
+        allowed_rights: Some(vec![DataRights::OwnOpen]),
+        repo_id: Some(DEMO.into()),
+    });
+    let clusters = engine.cluster_failures(2)?;
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(
+        clusters[0].case_ids,
+        [CaseId::parse("abc")?, CaseId::parse("case-02")?]
+    );
+    let draft = engine.draft_proposal(&clusters[0])?;
+    assert_eq!(draft.target_repo, DEMO);
+    assert!(!draft.markdown.contains("internal"));
+    assert!(!draft.markdown.contains("elsewhere"));
+    insta::assert_snapshot!("fix_ladder_own_open_repo", draft.markdown);
+    assert_eq!(
+        engine
+            .evaluate_holdout(&HoldoutConfig::default())?
+            .total_searchable_cases,
+        2
+    );
+    for id in ["internal", "secret", "nda", "other"] {
+        let mut forged = clusters[0].clone();
+        forged.case_ids.push(CaseId::parse(id)?);
+        assert!(matches!(
+            engine.draft_proposal(&forged),
+            Err(ImproveError::InsufficientEvidence(_))
+        ));
+    }
+
+    let private = CardProposalEngine::new(&index).with_filter(ImproveFilter {
+        allowed_rights: Some(vec![DataRights::OwnPrivate]),
+        repo_id: Some(DEMO.into()),
+    });
+    let clusters = private.cluster_failures(1)?;
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].case_ids, [CaseId::parse("internal")?]);
+    Ok(())
+}
+
+#[test]
+fn empty_rights_never_fall_back_to_all_searchable_cards() -> TestResult {
+    let source = MemoryCards {
+        rows: vec![sample("abc", None, &["lint"])?],
+        ..MemoryCards::default()
+    };
+    let clusters = CardProposalEngine::new(&source).cluster_failures(1)?;
+    let empty = CardProposalEngine::new(&source).with_filter(ImproveFilter {
+        allowed_rights: Some(Vec::new()),
+        repo_id: None,
+    });
+    assert_eq!(empty.cluster_failures(1)?, []);
+    assert_eq!(
+        empty
+            .evaluate_holdout(&HoldoutConfig::default())?
+            .total_searchable_cases,
+        0
+    );
+    assert!(matches!(
+        empty.draft_proposal(&clusters[0]),
+        Err(ImproveError::InsufficientEvidence(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn client_nda_is_rejected_before_any_card_read() -> TestResult {
+    let source = MemoryCards::default();
+    let cluster = FailureCluster {
+        error_tag: "lint".into(),
+        case_ids: vec![CaseId::parse("abc")?],
+        summary: String::new(),
+    };
+    for rights in [
+        vec![DataRights::ClientNda],
+        vec![DataRights::OwnOpen, DataRights::ClientNda],
+    ] {
+        let engine = CardProposalEngine::new(&source).with_filter(ImproveFilter {
+            allowed_rights: Some(rights),
+            repo_id: None,
+        });
+        assert!(matches!(
+            engine.cluster_failures(1),
+            Err(ImproveError::ClientNdaNotAllowed)
+        ));
+        assert!(matches!(
+            engine.draft_proposal(&cluster),
+            Err(ImproveError::ClientNdaNotAllowed)
+        ));
+        assert!(matches!(
+            engine.evaluate_holdout(&HoldoutConfig::default()),
+            Err(ImproveError::ClientNdaNotAllowed)
+        ));
+    }
+    assert_eq!(source.reads.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
@@ -100,8 +437,7 @@ fn newer_restricted_cases_cannot_displace_searchable_evidence() -> TestResult {
     Ok(())
 }
 
-fn assert_evaluation_failure(index: &SqliteIndex) -> TestResult {
-    let engine = SqliteProposalEngine::new(index);
+fn assert_evaluation_failure(engine: &CardProposalEngine<'_>) -> TestResult {
     let cluster = FailureCluster {
         error_tag: "lint".into(),
         case_ids: vec![CaseId::parse("evidence")?],
@@ -116,7 +452,7 @@ fn assert_evaluation_failure(index: &SqliteIndex) -> TestResult {
         Err(ImproveError::EvalFailed(_))
     ));
     assert!(matches!(
-        evaluate_holdout(index, &HoldoutConfig::default()),
+        engine.evaluate_holdout(&HoldoutConfig::default()),
         Err(ImproveError::EvalFailed(_))
     ));
     Ok(())
@@ -129,7 +465,7 @@ fn mismatched_card_is_an_evaluation_failure() -> TestResult {
     let mut write = sample("evidence", None, &["lint"])?;
     write.card.case_id = CaseId::parse("other-case")?;
     index.record_distilled_revision(&write)?;
-    assert_evaluation_failure(&index)
+    assert_evaluation_failure(&CardProposalEngine::new(&index))
 }
 
 #[test]
@@ -139,7 +475,10 @@ fn corrupt_card_json_is_an_evaluation_failure() -> TestResult {
     let index = SqliteIndex::open(&path)?;
     insert(&index, "evidence", None, &["lint"])?;
     let id = CaseId::parse("evidence")?;
-    let json = index.get_card_json(&id)?.ok_or("missing fixture card")?;
+    let json = index
+        .get_searchable_card(&id, None)?
+        .ok_or("missing fixture card")?
+        .card_json;
     drop(index);
     let mut db = fs::read(&path)?;
     let offset = db
@@ -152,10 +491,10 @@ fn corrupt_card_json_is_an_evaluation_failure() -> TestResult {
     assert!(index.integrity_check()?);
     assert!(
         index
-            .get_card_json(&id)?
-            .is_some_and(|s| s.starts_with('!'))
+            .get_searchable_card(&id, None)?
+            .is_some_and(|row| row.card_json.starts_with('!'))
     );
-    assert_evaluation_failure(&index)
+    assert_evaluation_failure(&CardProposalEngine::new(&index))
 }
 
 #[test]
@@ -163,7 +502,8 @@ fn missing_sqlite_schema_is_an_evaluation_failure() -> TestResult {
     let dir = TempDir::new()?;
     let path = dir.path().join("empty.sqlite");
     fs::File::create(&path)?;
-    assert_evaluation_failure(&SqliteIndex::open_readonly(&path)?)
+    let index = SqliteIndex::open_readonly(&path)?;
+    assert_evaluation_failure(&CardProposalEngine::new(&index))
 }
 
 #[test]
@@ -342,55 +682,8 @@ fn proposal_is_stable_and_only_uses_verified_cards() -> TestResult {
     let suffix = u32::from_be_bytes(digest[..4].try_into()?);
     assert_eq!(draft.proposal_id, format!("prop-tls-timeout-{suffix:08x}"));
     assert_eq!(draft.target_repo, "alpha");
-    assert_eq!(
-        draft.markdown,
-        format!(
-            "# Fix Ladder proposal for `tls-timeout`
-
-**Manual Review Required (Never Auto-Applied)**
-
-- Proposal ID: `{}`
-- Fix Ladder level: `ToolOrCliGuard`
-- Target repo: `alpha`
-
-## Evidence case IDs
-
-- `case-01`
-- `case-02`
-
-## Observed summary
-
-`2 cases. Repos: alpha, zeta. Outcomes: resolved.`
-
-## Root Cause
-
-Confirm the cause of `tls-timeout` against the evidence before changing the repository.
-
-## Proposed Change
-
-Check the failing prerequisite before invoking the tool and report how to correct it.
-
-## What worked
-
-- `fix case-01`
-- `fix case-02`
-
-## Dead ends
-
-- `retry`
-
-## Verification Plan
-
-Reproduce the trigger, check a held-out case, then run regression checks.
-Review the recorded commands before running any of them.
-
-### Verification commands
-
-- `cargo test`
-",
-            draft.proposal_id
-        )
-    );
+    insta::assert_snapshot!("fix_ladder_multi_repo", draft.markdown);
+    assert!(draft.markdown.ends_with('\n'));
     Ok(())
 }
 

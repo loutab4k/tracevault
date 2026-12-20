@@ -1,4 +1,6 @@
+use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,12 +26,29 @@ impl Response {
 
 pub(super) struct Server {
     pub(super) addr: SocketAddr,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    running: Running,
 }
 
-impl Drop for Server {
+enum Running {
+    Task(tokio::task::JoinHandle<std::io::Result<()>>),
+    Process(
+        Child,
+        Option<std::thread::JoinHandle<std::io::Result<String>>>,
+    ),
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
-        self.task.abort();
+        match self {
+            Self::Task(task) => task.abort(),
+            Self::Process(child, logs) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = logs.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
     }
 }
 
@@ -39,7 +58,48 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move { axum::serve(listener, app).await });
-        Ok(Self { addr, task })
+        Ok(Self {
+            addr,
+            running: Running::Task(task),
+        })
+    }
+
+    pub(super) fn launch(cmd: &mut Command) -> Result<(Self, String)> {
+        let mut child = cmd
+            .args(["--bind", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let stderr = child.stderr.take().ok_or("missing stderr")?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let logs = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let _ = tx.send(line);
+            }
+            let mut tail = String::new();
+            reader.take(64 * 1024).read_to_string(&mut tail)?;
+            Ok(tail)
+        });
+        let running = Running::Process(child, Some(logs));
+        let line = rx.recv_timeout(Duration::from_secs(8))?;
+        let addr = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("bind="))
+            .ok_or("daemon did not bind")?
+            .parse()?;
+        Ok((Self { addr, running }, line))
+    }
+
+    pub(super) fn finish_logs(mut self) -> Result<String> {
+        let Running::Process(child, logs) = &mut self.running else {
+            return Err("server has no process log".into());
+        };
+        child.kill()?;
+        child.wait()?;
+        let handle = logs.take().ok_or("missing log reader")?;
+        Ok(handle.join().map_err(|_| "log reader failed")??)
     }
 
     pub(super) async fn send(

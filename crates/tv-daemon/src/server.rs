@@ -1,67 +1,81 @@
+mod cas;
 mod gateway;
 
-use std::{path::Path as FsPath, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, any_service, get, post, put},
+    routing::{any, any_service, get},
 };
 use bytes::Bytes;
-use opendal::{Operator, services};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::{Value, json};
-use tv_gateway::TraceVaultMcpServer;
-use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
-use tv_vault::{AgeSanitizedKeyRing, VaultMeta};
+use tokio::sync::{Mutex, Semaphore};
+use tower::{Layer, limit::ConcurrencyLimitLayer};
+use tv_vault::{AgeSanitizedKeyRing, LocalFsVault, VaultError};
 
 use crate::{
-    BearerAuth, DaemonConfig, DaemonError, OpaqueCasStore,
-    cas_store::{
-        MAX_META, check_dir, check_key_binding, checked_file, reject_vault_links,
-        resolve_config_path,
-    },
-    replicate_revision_opaque,
-    replicator::{check_separation, secondary_id},
+    DaemonConfig, DaemonError, OpaqueCasStore,
+    auth::{Access, RouteAuth},
+    cas_store::check_key_binding,
+    paths::{checked_file, reject_vault_links, resolve_config_path},
+    replicator::{check_separation, open_secondary, secondary_id},
 };
 
 use gateway::Gateway;
 
+const MAX_CONCURRENCY: usize = 32;
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 type Shared = Arc<DaemonState>;
-type ObjectPath = Path<(KeyDomain, Blake3Digest)>;
-type RevisionPath = Path<(CaseId, RevisionNumber)>;
 
+#[derive(Clone, Debug)]
+struct BlockingPool(Arc<Semaphore>);
+
+impl BlockingPool {
+    async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, DaemonError> {
+        let permit = self
+            .0
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::Unavailable)?;
+        // Dropping a request does not stop a running blocking job.
+        Ok(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job()
+        })
+        .await?)
+    }
+}
+
+/// Shared handles for the authenticated daemon and its public health endpoint.
 #[derive(Debug)]
 pub struct DaemonState {
     store: OpaqueCasStore,
-    auth: BearerAuth,
-    secondary: Option<Operator>,
-    secondary_backend_id: String,
-    gateway: Option<Arc<Gateway>>,
+    auth: RouteAuth,
+    token_mode: &'static str,
+    secondary: Option<Arc<Mutex<LocalFsVault>>>,
+    transfers: Arc<Semaphore>,
+    jobs: BlockingPool,
+    gateway: Option<Gateway>,
     sanitized_keys: Option<Arc<AgeSanitizedKeyRing>>,
     mcp_config: StreamableHttpServerConfig,
 }
 
-fn open_secondary(primary: &FsPath, root: &FsPath) -> Result<Operator, DaemonError> {
-    check_separation(primary, &resolve_config_path(root)?)?;
-    let path = root.to_str().ok_or(DaemonError::Path)?;
-    check_dir(root, true)?;
-    Ok(Operator::new(
-        services::Fs::default().root(path).atomic_write_dir(path),
-    )?)
-}
-
 impl DaemonState {
+    /// Validate credentials and open the configured stores and optional MCP gateway.
     pub fn from_config(cfg: &DaemonConfig) -> Result<Self, DaemonError> {
-        let auth = BearerAuth::new(&cfg.auth_token)?;
-        let secondary_backend_id = secondary_id(&cfg.secondary_backend_id)?.to_owned();
+        let auth = RouteAuth::new(cfg)?;
+        let secondary_backend_id = secondary_id(&cfg.secondary_backend_id)?;
         let primary = resolve_config_path(&cfg.vault_dir)?;
         let secondary = cfg
             .secondary_dir
@@ -83,18 +97,33 @@ impl DaemonState {
         for path in paths.into_iter().chain(&cfg.secondary_dir) {
             reject_vault_links(path, &primary, secondary.as_deref())?;
         }
-        let store = OpaqueCasStore::from_resolved(primary, cfg.max_object_bytes)?;
-        let secondary = secondary
-            .as_deref()
-            .map(|dir| open_secondary(store.root(), dir))
-            .transpose()?;
-        let sanitized_keys = checked_file(&key, false)?
+        let store = OpaqueCasStore::new(primary, cfg.max_object_bytes)?;
+        let sanitized_keys = checked_file(&key)?
             .map(|_| AgeSanitizedKeyRing::load_file(&key).map(Arc::new))
             .transpose()?;
-        let gateway = if let Some(keys) = &sanitized_keys
-            && checked_file(&index, false)?.is_some()
+        if let Some(keys) = &sanitized_keys {
+            match store.get_vault_meta() {
+                Ok(meta) => check_key_binding(&meta, &keys.recipient_string())?,
+                Err(DaemonError::Vault(VaultError::NotFound(_))) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let secondary = secondary
+            .as_deref()
+            .map(|dir| open_secondary(store.vault.root(), dir, secondary_backend_id))
+            .transpose()?;
+        let jobs = BlockingPool(Arc::new(Semaphore::new(MAX_CONCURRENCY)));
+        let gateway = if auth.mcp_configured()
+            && let Some(keys) = &sanitized_keys
+            && checked_file(&index)?.is_some()
         {
-            Some(gateway::open(&store, Arc::clone(keys), &index, cache)?)
+            Some(Gateway::open(
+                &store,
+                Arc::clone(keys),
+                &index,
+                cache,
+                jobs.clone(),
+            )?)
         } else {
             None
         };
@@ -106,39 +135,53 @@ impl DaemonState {
         Ok(Self {
             store,
             auth,
-            secondary,
-            secondary_backend_id,
+            token_mode: if cfg.scoped() { "scoped" } else { "legacy" },
+            secondary: secondary.map(|vault| Arc::new(Mutex::new(vault))),
+            transfers: Arc::new(Semaphore::new(MAX_CONCURRENCY)),
+            jobs,
             gateway,
             sanitized_keys,
             mcp_config,
         })
     }
 
+    async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&OpaqueCasStore) -> Result<T, DaemonError> + Send + 'static,
+    ) -> Result<T, DaemonError> {
+        let store = self.store.clone();
+        self.jobs.run(move || job(&store)).await?
+    }
+
+    /// Whether a sanitized MCP reader is available.
+    #[must_use]
+    pub fn mcp_enabled(&self) -> bool {
+        self.gateway.is_some()
+    }
+
+    /// Whether a secondary vault was configured.
+    #[must_use]
+    pub fn secondary_configured(&self) -> bool {
+        self.secondary.is_some()
+    }
+
+    /// Return the non-secret credential policy for startup logging.
+    #[must_use]
+    pub fn token_mode(&self) -> &'static str {
+        self.token_mode
+    }
+
+    /// Signal the MCP service to stop existing sessions.
     pub fn shutdown(&self) {
         self.mcp_config.cancellation_token.cancel();
     }
 }
 
+/// Serve public health and authenticated CAS and MCP routes.
 pub fn build_router(state: Shared) -> Router {
-    let cas = Router::new()
-        .route(
-            "/v1/objects/{domain}/{digest}",
-            get(get_object).head(head_object).put(put_object),
-        )
-        .route("/v1/refs/{case_id}/{revision}", get(get_ref).put(put_ref))
-        .route("/v1/refs", get(list_refs))
-        .route("/v1/proofs/{case_id}/{revision}", put(put_proof))
-        .route("/v1/replicate/{case_id}/{revision}", post(replicate))
-        .layer(DefaultBodyLimit::max(state.store.max_object_bytes))
-        .route(
-            "/v1/vault/meta",
-            get(get_meta)
-                .put(put_meta)
-                .layer(DefaultBodyLimit::max(MAX_META)),
-        );
     let mcp = if let Some(gateway) = state.gateway.clone() {
         let service = StreamableHttpService::new(
-            move || Ok(TraceVaultMcpServer::new(Arc::clone(&gateway))),
+            move || Ok(gateway.clone()),
             Arc::new(LocalSessionManager::default()),
             state.mcp_config.clone(),
         );
@@ -147,13 +190,16 @@ pub fn build_router(state: Shared) -> Router {
         any(|| async { StatusCode::SERVICE_UNAVAILABLE })
             .post(|_: Bytes| async { StatusCode::SERVICE_UNAVAILABLE })
     };
-    cas.route("/mcp", mcp.layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)))
+    let routes = cas::routes()
+        .route("/mcp", mcp.layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate,
         ))
         .route("/healthz", get(health))
-        .with_state(state)
+        .with_state(state);
+    // Apply one limit to the whole router so routes share a single permit pool.
+    Router::new().fallback_service(ConcurrencyLimitLayer::new(MAX_CONCURRENCY).layer(routes))
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
@@ -177,12 +223,19 @@ fn same_origin(headers: &HeaderMap) -> bool {
 }
 
 async fn authenticate(State(state): State<Shared>, mut request: Request, next: Next) -> Response {
-    if !state.auth.verify(request.headers()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-            .into_response();
+    match state
+        .auth
+        .authorize(request.headers(), request.uri().path() == "/mcp")
+    {
+        Access::Unauthorized => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+            )
+                .into_response();
+        }
+        Access::Forbidden => return StatusCode::FORBIDDEN.into_response(),
+        Access::Granted => {}
     }
     if !same_origin(request.headers()) {
         return StatusCode::FORBIDDEN.into_response();
@@ -199,141 +252,44 @@ async fn health(State(state): State<Shared>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "raw_custody": false,
-        "secondary_configured": state.secondary.is_some(),
-        "mcp_enabled": state.gateway.is_some(),
+        "secondary_configured": state.secondary_configured(),
+        "mcp_enabled": state.mcp_enabled(),
         "format_version": crate::DAEMON_SCHEMA_VERSION
     }))
 }
 
-async fn get_meta(State(state): State<Shared>) -> Result<Json<VaultMeta>, DaemonError> {
-    state
-        .store
-        .run(OpaqueCasStore::get_vault_meta)
-        .await
-        .map(Json)
-}
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MetadataUpload {
-    format_version: String,
-    hash_algorithm: String,
-    raw_recipient: String,
-    sanitized_recipient: String,
-}
+    use tokio::{sync::oneshot, time::timeout};
 
-async fn put_meta(State(state): State<Shared>, body: Bytes) -> Result<StatusCode, DaemonError> {
-    let upload: MetadataUpload = serde_json::from_slice(&body).map_err(DaemonError::Json)?;
-    let meta = VaultMeta {
-        format_version: upload.format_version,
-        hash_algorithm: upload.hash_algorithm,
-        raw_recipient: upload.raw_recipient,
-        sanitized_recipient: upload.sanitized_recipient,
-    };
-    if let Some(keys) = &state.sanitized_keys {
-        check_key_binding(&meta, &keys.recipient_string())?;
+    use super::{Arc, BlockingPool, DaemonError, Semaphore};
+
+    #[tokio::test]
+    async fn cancellation_keeps_a_blocking_slot_until_the_job_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = BlockingPool(Arc::new(Semaphore::new(1)));
+        let jobs = pool.clone();
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let task = tokio::spawn(async move {
+            jobs.run(move || {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(8));
+            })
+            .await
+        });
+        timeout(Duration::from_secs(4), ready).await??;
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        assert!(matches!(
+            pool.run(|| ()).await,
+            Err(DaemonError::Unavailable)
+        ));
+        release.send(())?;
+        drop(timeout(Duration::from_secs(4), pool.0.acquire()).await??);
+        pool.run(|| ()).await?;
+        Ok(())
     }
-    state.store.run(move |s| s.put_vault_meta(&meta)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_object(
-    State(state): State<Shared>,
-    Path((domain, digest)): ObjectPath,
-) -> Result<Bytes, DaemonError> {
-    state
-        .store
-        .run(move |s| s.get_object(domain, &digest))
-        .await
-}
-
-async fn head_object(
-    State(state): State<Shared>,
-    Path((domain, digest)): ObjectPath,
-) -> Result<Response, DaemonError> {
-    let len = state
-        .store
-        .run(move |s| s.head_object(domain, &digest))
-        .await?;
-    Ok(match len {
-        Some(size) => [(header::CONTENT_LENGTH, size.to_string())].into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    })
-}
-
-async fn put_object(
-    State(state): State<Shared>,
-    Path((domain, digest)): ObjectPath,
-    body: Bytes,
-) -> Result<StatusCode, DaemonError> {
-    state
-        .store
-        .run(move |s| s.put_object(domain, &digest, &body))
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_ref(
-    State(state): State<Shared>,
-    Path((id, rev)): RevisionPath,
-) -> Result<Bytes, DaemonError> {
-    state.store.run(move |s| s.get_ref(&id, rev)).await
-}
-
-async fn put_ref(
-    State(state): State<Shared>,
-    Path((id, rev)): RevisionPath,
-    body: Bytes,
-) -> Result<StatusCode, DaemonError> {
-    state.store.run(move |s| s.put_ref(&id, rev, &body)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn list_refs(State(state): State<Shared>) -> Result<Json<Vec<Value>>, DaemonError> {
-    let refs = state.store.run(OpaqueCasStore::list_refs).await?;
-    Ok(Json(
-        refs.into_iter()
-            .map(|r| json!({"case_id":r.case_id,"revision":r.revision}))
-            .collect(),
-    ))
-}
-
-async fn put_proof(
-    State(state): State<Shared>,
-    Path((id, rev)): RevisionPath,
-    body: Bytes,
-) -> Result<StatusCode, DaemonError> {
-    state
-        .store
-        .run(move |s| s.put_proof(&id, rev, &body))
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn replicate(
-    State(state): State<Shared>,
-    Path((id, rev)): RevisionPath,
-) -> Result<Json<Value>, DaemonError> {
-    let (Some(secondary), Some(keys)) = (&state.secondary, &state.sanitized_keys) else {
-        return Err(DaemonError::Unavailable);
-    };
-    let (report, proof) = replicate_revision_opaque(
-        &state.store,
-        secondary,
-        &state.secondary_backend_id,
-        keys,
-        &id,
-        rev,
-    )
-    .await?;
-    Ok(Json(json!({
-        "report": report,
-        "proof": {
-            "case_id": proof.case_id(),
-            "revision": proof.revision(),
-            "primary_backend_id": proof.primary_backend_id(),
-            "secondary_backend_id": proof.secondary_backend_id(),
-            "verified_objects": proof.verified_objects()
-        }
-    })))
 }

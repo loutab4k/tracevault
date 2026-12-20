@@ -15,12 +15,16 @@ fn patterns() -> Option<&'static DistillerPatterns> {
     static PATS: OnceLock<Option<DistillerPatterns>> = OnceLock::new();
     PATS.get_or_init(|| {
         let stack_specs = [
-            ("python", r"(?i)\b(python3?|pytest|uv|ruff|pyproject\.toml)\b"),
-            ("typescript", r"(?i)\b(typescript|tsx?|bun|vitest|package\.json)\b"),
-            ("go", r"(?i)\b(golang|go\s+test|go\.mod)\b"),
+            ("python", r"(?i)\b(?:python[23]?|pip[23]?|pytest|uv|ruff|pyproject\.toml|venv|poetry|django|flask|mypy)\b|\.py\b"),
+            ("typescript", r"(?i)\b(?:typescript|tsx?|tsc|tsconfig\.json|bun|vitest|package\.json)\b"),
+            ("go", r"(?i)\b(?:golang|go\s+(?:build|test|mod|run|get|fmt|vet|generate|install|work)|go\.(?:mod|sum|work))\b|\.go\b"),
             ("mise", r"(?i)\bmise\b"),
-            ("rust", r"(?i)\b(cargo|rustc|aube|tuf)\b"),
-            ("shell", r"(?i)\b(zsh|bash|shfmt|shellcheck)\b"),
+            ("rust", r"(?i)\b(?:rust|cargo|rustc|rustup|rustfmt|clippy)\b|\.rs\b"),
+            ("shell", r"(?i)\b(?:zsh|bash|shfmt|shellcheck)\b"),
+            ("docker", r"(?i)\b(?:docker|dockerfile|dockerd|dockerignore|compose\.ya?ml)\b"),
+            ("kubernetes", r"(?i)\b(?:kubernetes|kubectl|k8s|kubelet|kustomize|helm|kubeconfig)\b"),
+            ("sql", r"(?i)\b(?:sql|sqlite3?|postgresql|mysql|mariadb|psql|select\s+[^\n;]{1,120}\s+from|insert\s+into|delete\s+from|(?:create|alter|drop)\s+table)\b"),
+            ("git", r"(?i)\b(?:git|gitignore|gitattributes|gitmodules)\b"),
         ];
         let error_specs = [
             ("tuf_provenance_error", r"(?i)\b(provenance|sigstore|tuf|root\.json)\b"),
@@ -31,6 +35,13 @@ fn patterns() -> Option<&'static DistillerPatterns> {
             ),
             ("command_failed", r"(?i)\b(exit code:\s*[1-9]|command failed|traceback)\b"),
             ("dependency_install_error", r"(?i)\b(failed to install|npm\s+err|mise\s+error)\b"),
+            ("compile_error", r"(?i)\b(?:compil(?:e|er|ation)[ _-](?:failed|error)|failed to compile|could not compile|cannot find symbol|syntaxerror|error\s+ts\d+)\b|\berror\[e\d+\]"),
+            ("test_failed", r"(?im)\b(?:tests?[ _-](?:failed|failure)|test result:\s*failed|[1-9]\d* failed|failures:\s*[1-9]\d*)\b|^(?:---\s+)?fail(?:ed)?[ :\t]+.+(?:test|spec)"),
+            ("lint_error", r"(?i)\b(?:lint(?:ing)?[ _-](?:failed|error)|(?:eslint|clippy|ruff|golangci-lint|pylint)[:\s]+(?:failed|error)|failed to lint)\b"),
+            ("timeout_error", r"(?i)\b(?:time[ _-]?out(?:error)?|timed out|deadline exceeded|etimedout)\b"),
+            ("oom_error", r"(?i)\b(?:oom(?:kill(?:ed|er)?)?|out[ -]of[ -]memory|cannot allocate memory|memoryerror)\b"),
+            ("permission_denied", r"(?i)\b(?:permission[ _-]denied|operation not permitted|eacces|eperm)\b"),
+            ("network_error", r"(?i)\b(?:network (?:error|is unreachable|unreachable)|connection (?:refused|reset|aborted)|could not resolve host|name resolution failed|dns failure|econnrefused|econnreset|enetunreach|enotfound)\b"),
         ];
 
         let mut stack_hints = Vec::with_capacity(stack_specs.len());
@@ -114,6 +125,19 @@ fn extract_verification_commands(events: &[EventSpan], verify_re: &Regex) -> Vec
     cmds
 }
 
+fn failed_rust_tool(event: &EventSpan) -> bool {
+    if event.event_type != EventType::Error && event.exit_code.is_none_or(|code| code == 0) {
+        return false;
+    }
+    let Some(command) = event.content.strip_prefix("$ ") else {
+        return false;
+    };
+    matches!(
+        command.split_whitespace().next(),
+        Some("mise" | "ripgrep" | "starship" | "zoxide" | "bat" | "jj")
+    )
+}
+
 impl CardDistiller for DeterministicCardDistiller {
     fn distill(&self, input: &DistillInput<'_>) -> CaseCard {
         let corpus = input
@@ -155,7 +179,7 @@ impl CardDistiller for DeterministicCardDistiller {
             .map(|e| truncate_chars(&e.content, 200).trim().to_owned())
             .collect();
 
-        let (stack, mut error_tags, verification_commands) = patterns().map_or_else(
+        let (mut stack, mut error_tags, verification_commands) = patterns().map_or_else(
             || (Vec::new(), Vec::new(), Vec::new()),
             |pats| {
                 (
@@ -165,6 +189,12 @@ impl CardDistiller for DeterministicCardDistiller {
                 )
             },
         );
+
+        if !stack.iter().any(|name| name == "rust")
+            && input.events.iter().take(80).any(failed_rust_tool)
+        {
+            stack.push("rust".to_owned());
+        }
 
         if !dead_ends.is_empty() && error_tags.is_empty() {
             error_tags.push("command_failed".to_owned());

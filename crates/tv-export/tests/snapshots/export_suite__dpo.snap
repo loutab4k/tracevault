@@ -1,0 +1,6 @@
+---
+source: crates/tv-export/tests/export_suite.rs
+expression: snapshot
+---
+{"case_id":"case-open","revision":1,"prompt":"case-open","chosen":"use case-open","rejected":"retry","outcome":"success"}
+{"case_id":"case-private","revision":1,"prompt":"case-private","chosen":"use case-private","rejected":"retry","outcome":"failure"}

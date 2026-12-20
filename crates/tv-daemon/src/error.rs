@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use thiserror::Error;
+use tv_vault::VaultError;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -12,7 +13,7 @@ pub enum DaemonError {
     Token,
     #[error("invalid request or configuration")]
     Invalid,
-    #[error("vault metadata conflict")]
+    #[error("vault conflict")]
     Conflict,
     #[error("invalid vault path")]
     Path,
@@ -43,17 +44,28 @@ pub enum DaemonError {
 impl IntoResponse for DaemonError {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::Invalid | Self::Json(_) | Self::Spec(_) | Self::Vault(_) => {
+            Self::Invalid
+            | Self::Json(_)
+            | Self::Spec(_)
+            | Self::Vault(VaultError::Spec(_) | VaultError::KeyDomainViolation(_)) => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Path | Self::Conflict => StatusCode::CONFLICT,
+            Self::Path | Self::Conflict | Self::Vault(VaultError::Conflict(_)) => {
+                StatusCode::CONFLICT
+            }
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Io(e) if e.kind() == io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-            Self::Secondary(_) | Self::Verification => StatusCode::BAD_GATEWAY,
-            Self::Io(_) | Self::Storage(_) | Self::Index(_) | Self::Worker(_) | Self::Token => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::Vault(VaultError::NotFound(_)) => StatusCode::NOT_FOUND,
+            Self::Secondary(_)
+            | Self::Verification
+            | Self::Vault(VaultError::IntegrityMismatch { .. }) => StatusCode::BAD_GATEWAY,
+            Self::Vault(_)
+            | Self::Io(_)
+            | Self::Storage(_)
+            | Self::Index(_)
+            | Self::Worker(_)
+            | Self::Token => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, self.to_string()).into_response()
     }

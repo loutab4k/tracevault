@@ -1,6 +1,13 @@
 pub mod backend;
 pub mod cas;
 pub mod crypto;
+mod fs_guard;
+#[cfg(feature = "remote-http")]
+pub mod http_backend;
+pub mod local_fs;
+pub mod replicate;
+mod revision;
+mod store;
 #[cfg(feature = "raw-custody")]
 pub mod workflow;
 
@@ -15,17 +22,18 @@ use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber, SpecError};
 pub use backend::{BackendConfig, OpenDalVault};
 pub use cas::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, domain_for_staged_path, object_rel_path,
-    open_sanitized_object, open_sanitized_pack, pack_rel_path, proof_rel_path, ref_rel_path,
-    seal_sanitized_object, seal_sanitized_pack,
+    open_sanitized_object, pack_rel_path, proof_rel_path, ref_rel_path, seal_sanitized_object,
 };
 pub use crypto::AgeSanitizedKeyRing;
+#[cfg(feature = "remote-http")]
+pub use http_backend::*;
+pub use local_fs::LocalFsVault;
+pub use replicate::{ReplicationOutcome, ReplicationReport, replicate_revision_opaque};
 
 #[cfg(feature = "raw-custody")]
-pub use cas::{open_raw_object, seal_raw_object};
+mod custody;
 #[cfg(feature = "raw-custody")]
-pub use crypto::AgeRawKeyRing;
-#[cfg(feature = "raw-custody")]
-pub use workflow::{UploadVerifyReport, scrub_revision, upload_and_verify_revision};
+pub use custody::*;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -33,6 +41,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum VaultError {
     #[error("object not found: {0}")]
     NotFound(String),
+
+    #[error("vault conflict: {0}")]
+    Conflict(String),
 
     #[error("cryptographic failure: {0}")]
     Crypto(String),
@@ -50,7 +61,7 @@ pub enum VaultError {
     Spec(#[from] SpecError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RefKey {
     pub case_id: CaseId,
     pub revision: RevisionNumber,
@@ -64,6 +75,29 @@ pub struct VaultMeta {
     pub sanitized_recipient: String,
 }
 
+impl VaultMeta {
+    pub fn validate(&self) -> Result<(), VaultError> {
+        let raw = self.raw_recipient.trim();
+        let sanitized = self.sanitized_recipient.trim();
+        if raw.is_empty()
+            || sanitized.is_empty()
+            || raw == sanitized
+            || raw != self.raw_recipient
+            || sanitized != self.sanitized_recipient
+        {
+            return Err(VaultError::KeyDomainViolation(
+                "expected distinct, nonempty vault recipients without surrounding whitespace",
+            ));
+        }
+        if self.format_version.trim().is_empty() || self.hash_algorithm.trim().is_empty() {
+            return Err(VaultError::Backend(
+                "missing vault format or hash algorithm".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendHealth {
     pub backend_id: String,
@@ -73,14 +107,24 @@ pub struct BackendHealth {
 }
 
 pub trait SanitizedKeyRing: Send + Sync {
+    /// An empty recipient disables replication for key providers without a public identity.
+    fn recipient_string(&self) -> String {
+        String::new()
+    }
+
     fn encrypt_sanitized(&self, plaintext: &[u8]) -> Result<Bytes, VaultError>;
     fn decrypt_sanitized(&self, ciphertext: &[u8]) -> Result<Bytes, VaultError>;
-}
 
-#[cfg(feature = "raw-custody")]
-pub trait RawKeyRing: Send + Sync {
-    fn encrypt_raw(&self, plaintext: &[u8]) -> Result<Bytes, VaultError>;
-    fn decrypt_raw(&self, ciphertext: &[u8]) -> Result<Bytes, VaultError>;
+    /// Wrappers should forward both zstd methods to preserve the provider's streaming path.
+    fn encrypt_sanitized_zstd(&self, plaintext: &[u8]) -> Result<Bytes, VaultError> {
+        let mut compressed = Vec::new();
+        cas::compress_into(&mut compressed, plaintext)?;
+        self.encrypt_sanitized(&compressed)
+    }
+
+    fn decrypt_sanitized_zstd(&self, ciphertext: &[u8], limit: u64) -> Result<Bytes, VaultError> {
+        cas::decompress_bounded(self.decrypt_sanitized(ciphertext)?.as_ref(), limit)
+    }
 }
 
 pub trait SanitizedVaultReader: Send + Sync {
@@ -113,7 +157,24 @@ pub trait SanitizedVaultReader: Send + Sync {
 }
 
 pub trait VaultBackend: SanitizedVaultReader {
+    fn local_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// Equal fingerprints identify known aliases, independent of the configured backend label.
+    fn storage_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     fn put_vault_meta<'a>(&'a self, meta: &'a VaultMeta) -> BoxFuture<'a, Result<(), VaultError>>;
+
+    /// Create only if absent. Implementations with replaceable metadata must override this.
+    fn initialize_vault_meta<'a>(
+        &'a self,
+        meta: &'a VaultMeta,
+    ) -> BoxFuture<'a, Result<(), VaultError>> {
+        self.put_vault_meta(meta)
+    }
 
     fn put_object<'a>(
         &'a self,

@@ -1,11 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use tv_index::SqliteIndex;
+use tv_index::SearchableCardSource;
 use tv_spec::CaseCard;
 
-use crate::cards::searchable_cards;
-use crate::{FailureCluster, ImproveError};
+use crate::{FailureCluster, ImproveError, ImproveFilter};
 
 pub(crate) fn tags(card: &CaseCard) -> BTreeSet<&str> {
     card.error_tags
@@ -57,16 +56,19 @@ pub(crate) fn summary(cards: &[&CaseCard]) -> String {
     format!("{count} {noun}. Repos: {repos}. Outcomes: {outcomes}.")
 }
 
-pub(crate) fn failures(
-    index: &SqliteIndex,
+/// Groups only eligible cards, applying the minimum count after filtering.
+pub fn cluster_failures(
+    source: &dyn SearchableCardSource,
     min_cases: usize,
+    filter: &ImproveFilter,
 ) -> Result<Vec<FailureCluster>, ImproveError> {
+    let scope = filter.cards(source)?;
     if min_cases == 0 {
         return Err(ImproveError::InsufficientEvidence(
             "min_cases must be positive".into(),
         ));
     }
-    let cards = searchable_cards(index)?;
+    let cards = scope.all()?;
     let mut clusters = Vec::new();
     for (tag, group) in groups(&cards, min_cases) {
         let mut case_ids = group

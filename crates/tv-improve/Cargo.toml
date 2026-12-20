@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
@@ -20,4 +23,5 @@ tv-index.workspace = true
 tv-spec.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 tempfile.workspace = true

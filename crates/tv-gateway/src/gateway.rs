@@ -1,6 +1,9 @@
 use bytes::Bytes;
-use tv_index::{IndexReader, SearchHit, SearchQuery, SecureCache};
-use tv_spec::{EventSpan, HexDigest64, ReadView, SafeRelPath, wrap_untrusted_data};
+use tv_index::{IndexReader, IndexedRevisionRecord, SearchHit, SearchQuery, SecureCache};
+use tv_spec::{
+    CaseId, Classification, EventSpan, HexDigest64, ReadView, RevisionNumber, SafeRelPath,
+    UntrustedFramePage, wrap_untrusted_case_data, wrap_untrusted_case_data_paged,
+};
 use tv_vault::{
     BoxFuture, DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader,
     open_sanitized_object,
@@ -8,8 +11,8 @@ use tv_vault::{
 
 use crate::{FetchSource, Gateway, GatewayDeps, GatewayError, ReadCaseRequest, ReadCaseResponse};
 
-const MAX_EVENTS_LIMIT: usize = 200;
-const MAX_BLOB_CHARS: usize = 64 * 1024;
+const MAX_EVENTS_LIMIT: u32 = 200;
+pub(crate) const MAX_BLOB_CHARS: u32 = 64 * 1024;
 
 #[derive(Debug)]
 pub struct AgentReadGateway<I, V, K>
@@ -42,11 +45,115 @@ where
     pub fn cache(&self) -> &SecureCache {
         &self.cache
     }
+
+    fn check_access(
+        &self,
+        case_id: &CaseId,
+        classification: Classification,
+    ) -> Result<(), GatewayError> {
+        if classification.is_vault_only() {
+            let _ = self.cache.purge_case(case_id);
+            return Err(GatewayError::AccessDenied(
+                "case is restricted to vault_only (client_nda or secret)",
+            ));
+        }
+        Ok(())
+    }
+
+    fn authorized_revision(
+        &self,
+        request: &ReadCaseRequest,
+    ) -> Result<IndexedRevisionRecord, GatewayError> {
+        let case_id = &request.case_id;
+        let not_found = || GatewayError::NotFound(case_id.as_str().to_owned());
+        let index = &self.deps.index;
+        let case = index.get_case(case_id)?.ok_or_else(not_found)?;
+        self.check_access(case_id, case.classification)?;
+
+        let number = match (request.revision, case.latest_verified_revision) {
+            (Some(explicit), _) => explicit,
+            (None, Some(verified)) => RevisionNumber::new(verified)?,
+            (None, None) => case.latest_revision,
+        };
+        let revision = index
+            .get_revision(case_id, Some(number))?
+            .ok_or_else(not_found)?;
+        self.check_access(case_id, revision.classification)?;
+        Ok(revision)
+    }
+
+    async fn verified_payload(
+        &self,
+        request: &ReadCaseRequest,
+        record: &IndexedRevisionRecord,
+    ) -> Result<(Bytes, FetchSource), GatewayError> {
+        let (rel, expected_sha) = target_rel_path(request)?;
+        if !rel.is_agent_readable_layer() {
+            return Err(GatewayError::AccessDenied(
+                "path outside agent-readable sanitized/distilled layers is forbidden",
+            ));
+        }
+
+        let Some(expected_b3) = record.sanitized_objects.get(&rel) else {
+            return Err(GatewayError::NotFound(format!(
+                "{} missing {}",
+                record.case_id.as_str(),
+                rel.as_str()
+            )));
+        };
+
+        if let Some(cached) = self.cache.read_verified(
+            &record.case_id,
+            record.revision,
+            &rel,
+            Some(expected_b3),
+            expected_sha,
+        )? {
+            return Ok((cached, FetchSource::CacheHit));
+        }
+
+        let ciphertext = self.deps.vault.get_sanitized_object(expected_b3).await?;
+        let plain = open_sanitized_object(
+            expected_b3,
+            &ciphertext,
+            &self.deps.key_ring,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+        )?;
+        self.cache.write_verified_atomic(
+            &record.case_id,
+            record.revision,
+            &rel,
+            &plain,
+            Some(expected_b3),
+            expected_sha,
+        )?;
+        Ok((plain, FetchSource::VaultObject))
+    }
+
+    /// Returns the bounded sanitized body for a human UI. Use [`Gateway::read_case`] for agents.
+    pub async fn read_case_unframed(
+        &self,
+        request: &ReadCaseRequest,
+    ) -> Result<ReadCaseResponse, GatewayError> {
+        let record = self.authorized_revision(request)?;
+        let (payload, fetch_source) = self.verified_payload(request, &record).await?;
+        let (content, page) = render_view(request, &payload)?;
+
+        Ok(ReadCaseResponse {
+            case_id: record.case_id,
+            revision: record.revision,
+            view: request.view,
+            fetch_source,
+            redacted: true,
+            page,
+            content,
+        })
+    }
 }
 
 fn target_rel_path(
     req: &ReadCaseRequest,
-) -> Result<(SafeRelPath, Option<HexDigest64>), GatewayError> {
+) -> Result<(SafeRelPath, Option<&HexDigest64>), GatewayError> {
     match req.view {
         ReadView::Card => Ok((SafeRelPath::parse("distilled/card.json")?, None)),
         ReadView::Outline | ReadView::Events => {
@@ -59,13 +166,20 @@ fn target_rel_path(
                 ));
             };
             let rel = SafeRelPath::parse(format!("sanitized/blobs/{}.txt", blob_ref.as_str()))?;
-            Ok((rel, Some(blob_ref.clone())))
+            Ok((rel, Some(blob_ref)))
         }
     }
 }
 
-fn format_outline_line(ev: &EventSpan) -> String {
-    let preview: String = ev.content.replace('\n', " ").chars().take(140).collect();
+fn format_outline_line(line: &str) -> Result<String, GatewayError> {
+    let ev: EventSpan = serde_json::from_str(line)
+        .map_err(|e| GatewayError::InvalidRequest(format!("corrupt event span json: {e}")))?;
+    let preview = ev
+        .content
+        .chars()
+        .take(140)
+        .collect::<String>()
+        .replace('\n', " ");
     let tool = ev
         .tool_name
         .as_deref()
@@ -77,53 +191,60 @@ fn format_outline_line(ev: &EventSpan) -> String {
         .blob_ref
         .as_ref()
         .map_or_else(String::new, |b| format!(" blob={}", &b.as_str()[..12]));
-    format!(
+    Ok(format!(
         "#{} [{}] {}/{:?}/{:?}{}{}{} | {}",
         ev.seq, ev.ts, ev.source, ev.actor, ev.event_type, tool, code, blob, preview
-    )
+    ))
+}
+
+fn collect_page<I: Iterator, C: FromIterator<I::Item>>(
+    mut items: I,
+    request: &ReadCaseRequest,
+    max_limit: u32,
+) -> (C, UntrustedFramePage) {
+    let offset = usize::try_from(request.offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(request.limit.clamp(1, max_limit)).unwrap_or(usize::MAX);
+    let skipped = items.by_ref().take(offset).count();
+    let mut returned = 0;
+    let body = items
+        .by_ref()
+        .take(limit)
+        .inspect(|_| returned += 1)
+        .collect();
+    let remaining = items.count();
+    let page = UntrustedFramePage {
+        offset,
+        returned,
+        total: skipped + returned + remaining,
+        has_more: remaining > 0,
+    };
+    (body, page)
 }
 
 fn render_view(
-    view: ReadView,
-    raw_bytes: &Bytes,
-    offset: u32,
-    limit: u32,
-) -> Result<String, GatewayError> {
-    let text = String::from_utf8_lossy(raw_bytes);
-    let skip = usize::try_from(offset).unwrap_or(0);
-    let take = usize::try_from(limit)
-        .unwrap_or(50)
-        .clamp(1, MAX_EVENTS_LIMIT);
-
-    match view {
-        ReadView::Card => Ok(text.into_owned()),
-        ReadView::Outline => {
-            let mut out = Vec::new();
-            for line in text
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .skip(skip)
-                .take(take)
-            {
-                let ev: EventSpan = serde_json::from_str(line).map_err(|e| {
-                    GatewayError::InvalidRequest(format!("corrupt event span json: {e}"))
-                })?;
-                out.push(format_outline_line(&ev));
-            }
-            Ok(out.join("\n"))
-        }
-        ReadView::Events => {
-            let lines: Vec<&str> = text
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .skip(skip)
-                .take(take)
-                .collect();
-            Ok(lines.join("\n"))
-        }
+    request: &ReadCaseRequest,
+    payload: &[u8],
+) -> Result<(String, Option<UntrustedFramePage>), GatewayError> {
+    let text = String::from_utf8_lossy(payload);
+    match request.view {
+        ReadView::Card => Ok((text.into_owned(), None)),
         ReadView::Blob => {
-            let char_slice: String = text.chars().skip(skip).take(MAX_BLOB_CHARS).collect();
-            Ok(char_slice)
+            let (body, page) = collect_page(text.chars(), request, MAX_BLOB_CHARS);
+            Ok((body, Some(page)))
+        }
+        ReadView::Outline | ReadView::Events => {
+            let events = text.lines().filter(|line| !line.trim().is_empty());
+            let (lines, page): (Vec<_>, _) = collect_page(events, request, MAX_EVENTS_LIMIT);
+            let body = if request.view == ReadView::Outline {
+                lines
+                    .into_iter()
+                    .map(format_outline_line)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join("\n")
+            } else {
+                lines.join("\n")
+            };
+            Ok((body, Some(page)))
         }
     }
 }
@@ -143,84 +264,23 @@ where
         request: &'a ReadCaseRequest,
     ) -> BoxFuture<'a, Result<ReadCaseResponse, GatewayError>> {
         Box::pin(async move {
-            let Some(case_summary) = self.deps.index.get_case(&request.case_id)? else {
-                return Err(GatewayError::NotFound(request.case_id.as_str().to_owned()));
+            let mut response = self.read_case_unframed(request).await?;
+            response.content = match response.page {
+                Some(page) => wrap_untrusted_case_data_paged(
+                    &response.case_id,
+                    response.revision,
+                    response.view,
+                    &response.content,
+                    Some(page),
+                ),
+                None => wrap_untrusted_case_data(
+                    &response.case_id,
+                    response.revision,
+                    response.view,
+                    &response.content,
+                ),
             };
-            if case_summary.classification.is_vault_only() {
-                let _ = self.cache.purge_case(&case_summary.case_id);
-                return Err(GatewayError::AccessDenied(
-                    "case is restricted to vault_only (client_nda or secret)",
-                ));
-            }
-            let Some(rev_rec) = self
-                .deps
-                .index
-                .get_revision(&request.case_id, request.revision)?
-            else {
-                return Err(GatewayError::NotFound(request.case_id.as_str().to_owned()));
-            };
-
-            if rev_rec.classification.is_vault_only() {
-                let _ = self.cache.purge_case(&rev_rec.case_id);
-                return Err(GatewayError::AccessDenied(
-                    "case is restricted to vault_only (client_nda or secret)",
-                ));
-            }
-
-            let (rel, expected_sha) = target_rel_path(request)?;
-            if !rel.is_agent_readable_layer() {
-                return Err(GatewayError::AccessDenied(
-                    "path outside agent-readable sanitized/distilled layers is forbidden",
-                ));
-            }
-
-            let Some(expected_b3) = rev_rec.sanitized_objects.get(&rel) else {
-                return Err(GatewayError::NotFound(format!(
-                    "{} missing {}",
-                    rev_rec.case_id.as_str(),
-                    rel.as_str()
-                )));
-            };
-
-            let (payload, fetch_source) = if let Some(cached) = self.cache.read_verified(
-                &rev_rec.case_id,
-                rev_rec.revision,
-                &rel,
-                Some(expected_b3),
-                expected_sha.as_ref(),
-            )? {
-                (cached, FetchSource::CacheHit)
-            } else {
-                let ct = self.deps.vault.get_sanitized_object(expected_b3).await?;
-                let plain = open_sanitized_object(
-                    expected_b3,
-                    &ct,
-                    &self.deps.key_ring,
-                    DEFAULT_MAX_DECOMPRESSED_BYTES,
-                )?;
-                self.cache.write_verified_atomic(
-                    &rev_rec.case_id,
-                    rev_rec.revision,
-                    &rel,
-                    &plain,
-                    Some(expected_b3),
-                    expected_sha.as_ref(),
-                )?;
-                (plain, FetchSource::VaultObject)
-            };
-
-            let rendered = render_view(request.view, &payload, request.offset, request.limit)?;
-            let wrapped =
-                wrap_untrusted_data(&rev_rec.case_id, rev_rec.revision, request.view, &rendered);
-
-            Ok(ReadCaseResponse {
-                case_id: rev_rec.case_id,
-                revision: rev_rec.revision,
-                view: request.view,
-                fetch_source,
-                redacted: true,
-                content: wrapped,
-            })
+            Ok(response)
         })
     }
 }

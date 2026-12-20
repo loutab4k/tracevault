@@ -9,6 +9,7 @@ use crate::ids::{CaseId, RevisionNumber, SnapshotId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum ArtifactState {
     Discovered,
     Collected,
@@ -103,6 +104,11 @@ pub fn check_state_transition(
     ) {
         if !matches!(guards.link_confidence, LinkConfidence::Exact) {
             return Err(SpecError::CleanupBlocked("link_confidence is not exact"));
+        }
+        if !guards.restore_verified {
+            return Err(SpecError::CleanupBlocked(
+                "artifact has not reached restored_verified",
+            ));
         }
         if !guards.replicated_secondary {
             return Err(SpecError::CleanupBlocked(

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -13,6 +14,45 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKUP_STEP_PAGES: i32 = 256;
 const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
 const IDLE_COPY_ATTEMPTS: usize = 3;
+
+impl From<rusqlite::Error> for AdapterError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::SourceIo(error.to_string())
+    }
+}
+
+pub(crate) struct TableColumns(BTreeSet<String>);
+
+impl TableColumns {
+    pub(crate) fn inspect(conn: &Connection, table: &'static str) -> Result<Self, AdapterError> {
+        let mut stmt = conn.prepare("SELECT lower(name) FROM pragma_table_info(?1)")?;
+        let columns = stmt
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(Self(columns))
+    }
+
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn optional(&self, column: &'static str) -> &'static str {
+        let name = column.rsplit_once('.').map_or(column, |(_, name)| name);
+        if self.has(name) { column } else { "NULL" }
+    }
+
+    pub(crate) fn projection(&self, names: &[&'static str]) -> String {
+        names
+            .iter()
+            .map(|name| self.optional(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {

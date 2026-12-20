@@ -19,23 +19,31 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/loutab4k/tracevault"
+documentation = "https://github.com/loutab4k/tracevault/tree/main/docs"
+keywords = ["ai-agents", "archive", "encryption", "mcp", "cli"]
+categories = ["command-line-utilities", "cryptography", "development-tools"]
 
 [workspace.dependencies]
 age = "0.13"
 aho-corasick = "1"
-arrow-array = "60"
+arrow-array = { version = "60", default-features = false }
 arrow-schema = "60"
 axum = "0.8"
 blake3 = "1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 crossterm = "0.29"
-opendal = { version = "0.60", features = ["services-fs", "services-memory", "services-s3", "services-sftp", "services-webdav", "services-gdrive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+globset = "0.4"
+insta = "1"
+opendal = { version = "0.60", default-features = false, features = ["services-fs", "services-memory", "layers-retry", "layers-concurrent-limit"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 proptest = "1"
-ratatui = "0.30"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rmcp = { version = "3.16", features = ["server", "transport-io"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup", "modern_sqlite"] }
 schemars = "1"
@@ -46,23 +54,33 @@ sha2 = "0.11"
 subtle = "2.6"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-std", "io-util", "net", "signal", "sync", "time", "process"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-std", "io-util", "net", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 toml = "1"
+tower = { version = "0.5", default-features = false, features = ["limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 url = "2"
 zstd = "0.14"
 
-tv-spec = { path = "crates/tv-spec" }
-tv-redact = { path = "crates/tv-redact" }
-tv-adapters = { path = "crates/tv-adapters" }
-tv-vault = { path = "crates/tv-vault" }
-tv-index = { path = "crates/tv-index" }
-tv-gateway = { path = "crates/tv-gateway" }
-tv-export = { path = "crates/tv-export" }
-tv-improve = { path = "crates/tv-improve" }
+tv-spec = { version = "0.2.0-dev", path = "crates/tv-spec" }
+tv-redact = { version = "0.2.0-dev", path = "crates/tv-redact" }
+tv-adapters = { version = "0.2.0-dev", path = "crates/tv-adapters" }
+tv-vault = { version = "0.2.0-dev", path = "crates/tv-vault" }
+tv-index = { version = "0.2.0-dev", path = "crates/tv-index" }
+tv-gateway = { version = "0.2.0-dev", path = "crates/tv-gateway" }
+tv-export = { version = "0.2.0-dev", path = "crates/tv-export" }
+tv-improve = { version = "0.2.0-dev", path = "crates/tv-improve" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -9,9 +9,11 @@ use tv_spec::{
 };
 
 use crate::cas::{
-    DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, domain_for_staged_path, open_raw_object,
-    open_sanitized_object, seal_raw_object, seal_sanitized_object,
+    DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, check_size, domain_for_staged_path, open_raw_object,
+    open_sanitized_object,
 };
+use crate::revision::{RevisionObject, revision_objects};
+use crate::store::MAX_CIPHERTEXT_BYTES;
 use crate::{RawKeyRing, SanitizedKeyRing, VaultBackend, VaultError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,149 +27,145 @@ pub struct UploadVerifyReport {
     pub sanitized_objects: BTreeMap<SafeRelPath, Blake3Digest>,
 }
 
-fn sha256_hex(bytes: &[u8]) -> Result<HexDigest64, VaultError> {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+fn check_staging(
+    manifest: &CaseManifest,
+    manifest_bytes: &[u8],
+    files: &BTreeMap<SafeRelPath, Bytes>,
+) -> Result<BTreeMap<SafeRelPath, Blake3Digest>, VaultError> {
+    check_size(manifest_bytes)?;
+    for bytes in files.values() {
+        check_size(bytes)?;
     }
-    Ok(HexDigest64::parse("sha256", out)?)
+    let staged: CaseManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|_| VaultError::Backend("invalid staged manifest".into()))?;
+    if &staged != manifest || files.keys().ne(manifest.files_blake3().keys()) {
+        return Err(VaultError::Backend(
+            "staging does not match the manifest".into(),
+        ));
+    }
+    let mut sanitized = BTreeMap::new();
+    for ((path, bytes), expected) in files.iter().zip(manifest.files_blake3().values()) {
+        let actual = blake3_of(bytes)?;
+        if &actual != expected {
+            return Err(VaultError::IntegrityMismatch {
+                expected: expected.as_str().to_owned(),
+                actual: actual.as_str().to_owned(),
+            });
+        }
+        if domain_for_staged_path(path)? == KeyDomain::Sanitized {
+            sanitized.insert(path.clone(), actual);
+        }
+    }
+    Ok(sanitized)
 }
 
-fn ensure_complete_file_set(
-    manifest: &CaseManifest,
-    files: &BTreeMap<SafeRelPath, Bytes>,
-) -> Result<(), VaultError> {
-    if manifest.files_blake3().is_empty() {
-        return Err(VaultError::Backend(
-            "refusing to upload manifest with empty files_blake3".to_owned(),
-        ));
+struct Custody<'a> {
+    sanitized: &'a dyn SanitizedKeyRing,
+    raw: &'a dyn RawKeyRing,
+}
+
+impl Custody<'_> {
+    fn open(&self, object: RevisionObject<'_>, ciphertext: &[u8]) -> Result<Bytes, VaultError> {
+        match object.domain {
+            KeyDomain::Raw => open_raw_object(
+                object.digest,
+                ciphertext,
+                self.raw,
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+            ),
+            KeyDomain::Sanitized => open_sanitized_object(
+                object.digest,
+                ciphertext,
+                self.sanitized,
+                DEFAULT_MAX_DECOMPRESSED_BYTES,
+            ),
+        }
     }
-    if manifest.files_blake3().len() != manifest.files_sha256().len()
-        || !manifest
-            .files_blake3()
-            .keys()
-            .all(|k| manifest.files_sha256().contains_key(k))
-    {
-        return Err(VaultError::Backend(
-            "manifest files_blake3 and files_sha256 key sets do not match".to_owned(),
-        ));
+
+    fn seal(&self, domain: KeyDomain, plaintext: &[u8]) -> Result<Bytes, VaultError> {
+        match domain {
+            KeyDomain::Raw => self.raw.encrypt_raw_zstd(plaintext),
+            KeyDomain::Sanitized => self.sanitized.encrypt_sanitized_zstd(plaintext),
+        }
     }
-    if manifest.files_blake3().len() != files.len()
-        || !manifest
-            .files_blake3()
-            .keys()
-            .all(|k| files.contains_key(k))
-    {
-        return Err(VaultError::Backend(
-            "staged files set does not match manifest files_blake3 keys".to_owned(),
-        ));
+}
+
+fn verify_sha256(expected: &HexDigest64, plaintext: &[u8]) -> Result<(), VaultError> {
+    use std::fmt::Write;
+    let mut actual = String::with_capacity(64);
+    for byte in Sha256::digest(plaintext) {
+        let _ = write!(&mut actual, "{byte:02x}");
+    }
+    if expected.as_str() != actual {
+        return Err(VaultError::IntegrityMismatch {
+            expected: expected.as_str().to_owned(),
+            actual,
+        });
     }
     Ok(())
 }
 
-async fn verify_uploaded_objects<B, S, R>(
-    backend: &B,
-    sanitized_keys: &S,
-    raw_keys: &R,
-    manifest: &CaseManifest,
-    domain_digests: &[(SafeRelPath, KeyDomain, Blake3Digest)],
-) -> Result<usize, VaultError>
-where
-    B: VaultBackend,
-    S: SanitizedKeyRing,
-    R: RawKeyRing,
-{
-    let mut verified_objects = 0usize;
-    for (rel, domain, digest) in domain_digests {
-        let fetched = backend.get_object(*domain, digest).await?;
-        let restored = match domain {
-            KeyDomain::Raw => {
-                open_raw_object(digest, &fetched, raw_keys, DEFAULT_MAX_DECOMPRESSED_BYTES)?
-            }
-            KeyDomain::Sanitized => open_sanitized_object(
-                digest,
-                &fetched,
-                sanitized_keys,
-                DEFAULT_MAX_DECOMPRESSED_BYTES,
-            )?,
-        };
-        let actual_sha = sha256_hex(&restored)?;
-        if let Some(expected_sha) = manifest.files_sha256().get(rel)
-            && expected_sha != &actual_sha
-        {
-            return Err(VaultError::IntegrityMismatch {
-                expected: expected_sha.as_str().to_owned(),
-                actual: actual_sha.as_str().to_owned(),
-            });
-        }
-        verified_objects += 1;
-    }
-    Ok(verified_objects)
-}
-
-async fn existing_object_is_valid<B, S, R>(
-    backend: &B,
-    sanitized_keys: &S,
-    raw_keys: &R,
-    domain: KeyDomain,
-    expected_b3: &Blake3Digest,
-) -> Result<bool, VaultError>
-where
-    B: VaultBackend,
-    S: SanitizedKeyRing,
-    R: RawKeyRing,
-{
-    if backend.head_object(domain, expected_b3).await?.is_none() {
+async fn existing_object_is_valid(
+    backend: &impl VaultBackend,
+    keys: &Custody<'_>,
+    object: RevisionObject<'_>,
+) -> Result<bool, VaultError> {
+    let size = backend.head_object(object.domain, object.digest).await?;
+    if !matches!(size, Some(1..=MAX_CIPHERTEXT_BYTES)) {
         return Ok(false);
     }
-    let Ok(ct) = backend.get_object(domain, expected_b3).await else {
+    let ciphertext = match backend.get_object(object.domain, object.digest).await {
+        Err(VaultError::NotFound(_)) => return Ok(false),
+        result => result?,
+    };
+    let Ok(restored) = keys.open(object, &ciphertext) else {
         return Ok(false);
     };
-    let ok = match domain {
-        KeyDomain::Raw => {
-            open_raw_object(expected_b3, &ct, raw_keys, DEFAULT_MAX_DECOMPRESSED_BYTES).is_ok()
-        }
-        KeyDomain::Sanitized => open_sanitized_object(
-            expected_b3,
-            &ct,
-            sanitized_keys,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-        )
-        .is_ok(),
-    };
-    Ok(ok)
+    verify_sha256(object.sha256, &restored)?;
+    Ok(true)
 }
 
-async fn publish_and_verify_ref<B, S>(
-    backend: &B,
-    sanitized_keys: &S,
+async fn verify_uploaded_objects(
+    backend: &impl VaultBackend,
+    keys: &Custody<'_>,
+    objects: &[RevisionObject<'_>],
+) -> Result<(), VaultError> {
+    for &object in objects {
+        let bytes = backend.get_object(object.domain, object.digest).await?;
+        let restored = keys.open(object, &bytes)?;
+        verify_sha256(object.sha256, &restored)?;
+    }
+    Ok(())
+}
+
+async fn publish_and_verify_ref(
+    backend: &impl VaultBackend,
+    sanitized_keys: &impl SanitizedKeyRing,
     manifest: &CaseManifest,
-) -> Result<SnapshotId, VaultError>
-where
-    B: VaultBackend,
-    S: SanitizedKeyRing,
-{
-    let mut manifest_text = serde_json::to_string_pretty(manifest)
-        .map_err(|e| VaultError::Backend(format!("serialize manifest ref: {e}")))?;
-    manifest_text.push('\n');
-    let manifest_bytes = manifest_text.into_bytes();
-    let manifest_b3 = blake3_of(&manifest_bytes)?;
+    manifest_bytes: &[u8],
+) -> Result<SnapshotId, VaultError> {
+    let manifest_b3 = blake3_of(manifest_bytes)?;
     let snapshot_id = SnapshotId::parse(&manifest_b3.as_str()[..16])?;
-    let encrypted_ref = sanitized_keys.encrypt_sanitized(&manifest_bytes)?;
-    backend
+    let encrypted_ref = sanitized_keys.encrypt_sanitized(manifest_bytes)?;
+    let conflict = match backend
         .put_ref(manifest.case_id(), manifest.revision(), encrypted_ref)
-        .await?;
-
-    let fetched_ref_ct = backend
+        .await
+    {
+        Ok(()) => None,
+        Err(e @ VaultError::Conflict(_)) => Some(e),
+        Err(e) => return Err(e),
+    };
+    let fetched = backend
         .get_ref(manifest.case_id(), manifest.revision())
         .await?;
-    let restored_ref = sanitized_keys.decrypt_sanitized(&fetched_ref_ct)?;
-    if restored_ref.as_ref() != manifest_bytes.as_slice() {
+    let restored = sanitized_keys.decrypt_sanitized(&fetched)?;
+    if restored.as_ref() != manifest_bytes {
+        if let Some(e) = conflict {
+            return Err(e);
+        }
         return Err(VaultError::IntegrityMismatch {
             expected: manifest_b3.as_str().to_owned(),
-            actual: blake3_of(&restored_ref)?.as_str().to_owned(),
+            actual: blake3_of(&restored)?.as_str().to_owned(),
         });
     }
     Ok(snapshot_id)
@@ -185,49 +183,59 @@ where
     S: SanitizedKeyRing,
     R: RawKeyRing,
 {
-    ensure_complete_file_set(manifest, files)?;
+    let mut bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| VaultError::Backend(format!("serialize manifest ref: {e}")))?;
+    bytes.push(b'\n');
+    upload_and_verify_revision_with_manifest_bytes(
+        backend,
+        sanitized_keys,
+        raw_keys,
+        manifest,
+        &bytes,
+        files,
+    )
+    .await
+}
 
-    let mut uploaded_objects = 0usize;
-    let mut deduplicated_objects = 0usize;
-    let mut sanitized_objects: BTreeMap<SafeRelPath, Blake3Digest> = BTreeMap::new();
-    let mut domain_digests: Vec<(SafeRelPath, KeyDomain, Blake3Digest)> =
-        Vec::with_capacity(files.len());
-
-    for (rel, plaintext) in files {
-        let domain = domain_for_staged_path(rel)?;
-        let expected_b3 = blake3_of(plaintext)?;
-        if let Some(manifest_b3) = manifest.files_blake3().get(rel)
-            && manifest_b3 != &expected_b3
-        {
-            return Err(VaultError::IntegrityMismatch {
-                expected: manifest_b3.as_str().to_owned(),
-                actual: expected_b3.as_str().to_owned(),
-            });
+/// Publishes the exact staged encoding after validating it against the supplied manifest.
+pub async fn upload_and_verify_revision_with_manifest_bytes<B, S, R>(
+    backend: &B,
+    sanitized_keys: &S,
+    raw_keys: &R,
+    manifest: &CaseManifest,
+    manifest_bytes: &[u8],
+    files: &BTreeMap<SafeRelPath, Bytes>,
+) -> Result<(UploadVerifyReport, RestoreProof), VaultError>
+where
+    B: VaultBackend,
+    S: SanitizedKeyRing,
+    R: RawKeyRing,
+{
+    let sanitized_objects = check_staging(manifest, manifest_bytes, files)?;
+    let keys = Custody {
+        sanitized: sanitized_keys,
+        raw: raw_keys,
+    };
+    let mut uploaded = Vec::new();
+    for object in revision_objects(manifest)? {
+        if existing_object_is_valid(backend, &keys, object).await? {
+            continue;
         }
-
-        if existing_object_is_valid(backend, sanitized_keys, raw_keys, domain, &expected_b3).await?
-        {
-            deduplicated_objects += 1;
-        } else {
-            let (digest, ciphertext) = match domain {
-                KeyDomain::Raw => seal_raw_object(plaintext, raw_keys)?,
-                KeyDomain::Sanitized => seal_sanitized_object(plaintext, sanitized_keys)?,
-            };
-            backend.put_object(domain, &digest, ciphertext).await?;
-            uploaded_objects += 1;
-        }
-
-        if domain == KeyDomain::Sanitized {
-            sanitized_objects.insert(rel.clone(), expected_b3.clone());
-        }
-        domain_digests.push((rel.clone(), domain, expected_b3));
+        let plaintext = files
+            .get(object.path)
+            .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
+        let ciphertext = keys.seal(object.domain, plaintext)?;
+        backend
+            .put_object(object.domain, object.digest, ciphertext)
+            .await?;
+        uploaded.push(object);
     }
 
-    let snapshot_id = publish_and_verify_ref(backend, sanitized_keys, manifest).await?;
-    let verified_objects =
-        verify_uploaded_objects(backend, sanitized_keys, raw_keys, manifest, &domain_digests)
-            .await?;
-
+    verify_uploaded_objects(backend, &keys, &uploaded).await?;
+    let snapshot_id =
+        publish_and_verify_ref(backend, sanitized_keys, manifest, manifest_bytes).await?;
+    let uploaded_objects = uploaded.len();
+    let verified_objects = files.len();
     let verified_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let proof = RestoreProof::new(
         manifest.case_id().clone(),
@@ -257,7 +265,7 @@ where
         revision: manifest.revision().get(),
         snapshot_id: snapshot_id.as_str().to_owned(),
         uploaded_objects,
-        deduplicated_objects,
+        deduplicated_objects: files.len() - uploaded_objects,
         verified_objects,
         sanitized_objects,
     };
@@ -275,42 +283,11 @@ where
     S: SanitizedKeyRing,
     R: RawKeyRing,
 {
-    if manifest.files_blake3().is_empty()
-        || manifest.files_blake3().len() != manifest.files_sha256().len()
-        || !manifest
-            .files_blake3()
-            .keys()
-            .all(|k| manifest.files_sha256().contains_key(k))
-    {
-        return Err(VaultError::Backend(
-            "refusing to scrub manifest with empty or mismatched file digest sets".to_owned(),
-        ));
-    }
-    let mut verified = 0usize;
-    for (rel, digest) in manifest.files_blake3() {
-        let domain = domain_for_staged_path(rel)?;
-        let fetched = backend.get_object(domain, digest).await?;
-        let restored = match domain {
-            KeyDomain::Raw => {
-                open_raw_object(digest, &fetched, raw_keys, DEFAULT_MAX_DECOMPRESSED_BYTES)?
-            }
-            KeyDomain::Sanitized => open_sanitized_object(
-                digest,
-                &fetched,
-                sanitized_keys,
-                DEFAULT_MAX_DECOMPRESSED_BYTES,
-            )?,
-        };
-        let actual_sha = sha256_hex(&restored)?;
-        if let Some(expected_sha) = manifest.files_sha256().get(rel)
-            && expected_sha != &actual_sha
-        {
-            return Err(VaultError::IntegrityMismatch {
-                expected: expected_sha.as_str().to_owned(),
-                actual: actual_sha.as_str().to_owned(),
-            });
-        }
-        verified += 1;
-    }
-    Ok(verified)
+    let objects = revision_objects(manifest)?;
+    let keys = Custody {
+        sanitized: sanitized_keys,
+        raw: raw_keys,
+    };
+    verify_uploaded_objects(backend, &keys, &objects).await?;
+    Ok(manifest.files_blake3().len())
 }

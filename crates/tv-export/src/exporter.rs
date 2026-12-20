@@ -1,13 +1,17 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tv_index::directory::{MissingDirectory, checked_directory};
 use tv_index::{IndexReader, IndexedCaseSummary, IndexedRevisionRecord, SqliteIndex};
-use tv_spec::{Blake3Digest, CaseCard, CaseId, DataRights, EventSpan, RevisionNumber, SafeRelPath};
+use tv_spec::{
+    ArtifactState, Blake3Digest, CaseCard, CaseId, DataRights, EventSpan, RevisionNumber,
+    SafeRelPath,
+};
 use tv_vault::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader, open_sanitized_object,
 };
@@ -35,15 +39,67 @@ pub(super) struct Trajectory {
     pub card: CaseCard,
     pub revision: RevisionNumber,
     pub rights: DataRights,
-    pub events: Vec<EventSpan>,
 }
 
+impl Trajectory {
+    pub fn events(
+        &self,
+        mut reader: impl BufRead,
+        mut emit: impl FnMut(EventSpan) -> Result<(), ExportError>,
+    ) -> Result<usize, ExportError> {
+        let mut line = Vec::new();
+        let mut count = 0;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                return Ok(count);
+            }
+            if matches!(line.as_slice(), b"\n" | b"\r\n") {
+                continue;
+            }
+            let event: EventSpan = serde_json::from_slice(&line)
+                .map_err(|_| ExportError::InvalidTrajectory("event JSON"))?;
+            if event.case_id != self.card.case_id {
+                return Err(ExportError::InvalidTrajectory("event case ID"));
+            }
+            emit(event)?;
+            count += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SelectedCases {
+    cases: Vec<Selection>,
+    skipped: usize,
+}
+
+#[derive(PartialEq, Eq)]
 struct Selection {
     id: CaseId,
     revision: RevisionNumber,
     rights: DataRights,
     card: Blake3Digest,
     events: Blake3Digest,
+}
+
+impl Selection {
+    fn from_revision(rev: &IndexedRevisionRecord) -> Result<Self, ExportError> {
+        Ok(Self {
+            id: rev.case_id.clone(),
+            revision: rev.revision,
+            rights: rev.classification.data_rights(),
+            card: digest(rev, "distilled/card.json")?,
+            events: digest(rev, "sanitized/events.jsonl")?,
+        })
+    }
+}
+
+impl ExportFilter {
+    fn matches(&self, repo_id: Option<&str>, outcome: &str) -> bool {
+        (self.repo_id.is_none() || self.repo_id.as_deref() == repo_id)
+            && self.outcome.as_deref().is_none_or(|value| value == outcome)
+    }
 }
 
 fn digest(record: &IndexedRevisionRecord, path: &'static str) -> Result<Blake3Digest, ExportError> {
@@ -103,6 +159,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         self
     }
 
+    /// Restricts export to candidate IDs and reloads their permissions from the index.
     pub async fn export_filtered(
         &self,
         request: &ExportRequest,
@@ -110,73 +167,112 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         filter: &ExportFilter,
     ) -> Result<ExportReport, ExportError> {
         validate(request, filter)?;
-        let ids = candidates.iter().map(|case| case.case_id.clone()).collect();
-        self.write_cases(request, filter, ids).await
+        let selected =
+            self.select_ids(request, filter, candidates.iter().map(|case| &case.case_id))?;
+        self.write_cases(request, filter, selected).await
     }
 
-    fn current(
-        &self,
-        id: &CaseId,
-    ) -> Result<(IndexedCaseSummary, IndexedRevisionRecord), ExportError> {
+    fn current_case(&self, id: &CaseId) -> Result<IndexedCaseSummary, ExportError> {
         let case = self
             .index
             .get_case(id)?
-            .ok_or(ExportError::InvalidTrajectory("missing case"))?;
-        let mut rev = self
-            .index
-            .get_revision(id, None)?
-            .ok_or(ExportError::InvalidTrajectory("missing revision"))?;
-        if &case.case_id != id || &rev.case_id != id || case.latest_revision != rev.revision {
+            .ok_or_else(|| ExportError::CaseNotFound(id.clone()))?;
+        if &case.case_id != id {
             return Err(ExportError::InvalidTrajectory("index binding"));
         }
-        rev.classification = case.classification.ratchet(rev.classification);
-        Ok((case, rev))
+        Ok(case)
+    }
+
+    fn verified_revision(
+        &self,
+        request: &ExportRequest,
+        filter: &ExportFilter,
+        case: &IndexedCaseSummary,
+    ) -> Result<IndexedRevisionRecord, ExportError> {
+        let allowed = filter.policy_allow_export && case.allow_export;
+        request.allows_case(case.classification, allowed)?;
+        let unverified = || ExportError::UnverifiedRevision(case.case_id.clone());
+        let number = RevisionNumber::new(case.latest_verified_revision.ok_or_else(unverified)?)?;
+        if number.get() > case.latest_revision.get() {
+            return Err(ExportError::InvalidTrajectory("index binding"));
+        }
+        let mut rev = self
+            .index
+            .get_revision(&case.case_id, Some(number))?
+            .ok_or_else(unverified)?;
+        if rev.case_id != case.case_id || rev.revision != number {
+            return Err(ExportError::InvalidTrajectory("index binding"));
+        }
+        rev.classification = case
+            .classification
+            .ratchet(rev.classification)
+            .ratchet(rev.original_classification);
+        request.allows_case(rev.classification, allowed && rev.allow_export)?;
+        if rev.verified_at.is_none()
+            || !matches!(
+                rev.state,
+                ArtifactState::RestoredVerified
+                    | ArtifactState::ReplicatedSecondary
+                    | ArtifactState::CleanupEligible
+                    | ArtifactState::Quarantined
+                    | ArtifactState::Cleaned
+            )
+        {
+            return Err(unverified());
+        }
+        Ok(rev)
     }
 
     fn select(
         &self,
         request: &ExportRequest,
         filter: &ExportFilter,
-        ids: Vec<CaseId>,
-    ) -> Result<(Vec<Selection>, usize), ExportError> {
+        case: &IndexedCaseSummary,
+        selected: &mut SelectedCases,
+    ) -> Result<(), ExportError> {
+        let rev = match self.verified_revision(request, filter, case) {
+            Err(ExportError::RightsViolation | ExportError::UnverifiedRevision(_))
+                if filter.case_ids.is_empty() =>
+            {
+                selected.skipped += 1;
+                return Ok(());
+            }
+            result => result?,
+        };
+        // The summary describes the newest revision, which may still be unverified.
+        if filter.limit == Some(0)
+            || (case.latest_revision == rev.revision
+                && !filter.matches(case.repo_id.as_deref(), &case.outcome))
+        {
+            return Ok(());
+        }
+        selected.cases.push(Selection::from_revision(&rev)?);
+        Ok(())
+    }
+
+    fn select_ids<'a>(
+        &self,
+        request: &ExportRequest,
+        filter: &ExportFilter,
+        ids: impl Iterator<Item = &'a CaseId>,
+    ) -> Result<SelectedCases, ExportError> {
         let mut requested: HashSet<_> = filter.case_ids.iter().collect();
-        let explicit = !requested.is_empty();
         let mut seen = HashSet::new();
-        let mut selected = Vec::new();
-        let mut skipped = 0;
+        let mut selected = SelectedCases::default();
         for id in ids {
-            if explicit && !requested.remove(&id) || !seen.insert(id.clone()) {
-                continue;
+            let include = if filter.case_ids.is_empty() {
+                seen.insert(id)
+            } else {
+                requested.remove(id)
+            };
+            if include {
+                self.select(request, filter, &self.current_case(id)?, &mut selected)?;
             }
-            let (case, rev) = self.current(&id)?;
-            if let Err(error) = request.allows_case(rev.classification, filter.policy_allow_export)
-            {
-                if explicit {
-                    return Err(error);
-                }
-                skipped += 1;
-                continue;
-            }
-            if filter.repo_id.is_some() && filter.repo_id != case.repo_id
-                || filter.outcome.as_ref().is_some_and(|o| o != &case.outcome)
-                || filter
-                    .limit
-                    .is_some_and(|max| selected.len() >= max as usize)
-            {
-                continue;
-            }
-            selected.push(Selection {
-                id,
-                revision: rev.revision,
-                rights: rev.classification.data_rights(),
-                card: digest(&rev, "distilled/card.json")?,
-                events: digest(&rev, "sanitized/events.jsonl")?,
-            });
         }
-        if !requested.is_empty() {
-            return Err(ExportError::RightsViolation);
+        if let Some(id) = filter.case_ids.iter().find(|id| requested.contains(*id)) {
+            return Err(ExportError::CaseNotFound(id.clone()));
         }
-        Ok((selected, skipped))
+        Ok(selected)
     }
 
     async fn read(&self, digest: &Blake3Digest) -> Result<Bytes, ExportError> {
@@ -195,22 +291,8 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         if card.case_id != selection.id {
             return Err(ExportError::InvalidTrajectory("card case ID"));
         }
-        let bytes = self.read(&selection.events).await?;
-        let mut events = Vec::new();
-        for line in bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            let event: EventSpan = serde_json::from_slice(line)
-                .map_err(|_| ExportError::InvalidTrajectory("event JSON"))?;
-            if event.case_id != selection.id {
-                return Err(ExportError::InvalidTrajectory("event case ID"));
-            }
-            events.push(event);
-        }
         Ok(Trajectory {
             card,
-            events,
             revision: selection.revision,
             rights: selection.rights,
         })
@@ -220,24 +302,39 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         &self,
         request: &ExportRequest,
         filter: &ExportFilter,
-        ids: Vec<CaseId>,
+        selected: SelectedCases,
     ) -> Result<ExportReport, ExportError> {
-        let (selected, skipped_cases) = self.select(request, filter, ids)?;
+        let mut skipped_cases = selected.skipped;
         let parent = output_parent(&request.output_path)?;
         let mut temp = NamedTempFile::new_in(&parent)?;
         let mut writer = Writer::new(request.format, temp.as_file_mut())?;
         let mut exported_events = 0;
-        for case in &selected {
-            let data = self.load(case).await?;
-            exported_events += data.events.len();
-            writer.write(&data)?;
+        let mut written = Vec::new();
+        for case in selected.cases {
+            if filter
+                .limit
+                .is_some_and(|max| written.len() >= max as usize)
+            {
+                break;
+            }
+            let data = self.load(&case).await?;
+            if !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome) {
+                continue;
+            }
+            if !writer.accepts(&data.card) {
+                skipped_cases += 1;
+                continue;
+            }
+            let bytes = self.read(&case.events).await?;
+            exported_events += writer.write(&data, bytes.as_ref())?;
+            written.push(case);
         }
         writer.finish()?;
         temp.as_file().sync_all()?;
-        for case in &selected {
-            let (_, rev) = self.current(&case.id)?;
-            request.allows_case(rev.classification, filter.policy_allow_export)?;
-            if rev.revision != case.revision || rev.classification.data_rights() != case.rights {
+        for case in &written {
+            let current = self.current_case(&case.id)?;
+            let rev = self.verified_revision(request, filter, &current)?;
+            if Selection::from_revision(&rev)? != *case {
                 return Err(ExportError::RightsViolation);
             }
         }
@@ -248,7 +345,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         Ok(ExportReport {
             format: request.format,
             output_path: request.output_path.clone(),
-            exported_cases: selected.len(),
+            exported_cases: written.len(),
             exported_events,
             skipped_cases,
         })
@@ -256,21 +353,43 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
 }
 
 impl<V: SanitizedVaultReader, K: SanitizedKeyRing> VaultTrajectoryExporter<SqliteIndex, V, K> {
+    /// Exports the latest verified revisions. Bulk requests skip denied and unverified cases.
+    /// Explicit IDs must all pass the access and verification checks, even beyond the limit.
     pub async fn export_report(
         &self,
         request: &ExportRequest,
     ) -> Result<ExportReport, ExportError> {
         validate(request, &self.filter)?;
-        let ids = if self.filter.case_ids.is_empty() {
-            self.index
-                .list_all_revisions()?
-                .into_iter()
-                .map(|r| r.case_id)
-                .collect()
+        let selected = if self.filter.case_ids.is_empty() {
+            self.select_all(request)?
         } else {
-            self.filter.case_ids.clone()
+            self.select_ids(request, &self.filter, self.filter.case_ids.iter())?
         };
-        self.write_cases(request, &self.filter, ids).await
+        self.write_cases(request, &self.filter, selected).await
+    }
+
+    fn select_all(&self, request: &ExportRequest) -> Result<SelectedCases, ExportError> {
+        const PAGE: u32 = 500;
+        let mut selected = SelectedCases::default();
+        let mut seen = HashSet::new();
+        let mut offset = 0u32;
+        loop {
+            let page = self.index.list_cases_paged(PAGE, offset)?;
+            let last = page.len() < PAGE as usize;
+            for case in page {
+                if seen.insert(case.case_id.clone()) {
+                    self.select(request, &self.filter, &case, &mut selected)?;
+                }
+            }
+            if last {
+                break;
+            }
+            offset = offset
+                .checked_add(PAGE)
+                .ok_or(ExportError::InvalidTrajectory("case count"))?;
+        }
+        selected.cases.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(selected)
     }
 }
 

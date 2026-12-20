@@ -2,9 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
-use tv_index::SqliteIndex;
+use tv_index::{IndexReader, SqliteIndex};
 use tv_spec::{ArtifactState, LinkConfidence};
 
+/// Eligibility and blockers for a single source artifact.
 #[derive(Debug, Clone, Serialize)]
 pub struct GcCandidate {
     pub case_id: String,
@@ -20,6 +21,7 @@ pub struct GcCandidate {
     pub block_reasons: Vec<&'static str>,
 }
 
+/// Read-only cleanup assessment. Deletion remains disabled.
 #[derive(Debug, Clone, Serialize)]
 pub struct GcDryRunReport {
     pub dry_run: bool,
@@ -41,12 +43,29 @@ fn is_replicated_or_beyond(state: ArtifactState) -> bool {
     )
 }
 
+/// Inspect all indexed artifacts for the owner-facing dry run.
 pub fn evaluate_gc_dry_run(index: &SqliteIndex) -> Result<GcDryRunReport, String> {
+    evaluate(index, false)
+}
+
+pub(crate) fn visible_gc(index: &SqliteIndex) -> Result<GcDryRunReport, String> {
+    evaluate(index, true)
+}
+
+fn evaluate(index: &SqliteIndex, searchable_only: bool) -> Result<GcDryRunReport, String> {
     let revisions = index.list_all_revisions().map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
     let mut total_bytes_inspected = 0u64;
 
     for summary in revisions {
+        if searchable_only
+            && index
+                .get_case(&summary.case_id)
+                .map_err(|e| e.to_string())?
+                .is_none_or(|case| case.classification.is_vault_only())
+        {
+            continue;
+        }
         let artifacts = index
             .list_artifacts(&summary.case_id, summary.revision)
             .map_err(|e| e.to_string())?;

@@ -1,28 +1,23 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use arrow_array::{Array, StringArray, UInt32Array, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::metadata::RowGroupMetaData;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tv_export::{
-    ExportError, ExportFilter, ExportFormat, ExportRequest, TrajectoryExporter,
-    VaultTrajectoryExporter,
+    ATIF_SCHEMA_VERSION, ExportError, ExportFilter, ExportFormat, ExportRequest,
+    TrajectoryExporter, VaultTrajectoryExporter,
 };
-use tv_index::{DistilledRevisionWrite, IndexWriter, IndexedCaseSummary, SqliteIndex};
-use tv_spec::{
-    CaseCard, CaseId, CaseManifest, DataRights, HexDigest64, KeyDomain, SafeRelPath, Sensitivity,
+use tv_index::{IndexReader, SqliteIndex};
+use tv_spec::{CaseId, DataRights, KeyDomain, SafeRelPath};
+use tv_vault::{OpenDalVault, VaultBackend, seal_sanitized_object};
+
+mod support;
+use support::{
+    EscalatingKeys, Fixture, NDA, OPEN, PRIVATE, Result, SECRET, Seed, SplitIndex, Veto,
 };
-use tv_vault::{AgeSanitizedKeyRing, OpenDalVault, VaultBackend, seal_sanitized_object};
-
-type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-type Exporter = VaultTrajectoryExporter<SqliteIndex, OpenDalVault, AgeSanitizedKeyRing>;
-
-const OPEN: &str = "case-open";
-const PRIVATE: &str = "case-private";
-const NDA: &str = "nda-canary";
-const SECRET: &str = "secret-canary";
 
 fn enabled() -> ExportFilter {
     ExportFilter {
@@ -39,103 +34,389 @@ fn request(dir: &TempDir, format: ExportFormat) -> ExportRequest {
     }
 }
 
-fn example_events(id: &str) -> String {
-    let mut event = json!({
-        "case_id":id, "seq":1, "span_id":"first", "parent_span_id":null,
-        "ts":"2026-12-03T09:00:00Z", "source":"t3", "actor":"user",
-        "type":"message", "tool_name":null, "exit_code":null, "tokens":null,
-        "duration_ms":null, "content":id, "blob_ref":null
-    });
-    let first = event.to_string();
-    event["seq"] = json!(2);
-    event["span_id"] = json!("second");
-    event["parent_span_id"] = json!("first");
-    event["actor"] = json!("assistant");
-    event["tokens"] = json!(42);
-    event["reasoning"] = json!(format!("trace {id}"));
-    format!("{first}\n{event}\n")
+fn explicit(id: &str) -> Result<ExportFilter> {
+    Ok(ExportFilter {
+        case_ids: vec![CaseId::parse(id)?],
+        ..enabled()
+    })
 }
 
-struct Fixture {
-    index: SqliteIndex,
-    vault: OpenDalVault,
-    keys: AgeSanitizedKeyRing,
+#[tokio::test]
+async fn bulk_skips_distilled_and_denied_cases_without_reading_missing_objects() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    fixture.seed(Seed::open(OPEN)).await?;
+    fixture
+        .seed(Seed {
+            verified: false,
+            ..Seed::open("pending")
+        })
+        .await?;
+    fixture
+        .seed(Seed {
+            allow_export: false,
+            ..Seed::open("denied")
+        })
+        .await?;
+    let (exporter, cases) = fixture.exporter()?;
+    let exporter = exporter.with_filter(enabled());
+    let req = request(&dir, ExportFormat::SftJsonl);
+    for report in [
+        exporter.export_report(&req).await?,
+        exporter.export_filtered(&req, &cases, &enabled()).await?,
+    ] {
+        assert_eq!(
+            (
+                report.exported_cases,
+                report.exported_events,
+                report.skipped_cases
+            ),
+            (1, 2, 2)
+        );
+    }
+    let row: Value = serde_json::from_slice(&fs::read(&req.output_path)?)?;
+    assert_eq!(row["case_id"], OPEN);
+    Ok(())
 }
 
-impl Fixture {
-    async fn new(dir: &TempDir) -> Result<Self> {
-        let fixture = Self {
-            index: SqliteIndex::open(&dir.path().join("index.sqlite"))?,
-            vault: OpenDalVault::memory("exports")?,
-            keys: AgeSanitizedKeyRing::generate(),
+#[tokio::test]
+async fn bulk_scans_past_a_full_page_of_unverified_cases() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    for i in 0..500 {
+        fixture
+            .seed(Seed {
+                verified: false,
+                ..Seed::open(&format!("pending-{i}"))
+            })
+            .await?;
+    }
+    fixture.seed(Seed::open("verified")).await?;
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::SftJsonl);
+    let report = exporter.with_filter(enabled()).export_report(&req).await?;
+    assert_eq!((report.exported_cases, report.skipped_cases), (1, 500));
+    let row: Value = serde_json::from_slice(&fs::read(req.output_path)?)?;
+    assert_eq!(row["case_id"], "verified");
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_case_distinguishes_unverified_from_unknown_even_with_zero_limit() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    fixture
+        .seed(Seed {
+            verified: false,
+            ..Seed::open("pending")
+        })
+        .await?;
+    let (mut exporter, cases) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::AtifJson);
+    for id in ["unknown", "pending"] {
+        let filter = ExportFilter {
+            limit: Some(0),
+            ..explicit(id)?
         };
-        for (id, rights, sensitivity) in [
-            (OPEN, DataRights::OwnOpen, Sensitivity::Normal),
-            (PRIVATE, DataRights::OwnPrivate, Sensitivity::Normal),
-            (NDA, DataRights::ClientNda, Sensitivity::Secret),
-            (SECRET, DataRights::OwnOpen, Sensitivity::Secret),
+        exporter = exporter.with_filter(filter.clone());
+        for result in [
+            exporter.export_report(&req).await,
+            exporter.export_filtered(&req, &cases, &filter).await,
         ] {
-            fixture
-                .seed(id, rights, sensitivity, example_events(id))
-                .await?;
+            match result {
+                Err(ExportError::CaseNotFound(missing)) if id == "unknown" => {
+                    assert_eq!(missing.as_str(), id);
+                }
+                Err(ExportError::UnverifiedRevision(pending)) if id == "pending" => {
+                    assert_eq!(pending.as_str(), id);
+                }
+                other => return Err(format!("wrong result for {id}: {other:?}").into()),
+            }
+            assert!(!req.output_path.exists());
         }
-        Ok(fixture)
     }
+    Ok(())
+}
 
-    async fn seed(
-        &self,
-        id: &str,
-        rights: DataRights,
-        sensitivity: Sensitivity,
-        events: String,
-    ) -> Result {
-        let outcome = if id == PRIVATE { "failure" } else { "success" };
-        let card: CaseCard = serde_json::from_value(json!({
-            "case_id":id, "title":format!("Fix {id}"), "repo_id":id, "stack":[],
-            "goal":id, "outcome":outcome,"what_worked":[format!("use {id}")],
-            "dead_ends":["retry"], "error_tags":["timeout"], "verification_commands":["cargo test"],
-            "metrics":{"event_count":events.lines().count(),"tool_calls":0,"duration_sec":1,"models":[]}
-        }))?;
-        let mut objects = BTreeMap::new();
-        let sha = HexDigest64::parse("sha256", "a".repeat(64))?;
-        let mut hashes = BTreeMap::new();
-        for (path, data) in [
-            ("distilled/card.json", serde_json::to_vec(&card)?),
-            ("sanitized/events.jsonl", events.into_bytes()),
-        ] {
-            let (digest, cipher) = seal_sanitized_object(&data, &self.keys)?;
-            self.vault
-                .put_object(KeyDomain::Sanitized, &digest, cipher)
-                .await?;
-            objects.insert(SafeRelPath::parse(path)?, digest);
-            hashes.insert(SafeRelPath::parse(path)?, sha.clone());
+#[tokio::test]
+async fn explicit_own_open_grant_cannot_override_persisted_denial() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    for (id, verified) in [("blocked", true), ("pending", false)] {
+        fixture
+            .seed(Seed {
+                allow_export: false,
+                verified,
+                ..Seed::open(id)
+            })
+            .await?;
+    }
+    let (mut exporter, mut cases) = fixture.exporter()?;
+    let mut req = request(&dir, ExportFormat::SftJsonl);
+    req.allowed_rights = vec![DataRights::OwnOpen];
+    for case in &mut cases {
+        assert!(!case.allow_export);
+        case.allow_export = true;
+    }
+    for id in ["blocked", "pending"] {
+        let filter = explicit(id)?;
+        exporter = exporter.with_filter(filter.clone());
+        assert!(matches!(
+            exporter.export_report(&req).await,
+            Err(ExportError::RightsViolation)
+        ));
+        assert!(matches!(
+            exporter.export_filtered(&req, &cases, &filter).await,
+            Err(ExportError::RightsViolation)
+        ));
+        assert!(!req.output_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_distilled_veto_blocks_an_earlier_verified_revision_even_with_stale_candidates()
+-> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    fixture.seed(Seed::open(OPEN)).await?;
+    let stale = fixture.index.list_cases(1)?;
+    assert!(stale[0].allow_export);
+    fixture
+        .seed(Seed {
+            revision: 2,
+            verified: false,
+            allow_export: false,
+            ..Seed::open(OPEN)
+        })
+        .await?;
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::AtifJson);
+    assert!(matches!(
+        exporter
+            .export_filtered(&req, &stale, &explicit(OPEN)?)
+            .await,
+        Err(ExportError::RightsViolation)
+    ));
+    assert!(!req.output_path.exists());
+    let report = exporter.with_filter(enabled()).export_report(&req).await?;
+    assert_eq!((report.exported_cases, report.skipped_cases), (0, 1));
+    assert_eq!(fs::read(req.output_path)?, b"[]");
+    Ok(())
+}
+
+#[tokio::test]
+async fn exports_latest_verified_revision_while_newer_revision_is_distilled() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    fixture.seed(Seed::open(OPEN)).await?;
+    fixture
+        .seed(Seed {
+            revision: 2,
+            outcome: "failure",
+            ..Seed::open(OPEN)
+        })
+        .await?;
+    fixture
+        .seed(Seed {
+            revision: 3,
+            verified: false,
+            ..Seed::open(OPEN)
+        })
+        .await?;
+    let (exporter, cases) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::AtifJson);
+    let exporter = exporter.with_filter(enabled());
+    for report in [
+        exporter.export_report(&req).await?,
+        exporter
+            .export_filtered(
+                &req,
+                &cases,
+                &ExportFilter {
+                    outcome: Some("failure".into()),
+                    ..explicit(OPEN)?
+                },
+            )
+            .await?,
+    ] {
+        assert_eq!((report.exported_cases, report.skipped_cases), (1, 0));
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&fs::read(req.output_path)?)?;
+    assert_eq!(rows[0]["revision"], 2);
+    assert_eq!(rows[0]["outcome"], "failure");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dpo_skips_empty_or_blank_pairs_and_counts_only_written_events() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    for seed in [
+        Seed {
+            what_worked: vec![],
+            ..Seed::open("bad-chosen")
+        },
+        Seed {
+            dead_ends: vec![],
+            ..Seed::open("bad-rejected")
+        },
+        Seed {
+            what_worked: vec![String::new(), "  ".into()],
+            ..Seed::open("blank-chosen")
+        },
+        Seed {
+            dead_ends: vec!["\t".into()],
+            ..Seed::open("blank-rejected")
+        },
+        Seed::open(OPEN),
+    ] {
+        fixture.seed(seed).await?;
+    }
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::DpoJsonl);
+    let exporter = exporter.with_filter(ExportFilter {
+        limit: Some(1),
+        ..enabled()
+    });
+    let report = exporter.export_report(&req).await?;
+    assert_eq!(
+        (
+            report.exported_cases,
+            report.exported_events,
+            report.skipped_cases
+        ),
+        (1, 2, 4)
+    );
+    let row: Value = serde_json::from_slice(&fs::read(&req.output_path)?)?;
+    assert_eq!(row["case_id"], OPEN);
+    let report = exporter
+        .with_filter(explicit("bad-chosen")?)
+        .export_report(&req)
+        .await?;
+    assert_eq!(
+        (
+            report.exported_cases,
+            report.exported_events,
+            report.skipped_cases
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(fs::metadata(req.output_path)?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn parquet_limits_row_groups_and_preserves_every_event() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    fixture.seed(Seed::open(OPEN)).await?;
+    let mut seed = Seed::open("second-case");
+    seed.events = seed.events.repeat(2048);
+    fixture.seed(seed).await?;
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::Parquet);
+    let report = exporter.with_filter(enabled()).export_report(&req).await?;
+    assert_eq!(report.exported_events, 4098);
+    let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(req.output_path)?)?;
+    let groups = builder.metadata().row_groups();
+    assert_eq!(
+        groups
+            .iter()
+            .map(RowGroupMetaData::num_rows)
+            .collect::<Vec<_>>(),
+        [4096, 2]
+    );
+    let mut count = 0;
+    for batch in builder.build()? {
+        let batch = batch?;
+        let content = batch
+            .column(17)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("content")?;
+        for value in content {
+            assert_eq!(value, Some(if count < 2 { OPEN } else { "second-case" }));
+            count += 1;
         }
-        let manifest: CaseManifest = serde_json::from_value(json!({
-            "schema_version":"0.2","case_id":id,"revision":1,"data_rights":rights,
-            "sensitivity":sensitivity,"link_confidence":"exact","project":{"repo_id":id},
-            "provenance":{"clients":["t3"]}, "signals":{"outcome":outcome,"verification_ran":true,
-            "tests_passed":outcome=="success","human_corrections":0,"benchmark_candidate":false},
-            "artifacts":[], "files_sha256":hashes,"files_blake3":objects
-        }))?;
-        self.index
-            .record_distilled_revision(&DistilledRevisionWrite {
-                manifest,
-                manifest_sha256: sha,
-                card,
-                sanitized_excerpt: id.to_owned(),
-                created_at: "2026-12-03T09:00:00Z".to_owned(),
-                updated_at: "2026-12-03T09:01:00Z".to_owned(),
-            })?;
-        Ok(())
     }
+    assert_eq!(count, 4098);
+    Ok(())
+}
 
-    fn exporter(self) -> Result<(Exporter, Vec<IndexedCaseSummary>)> {
-        let cases = self.index.list_cases(100)?;
-        Ok((
-            VaultTrajectoryExporter::new(self.index, self.vault, self.keys),
-            cases,
-        ))
+#[tokio::test]
+async fn jsonl_stream_keeps_escaped_content_and_an_unterminated_final_event() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    let mut seed = Seed::open(OPEN);
+    let mut event: Value = serde_json::from_str(seed.events.lines().nth(1).ok_or("event")?)?;
+    let content = "line\n\"quoted\" \\ \t✓";
+    event["content"] = json!(content);
+    seed.events = format!(
+        "{}\r\n\r\n{event}",
+        seed.events.lines().next().ok_or("event")?
+    );
+    fixture.seed(seed).await?;
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::SftJsonl);
+    let report = exporter.with_filter(enabled()).export_report(&req).await?;
+    assert_eq!((report.exported_cases, report.exported_events), (1, 2));
+    let text = fs::read_to_string(req.output_path)?;
+    assert_eq!(text.lines().count(), 1);
+    let row: Value = serde_json::from_str(&text)?;
+    assert_eq!(row["messages"][1]["content"], content);
+    Ok(())
+}
+
+#[tokio::test]
+async fn parquet_budgets_both_content_and_reasoning_before_compression() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    let mut seed = Seed::open(OPEN);
+    let mut event: Value = serde_json::from_str(seed.events.lines().nth(1).ok_or("event")?)?;
+    event["content"] = json!("a".repeat(4096));
+    event["reasoning"] = json!("b".repeat(4096));
+    seed.events = format!("{event}\n").repeat(1100);
+    fixture.seed(seed).await?;
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::Parquet);
+    exporter.with_filter(enabled()).export_report(&req).await?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(req.output_path)?)?;
+    let groups = builder.metadata().row_groups();
+    assert_eq!(builder.metadata().file_metadata().num_rows(), 1100);
+    assert!(
+        groups
+            .iter()
+            .all(|group| (1..1024).contains(&group.num_rows()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_tail_after_a_full_batch_never_replaces_existing_output() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    let mut seed = Seed::open(OPEN);
+    seed.events = seed.events.repeat(2049) + "{";
+    fixture.seed(seed).await?;
+    let (exporter, _) = fixture.exporter()?;
+    let exporter = exporter.with_filter(enabled());
+    let out = TempDir::new()?;
+    for format in [
+        ExportFormat::Parquet,
+        ExportFormat::SftJsonl,
+        ExportFormat::AtifJson,
+    ] {
+        let req = request(&out, format);
+        fs::write(&req.output_path, b"old")?;
+        assert!(matches!(
+            exporter.export_report(&req).await,
+            Err(ExportError::InvalidTrajectory("event JSON"))
+        ));
+        assert_eq!(fs::read(req.output_path)?, b"old");
+        assert_eq!(fs::read_dir(out.path())?.count(), 1);
     }
+    Ok(())
 }
 
 #[tokio::test]
@@ -263,12 +544,10 @@ async fn parquet_round_trips_zero_selected_cases_and_a_case_without_events() -> 
     let dir = TempDir::new()?;
     let fixture = Fixture::new(&dir).await?;
     fixture
-        .seed(
-            "no-events",
-            DataRights::OwnOpen,
-            Sensitivity::Normal,
-            String::new(),
-        )
+        .seed(Seed {
+            events: String::new(),
+            ..Seed::open("no-events")
+        })
         .await?;
     let (exporter, cases) = fixture.exporter()?;
     let empty_selection = ExportFilter {
@@ -447,6 +726,40 @@ fn check_json(path: &Path, format: ExportFormat) -> Result {
 }
 
 #[tokio::test]
+async fn json_exports_match_snapshots() -> Result {
+    let dir = TempDir::new()?;
+    let (exporter, _) = Fixture::new(&dir).await?.exporter()?;
+    let exporter = exporter.with_filter(enabled());
+    for (name, format) in [
+        ("atif_v1_6", ExportFormat::AtifJson),
+        ("sft", ExportFormat::SftJsonl),
+        ("dpo", ExportFormat::DpoJsonl),
+        ("rlvr", ExportFormat::RlvrJsonl),
+        ("swe_bench", ExportFormat::SweBench),
+    ] {
+        let req = request(&dir, format);
+        assert_eq!(exporter.export(&req).await?, 2);
+        let text = fs::read_to_string(req.output_path)?;
+        let snapshot = if format == ExportFormat::AtifJson {
+            let rows: Vec<Value> = serde_json::from_str(&text)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(ATIF_SCHEMA_VERSION, "ATIF-v1.6");
+            assert!(
+                rows.iter()
+                    .all(|row| row["schema_version"] == ATIF_SCHEMA_VERSION)
+            );
+            serde_json::to_string_pretty(&rows)?
+        } else {
+            assert_eq!(text.lines().count(), 2);
+            assert!(text.ends_with('\n'));
+            text
+        };
+        insta::assert_snapshot!(name, snapshot);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_formats_only_include_eligible_cases() -> Result {
     let dir = TempDir::new()?;
     let (exporter, mut cases) = Fixture::new(&dir).await?.exporter()?;
@@ -518,7 +831,6 @@ async fn sqlite_export_and_filters_use_current_classification() -> Result {
 
 #[tokio::test]
 async fn corrupt_second_case_preserves_old_output_and_leaves_no_temporary_file() -> Result {
-    use tv_index::IndexReader;
     let dir = TempDir::new()?;
     let fixture = Fixture::new(&dir).await?;
     let rev = fixture
@@ -551,58 +863,21 @@ async fn corrupt_second_case_preserves_old_output_and_leaves_no_temporary_file()
     Ok(())
 }
 
-struct SplitIndex {
-    index: SqliteIndex,
-    secret_on_case: bool,
-}
-
-impl tv_index::IndexReader for SplitIndex {
-    fn search_fts(
-        &self,
-        query: &tv_index::SearchQuery,
-    ) -> std::result::Result<Vec<tv_index::SearchHit>, tv_index::IndexError> {
-        self.index.search_fts(query)
-    }
-
-    fn get_case(
-        &self,
-        id: &CaseId,
-    ) -> std::result::Result<Option<IndexedCaseSummary>, tv_index::IndexError> {
-        let mut case = self.index.get_case(id)?;
-        if let Some(record) = &mut case
-            && self.secret_on_case
-        {
-            record.classification =
-                tv_spec::Classification::new(DataRights::OwnOpen, Sensitivity::Secret);
-        }
-        Ok(case)
-    }
-
-    fn get_revision(
-        &self,
-        id: &CaseId,
-        revision: Option<tv_spec::RevisionNumber>,
-    ) -> std::result::Result<Option<tv_index::IndexedRevisionRecord>, tv_index::IndexError> {
-        let mut rev = self.index.get_revision(id, revision)?;
-        if let Some(record) = &mut rev
-            && !self.secret_on_case
-        {
-            record.classification =
-                tv_spec::Classification::new(DataRights::OwnOpen, Sensitivity::Secret);
-        }
-        Ok(rev)
-    }
-}
-
 #[tokio::test]
 async fn either_case_or_revision_can_veto_explicit_export() -> Result {
-    for secret_on_case in [true, false] {
+    for veto in [
+        Veto::SecretCase,
+        Veto::SecretRevision,
+        Veto::SecretOriginal,
+        Veto::CasePolicy,
+        Veto::RevisionPolicy,
+    ] {
         let dir = TempDir::new()?;
         let fixture = Fixture::new(&dir).await?;
         let candidates = fixture.index.list_cases(100)?;
         let index = SplitIndex {
             index: fixture.index,
-            secret_on_case,
+            veto,
         };
         let exporter = VaultTrajectoryExporter::new(index, fixture.vault, fixture.keys);
         let filter = ExportFilter {
@@ -618,8 +893,32 @@ async fn either_case_or_revision_can_veto_explicit_export() -> Result {
 }
 
 #[tokio::test]
+async fn verification_pointer_requires_both_restored_state_and_timestamp() -> Result {
+    for veto in [Veto::MissingProof, Veto::NotRestored] {
+        let dir = TempDir::new()?;
+        let fixture = Fixture::empty(&dir)?;
+        fixture.seed(Seed::open(OPEN)).await?;
+        let cases = fixture.index.list_cases(1)?;
+        let index = SplitIndex {
+            index: fixture.index,
+            veto,
+        };
+        let exporter = VaultTrajectoryExporter::new(index, fixture.vault, fixture.keys);
+        let req = request(&dir, ExportFormat::SftJsonl);
+        let result = exporter
+            .export_filtered(&req, &cases, &explicit(OPEN)?)
+            .await;
+        assert!(matches!(result, Err(ExportError::UnverifiedRevision(id)) if id.as_str() == OPEN));
+        assert!(!req.output_path.exists());
+        let report = exporter.export_filtered(&req, &cases, &enabled()).await?;
+        assert_eq!((report.exported_cases, report.skipped_cases), (0, 1));
+        assert_eq!(fs::metadata(req.output_path)?.len(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn valid_objects_bound_to_another_case_are_rejected() -> Result {
-    use tv_index::IndexReader;
     for path in ["distilled/card.json", "sanitized/events.jsonl"] {
         let dir = TempDir::new()?;
         let fixture = Fixture::new(&dir).await?;
@@ -643,32 +942,6 @@ async fn valid_objects_bound_to_another_case_are_rejected() -> Result {
     Ok(())
 }
 
-struct EscalatingKeys {
-    keys: AgeSanitizedKeyRing,
-    index: SqliteIndex,
-    id: CaseId,
-}
-
-impl tv_vault::SanitizedKeyRing for EscalatingKeys {
-    fn encrypt_sanitized(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<bytes::Bytes, tv_vault::VaultError> {
-        self.keys.encrypt_sanitized(bytes)
-    }
-
-    fn decrypt_sanitized(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<bytes::Bytes, tv_vault::VaultError> {
-        let classification = tv_spec::Classification::new(DataRights::OwnOpen, Sensitivity::Secret);
-        self.index
-            .ratchet_classification(&self.id, classification)
-            .map_err(|e| tv_vault::VaultError::Backend(e.to_string()))?;
-        self.keys.decrypt_sanitized(bytes)
-    }
-}
-
 #[tokio::test]
 async fn rights_escalation_during_read_blocks_publication() -> Result {
     let dir = TempDir::new()?;
@@ -687,10 +960,11 @@ async fn rights_escalation_during_read_blocks_publication() -> Result {
     let reader = SqliteIndex::open_readonly(&dir.path().join("index.sqlite"))?;
     let exporter = VaultTrajectoryExporter::new(reader, fixture.vault, keys);
     let req = request(&dir, ExportFormat::AtifJson);
+    fs::write(&req.output_path, b"previous")?;
     assert!(matches!(
         exporter.export_filtered(&req, &cases, &filter).await,
         Err(ExportError::RightsViolation)
     ));
-    assert!(!req.output_path.exists());
+    assert_eq!(fs::read(req.output_path)?, b"previous");
     Ok(())
 }

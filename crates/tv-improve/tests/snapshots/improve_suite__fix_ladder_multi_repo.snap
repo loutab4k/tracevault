@@ -1,0 +1,46 @@
+---
+source: crates/tv-improve/tests/improve_suite.rs
+expression: draft.markdown
+---
+# Fix Ladder proposal for `tls-timeout`
+
+**Manual Review Required (Never Auto-Applied)**
+
+- Proposal ID: `prop-tls-timeout-517f3420`
+- Fix Ladder level: `ToolOrCliGuard`
+- Target repo: `alpha`
+
+## Evidence case IDs
+
+- `case-01`
+- `case-02`
+
+## Observed summary
+
+`2 cases. Repos: alpha, zeta. Outcomes: resolved.`
+
+## Root Cause
+
+Confirm the cause of `tls-timeout` against the evidence before changing the repository.
+
+## Proposed Change
+
+Check the failing prerequisite before invoking the tool and report how to correct it.
+
+## What worked
+
+- `fix case-01`
+- `fix case-02`
+
+## Dead ends
+
+- `retry`
+
+## Verification Plan
+
+Reproduce the trigger, check a held-out case, then run regression checks.
+Review the recorded commands before running any of them.
+
+### Verification commands
+
+- `cargo test`

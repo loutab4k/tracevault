@@ -1,60 +1,77 @@
-use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+mod healthcheck;
 
-use clap::Parser;
-use tokio::{net::TcpListener, signal};
-use tv_daemon::{
-    DaemonConfig, DaemonError, DaemonState, build_router,
-    config::{DEFAULT_BIND, DEFAULT_SECONDARY_ID},
-};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 
-#[derive(Debug, Parser)]
+use clap::{Parser, Subcommand};
+use tokio::{net::TcpListener, signal, task::spawn_blocking};
+use tracing_subscriber::{EnvFilter, filter::filter_fn, fmt, prelude::*};
+use tv_daemon::{DaemonError, DaemonState, build_router, config::DaemonArgs};
+
+#[derive(Parser)]
 #[command(
     version,
-    about = "TraceVault ciphertext receiver, secondary replication and sanitized MCP gateway"
+    about = "TraceVault ciphertext receiver, secondary replication and sanitized MCP gateway",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    #[arg(long, default_value_t = DEFAULT_BIND)]
-    bind: SocketAddr,
-    #[arg(long)]
-    vault_home: Option<PathBuf>,
-    #[arg(long)]
-    vault_dir: Option<PathBuf>,
-    #[arg(long)]
-    secondary_dir: Option<PathBuf>,
-    #[arg(long, default_value = DEFAULT_SECONDARY_ID)]
-    secondary_backend_id: String,
-    #[arg(long, default_value = "TRACEVAULTD_TOKEN")]
-    auth_token_env: String,
+    #[command(flatten)]
+    server: DaemonArgs,
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-impl Cli {
-    fn config(self) -> Result<DaemonConfig, DaemonError> {
-        let token = env::var(self.auth_token_env).map_err(|_| DaemonError::Token)?;
-        let home = self
-            .vault_home
-            .or_else(|| env::var_os("TRACEVAULT_HOME").map(PathBuf::from))
-            .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
-            .or_else(|| env::home_dir().map(|p| p.join(".local/share/tracevault")))
-            .ok_or(DaemonError::Path)?;
-        let mut cfg = DaemonConfig::new(home, token.into());
-        cfg.bind = self.bind;
-        if let Some(dir) = self.vault_dir {
-            cfg.vault_dir = dir;
-        }
-        cfg.secondary_dir = self.secondary_dir;
-        cfg.secondary_backend_id = self.secondary_backend_id;
-        Ok(cfg)
-    }
+#[derive(Subcommand)]
+enum Command {
+    /// Probe the daemon over HTTP. Exit 0 for a healthy response and 1 on failure.
+    Healthcheck {
+        /// HTTP health endpoint to probe without credentials.
+        #[arg(long, default_value = "http://127.0.0.1:8787/healthz")]
+        url: String,
+        /// Allow this many seconds for the entire probe, including name resolution.
+        #[arg(long, default_value_t = 5)]
+        timeout_secs: u64,
+    },
 }
 
-async fn run() -> Result<(), DaemonError> {
-    let config = Cli::parse().config()?;
-    let state = Arc::new(DaemonState::from_config(&config)?);
-    let listener = TcpListener::bind(config.bind).await?;
-    drop(config);
+#[tokio::main]
+async fn serve(args: DaemonArgs) -> Result<(), DaemonError> {
+    let filter = EnvFilter::builder()
+        .with_regex(false)
+        .with_default_directive(tracing::Level::INFO.into())
+        .from_env_lossy();
+    // Transport trace events can contain request bodies and session identifiers.
+    let daemon_only = filter_fn(|metadata| {
+        matches!(
+            metadata.target().split("::").next(),
+            Some("tracevaultd" | "tv_daemon")
+        )
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_filter(daemon_only),
+        )
+        .try_init()
+        .map_err(|_| DaemonError::Invalid)?;
+    let (bind, state) = spawn_blocking(move || {
+        let cfg = args.into_config()?;
+        DaemonState::from_config(&cfg).map(|state| (cfg.bind, Arc::new(state)))
+    })
+    .await??;
+    let listener = TcpListener::bind(bind).await?;
     #[cfg(unix)]
     let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let app = build_router(Arc::clone(&state));
+    tracing::info!(
+        bind = %listener.local_addr()?,
+        mcp_enabled = state.mcp_enabled(),
+        secondary_configured = state.secondary_configured(),
+        token_mode = %state.token_mode(),
+        "tracevaultd listening"
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
@@ -70,9 +87,15 @@ async fn run() -> Result<(), DaemonError> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Command::Healthcheck { url, timeout_secs }) => {
+            healthcheck::check(url, Duration::from_secs(timeout_secs))
+        }
+        None => serve(cli.server),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("tracevaultd: {e}");

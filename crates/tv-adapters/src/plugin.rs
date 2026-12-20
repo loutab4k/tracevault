@@ -2,7 +2,8 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -58,7 +59,16 @@ impl PluginAdapter {
     }
 
     fn run_plugin(&self, args: &[&str]) -> Result<Vec<u8>, AdapterError> {
-        let mut child = Command::new(&self.binary)
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| AdapterError::PluginProtocol("invalid plugin timeout".to_owned()))?;
+        let mut command = Command::new(&self.binary);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -66,87 +76,97 @@ impl PluginAdapter {
             .spawn()
             .map_err(|e| AdapterError::PluginProtocol(format!("spawn plugin failed: {e}")))?;
 
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AdapterError::PluginProtocol(
-                "plugin stdout unavailable".to_owned(),
-            ));
-        };
-        let Some(stderr) = child.stderr.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AdapterError::PluginProtocol(
-                "plugin stderr unavailable".to_owned(),
-            ));
-        };
-
-        let out_handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-            let mut buf = Vec::new();
-            let mut limited = stdout.take(MAX_PLUGIN_STDOUT_BYTES + 1);
-            limited
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read stdout: {e}"))?;
-            Ok(buf)
-        });
-        let err_handle = std::thread::spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            let _ = stderr.take(MAX_PLUGIN_STDERR_BYTES).read_to_end(&mut buf);
-            buf
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        drop(out_handle);
-                        drop(err_handle);
-                        return Err(AdapterError::PluginProtocol(format!(
-                            "plugin {} timed out after {}s",
-                            self.name,
-                            self.timeout.as_secs()
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(out_handle);
-                    drop(err_handle);
-                    return Err(AdapterError::PluginProtocol(format!(
-                        "wait plugin failed: {e}"
-                    )));
-                }
-            }
-        };
-
-        let stdout_bytes = out_handle
-            .join()
-            .map_err(|_| AdapterError::PluginProtocol("stdout reader thread panicked".to_owned()))?
-            .map_err(AdapterError::PluginProtocol)?;
-        let stderr_bytes = err_handle.join().unwrap_or_default();
-
-        if (stdout_bytes.len() as u64) > MAX_PLUGIN_STDOUT_BYTES {
-            return Err(AdapterError::PluginProtocol(
-                "plugin stdout exceeded 32 MiB cap".to_owned(),
-            ));
-        }
+        let (status, stdout, stderr) = self
+            .collect_output(&mut child, deadline)
+            .inspect_err(|_| terminate_plugin(&mut child))?;
         if !status.success() {
-            let err_summary = String::from_utf8_lossy(&stderr_bytes);
             return Err(AdapterError::PluginProtocol(format!(
                 "plugin {} exited with {}: {}",
                 self.name,
                 status,
-                err_summary.trim()
+                String::from_utf8_lossy(&stderr).trim()
             )));
         }
-        Ok(stdout_bytes)
+        Ok(stdout)
     }
+
+    fn timeout_error(&self) -> AdapterError {
+        AdapterError::PluginProtocol(format!(
+            "plugin {} timed out after {:?}",
+            self.name, self.timeout
+        ))
+    }
+
+    fn collect_output(
+        &self,
+        child: &mut Child,
+        deadline: Instant,
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), AdapterError> {
+        let stdout = read_pipe(child.stdout.take(), "stdout", MAX_PLUGIN_STDOUT_BYTES + 1)?;
+        let stderr = read_pipe(child.stderr.take(), "stderr", MAX_PLUGIN_STDERR_BYTES)?;
+        let receive = |pipe: Receiver<std::io::Result<Vec<u8>>>| {
+            pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| match error {
+                    RecvTimeoutError::Timeout => self.timeout_error(),
+                    RecvTimeoutError::Disconnected => {
+                        AdapterError::PluginProtocol("plugin pipe reader disconnected".to_owned())
+                    }
+                })?
+                .map_err(|e| AdapterError::PluginProtocol(format!("read plugin pipe: {e}")))
+        };
+        let out = receive(stdout)?;
+        if out.len() as u64 > MAX_PLUGIN_STDOUT_BYTES {
+            return Err(AdapterError::PluginProtocol(
+                "plugin stdout exceeded 32 MiB cap".to_owned(),
+            ));
+        }
+        let err = receive(stderr)?;
+        loop {
+            let status = child
+                .try_wait()
+                .map_err(|e| AdapterError::PluginProtocol(format!("wait plugin failed: {e}")))?;
+            if let Some(status) = status {
+                return Ok((status, out, err));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.timeout_error());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+}
+
+fn read_pipe(
+    pipe: Option<impl Read + Send + 'static>,
+    name: &'static str,
+    limit: u64,
+) -> Result<Receiver<std::io::Result<Vec<u8>>>, AdapterError> {
+    let pipe =
+        pipe.ok_or_else(|| AdapterError::PluginProtocol(format!("plugin {name} unavailable")))?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let result = pipe.take(limit).read_to_end(&mut buf).map(|_| buf);
+            let _ = sender.send(result);
+        })
+        .map_err(|e| AdapterError::PluginProtocol(format!("spawn {name} reader failed: {e}")))?;
+    Ok(receiver)
+}
+
+fn terminate_plugin(child: &mut Child) {
+    #[cfg(unix)]
+    if child.id() > 1 {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[must_use]

@@ -1,0 +1,6 @@
+---
+source: crates/tv-export/tests/export_suite.rs
+expression: snapshot
+---
+{"case_id":"case-open","revision":1,"prompt":"case-open","verification_commands":["cargo test"],"reward":1.0,"error_tags":["timeout"],"steps":[{"step_id":1,"span_id":"first","parent_span_id":null,"timestamp":"2026-12-03T09:00:00Z","source":"t3","role":"user","kind":"message","tool_name":null,"exit_code":null,"content":"case-open","reasoning":null,"blob_ref":null},{"step_id":2,"span_id":"second","parent_span_id":"first","timestamp":"2026-12-03T09:00:00Z","source":"t3","role":"assistant","kind":"message","tool_name":null,"exit_code":null,"content":"case-open","reasoning":"trace case-open","blob_ref":null}]}
+{"case_id":"case-private","revision":1,"prompt":"case-private","verification_commands":["cargo test"],"reward":0.0,"error_tags":["timeout"],"steps":[{"step_id":1,"span_id":"first","parent_span_id":null,"timestamp":"2026-12-03T09:00:00Z","source":"t3","role":"user","kind":"message","tool_name":null,"exit_code":null,"content":"case-private","reasoning":null,"blob_ref":null},{"step_id":2,"span_id":"second","parent_span_id":"first","timestamp":"2026-12-03T09:00:00Z","source":"t3","role":"assistant","kind":"message","tool_name":null,"exit_code":null,"content":"case-private","reasoning":"trace case-private","blob_ref":null}]}

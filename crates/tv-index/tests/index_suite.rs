@@ -1,9 +1,16 @@
+#[path = "index/pagination.rs"]
+mod pagination;
+#[path = "index/policy.rs"]
+mod policy;
+#[path = "index/verification.rs"]
+mod verification;
+
+use proptest::prelude::*;
 use std::collections::BTreeMap;
 
 use tempfile::TempDir;
 use tv_index::{
-    DistilledRevisionWrite, IndexError, IndexReader, IndexWriter, SearchQuery, SecureCache,
-    SqliteIndex,
+    DistilledRevisionWrite, IndexError, IndexReader, IndexWriter, SearchQuery, SqliteIndex,
 };
 use tv_spec::{
     ArtifactState, Blake3Digest, CaseCard, CaseId, CaseManifest, CaseManifestInit, CaseMetrics,
@@ -37,6 +44,7 @@ fn sample_write(
         revision,
         data_rights: dr,
         sensitivity: sens,
+        allow_export: true,
         link_confidence: LinkConfidence::Exact,
         project: ProjectMetadata {
             repo_id: Some("github.com/acme/demo".to_owned()),
@@ -153,7 +161,12 @@ fn restricted_older_revision_vetoes_an_otherwise_searchable_card() -> TestResult
             )?,
             1
         );
-        assert!(reader.get_card_json(&id)?.is_some());
+        let stored: String = db.query_row(
+            "SELECT card_json FROM cases WHERE case_id = 'stale'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(stored.contains("TLS"));
         assert_eq!(reader.get_searchable_card_json(&id)?, None);
         let cards = reader.list_searchable_cards_json()?;
         assert_eq!(
@@ -263,139 +276,6 @@ fn index_enforces_fts_exclusion_immutability_ratchet_and_state_machine() -> Test
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn directory_checks_accept_only_the_system_temp_aliases() -> TestResult {
-    use std::path::Path;
-    use tv_index::directory::{MissingDirectory, checked_directory};
-    for (alias, target) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
-        assert_eq!(
-            checked_directory(Path::new(alias), MissingDirectory::Reject)?,
-            Path::new(target)
-        );
-    }
-    let dir = TempDir::new_in("/tmp")?;
-    let link = dir.path().join("var");
-    std::os::unix::fs::symlink("/private/var", &link)?;
-    assert!(checked_directory(&link, MissingDirectory::Allow).is_err());
-    Ok(())
-}
-
-#[test]
-fn concurrent_cache_writers_can_publish_the_same_first_entry() -> TestResult {
-    let dir = TempDir::new()?;
-    let data = b"concurrent cache entry";
-    let cache = SecureCache::new(dir.path().join("cache"), data.len() as u64)?;
-    let id = CaseId::parse("concurrent")?;
-    let revision = RevisionNumber::new(1)?;
-    let rel = SafeRelPath::parse("distilled/card.json")?;
-    let digest = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
-    let start = std::sync::Barrier::new(8);
-    std::thread::scope(|scope| -> TestResult {
-        let workers = (0..8)
-            .map(|_| {
-                scope.spawn(|| {
-                    start.wait();
-                    cache.write_verified_atomic(&id, revision, &rel, data, Some(&digest), None)
-                })
-            })
-            .collect::<Vec<_>>();
-        for worker in workers {
-            worker.join().map_err(|_| "cache writer failed")??;
-        }
-        Ok(())
-    })?;
-    let read = cache.read_verified(&id, revision, &rel, Some(&digest), None)?;
-    assert_eq!(read.as_deref(), Some(data.as_slice()));
-    let output = cache.root().join("concurrent/rev-1/distilled");
-    assert_eq!(std::fs::read_dir(output)?.count(), 1);
-    assert_eq!(
-        std::fs::read_dir(cache.root().join("concurrent"))?.count(),
-        1
-    );
-    Ok(())
-}
-
-#[test]
-fn cache_quota_still_counts_published_files_named_like_temporary_files() -> TestResult {
-    let dir = TempDir::new()?;
-    let cache = SecureCache::new(dir.path().join("cache"), 1)?;
-    let id = CaseId::parse("quota")?;
-    let revision = RevisionNumber::new(1)?;
-    let rel = SafeRelPath::parse("distilled/.tmp-cache-1-2-3")?;
-    let data = b"oversized";
-    let digest = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
-    let output = cache.write_verified_atomic(&id, revision, &rel, data, Some(&digest), None)?;
-    assert!(!output.exists());
-    Ok(())
-}
-
-#[test]
-fn secure_cache_verifies_digests_evicts_lru_and_rejects_symlinks_and_raw() -> TestResult {
-    let tmp = TempDir::new()?;
-    let cache = SecureCache::new(tmp.path().join("cache"), 120)?;
-    let cid = CaseId::parse("2026-12-03_t3_11111111")?;
-    let rev = RevisionNumber::new(1)?;
-
-    let raw_rel = SafeRelPath::parse("raw/t3.json")?;
-    assert!(
-        cache
-            .write_verified_atomic(&cid, rev, &raw_rel, b"{}", None, None)
-            .is_err()
-    );
-
-    let card_rel = SafeRelPath::parse("distilled/card.json")?;
-    let data = b"{\"title\":\"hello\"}";
-    let b3 = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
-    let wrong_b3 = Blake3Digest::parse("0".repeat(64))?;
-    assert!(
-        cache
-            .write_verified_atomic(&cid, rev, &card_rel, data, Some(&wrong_b3), None)
-            .is_err()
-    );
-    assert!(
-        cache
-            .write_verified_atomic(&cid, rev, &card_rel, data, None, None)
-            .is_err()
-    );
-    cache.write_verified_atomic(&cid, rev, &card_rel, data, Some(&b3), None)?;
-    assert!(
-        cache
-            .read_verified(&cid, rev, &card_rel, None, None)
-            .is_err()
-    );
-    let loaded = cache.read_verified(&cid, rev, &card_rel, Some(&b3), None)?;
-    assert_eq!(loaded.as_deref(), Some(data.as_slice()));
-
-    #[cfg(unix)]
-    {
-        let link_case = CaseId::parse("2026-12-03_t3_99999999")?;
-        std::os::unix::fs::symlink(
-            tmp.path().join("nonexistent-target"),
-            cache.root().join(link_case.as_str()),
-        )?;
-        let Err(read_err) = cache.read_verified(&link_case, rev, &card_rel, Some(&b3), None) else {
-            return Err("symlink read must fail".into());
-        };
-        assert!(read_err.to_string().contains("symlink"));
-        assert!(
-            cache
-                .write_verified_atomic(&link_case, rev, &card_rel, data, Some(&b3), None)
-                .is_err()
-        );
-
-        let real_db = tmp.path().join("real.sqlite");
-        let _idx = SqliteIndex::open(&real_db)?;
-        let link_db = tmp.path().join("link.sqlite");
-        std::os::unix::fs::symlink(&real_db, &link_db)?;
-        let Err(ro_err) = SqliteIndex::open_readonly(&link_db) else {
-            return Err("symlink db must fail".into());
-        };
-        assert!(ro_err.to_string().contains("symlink"));
-    }
-    Ok(())
-}
-
 #[test]
 fn index_filters_error_tag_before_limit_preserves_latest_and_ratchets_all_revisions() -> TestResult
 {
@@ -466,5 +346,50 @@ fn index_filters_error_tag_before_limit_preserves_latest_and_ratchets_all_revisi
     assert_eq!(latest.classification.data_rights(), DataRights::ClientNda);
     assert_eq!(latest.classification.sensitivity(), Sensitivity::Secret);
     assert_eq!(idx.list_all_revisions()?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn literal_fts_queries_are_total_and_operators_cannot_expand_results() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("search.sqlite"))?;
+    index.record_distilled_revision(&sample_write(
+        "unicode",
+        1,
+        DataRights::OwnOpen,
+        Sensitivity::Normal,
+        "TLS пример",
+        &["network"],
+    )?)?;
+    let search = |query: String| {
+        index.search_fts(&SearchQuery {
+            query,
+            ..SearchQuery::default()
+        })
+    };
+    assert_eq!(search("TLS\0пример".into())?.len(), 1);
+    assert_eq!(search("\0\u{1}\u{1f}".into())?, []);
+    assert_eq!(search("\"".repeat(8192))?, []);
+    assert_eq!(search("TLS ".repeat(2048))?.len(), 1);
+    for input in [
+        "TLS OR missing",
+        "TLS\" OR \"missing",
+        "NOT отсутствует",
+        "NEAR(TLS)",
+        "*",
+        "\"",
+    ] {
+        assert!(search(input.into())?.is_empty(), "{input}");
+    }
+    proptest!(|(chars in prop::collection::vec(prop_oneof![
+        5 => any::<char>(),
+        2 => prop::sample::select(vec!['\0', '\u{1}', '\u{1f}', '\n', '\t', '"', '*', ':', '(', ')', '-', '+']),
+    ], 0..128), op in prop::sample::select(vec!["AND", "OR", "NOT", "NEAR", "*", "\"", "\0"]))| {
+        let value: String = chars.into_iter().collect();
+        for query in [format!("{op} {value} {op}"), value] {
+            let result = search(query);
+            prop_assert!(result.is_ok(), "{:?}", result.err());
+        }
+    });
     Ok(())
 }

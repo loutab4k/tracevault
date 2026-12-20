@@ -5,10 +5,12 @@ pub mod sqlite;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tv_spec::{
-    ArtifactState, Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, HexDigest64,
-    LinkConfidence, RevisionNumber, SafeRelPath, SnapshotId, SpecError, TransitionGuards,
+    ArtifactState, Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, DataRights,
+    HexDigest64, LinkConfidence, RevisionNumber, SafeRelPath, SnapshotId, SpecError,
+    TransitionGuards,
 };
 
 pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
@@ -32,7 +34,14 @@ pub enum IndexError {
     Spec(#[from] SpecError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl From<std::io::Error> for IndexError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct SearchQuery {
     pub query: String,
     pub repo_id: Option<String>,
@@ -41,6 +50,8 @@ pub struct SearchQuery {
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
 }
 
 impl Default for SearchQuery {
@@ -53,6 +64,7 @@ impl Default for SearchQuery {
             date_from: None,
             date_to: None,
             limit: 20,
+            offset: 0,
         }
     }
 }
@@ -74,6 +86,9 @@ pub struct SearchHit {
 pub struct IndexedCaseSummary {
     pub case_id: CaseId,
     pub latest_revision: RevisionNumber,
+    pub latest_verified_revision: Option<u32>,
+    pub state: ArtifactState,
+    pub allow_export: bool,
     pub classification: Classification,
     pub link_confidence: LinkConfidence,
     pub repo_id: Option<String>,
@@ -82,11 +97,18 @@ pub struct IndexedCaseSummary {
     pub updated_at: String,
 }
 
+pub type CaseSummary = IndexedCaseSummary;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedRevisionRecord {
     pub case_id: CaseId,
     pub revision: RevisionNumber,
+    /// Current policy for access to this revision, including later restrictions.
     pub classification: Classification,
+    /// Staged manifest policy, or the last recorded classification for a legacy row.
+    pub original_classification: Classification,
+    pub state: ArtifactState,
+    pub allow_export: bool,
     pub link_confidence: LinkConfidence,
     pub snapshot_id: Option<SnapshotId>,
     pub manifest_sha256: HexDigest64,
@@ -102,6 +124,27 @@ pub struct DistilledRevisionWrite {
     pub sanitized_excerpt: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchableCardRecord {
+    pub case_id: CaseId,
+    pub card_json: String,
+}
+
+/// Each lookup checks the case and all its revisions in the same snapshot as the card.
+pub trait SearchableCardSource {
+    fn list_searchable_cards(
+        &self,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError>;
+
+    fn get_searchable_card(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError>;
 }
 
 pub trait IndexReader: Send + Sync {

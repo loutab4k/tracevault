@@ -4,16 +4,23 @@ mod eval;
 mod output;
 mod proposal;
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tv_index::SqliteIndex;
-use tv_spec::CaseId;
+use tv_index::SearchableCardSource;
+use tv_spec::{CaseId, DataRights};
 
-pub use eval::{HoldoutConfig, HoldoutReport, evaluate_holdout};
+pub use cluster::cluster_failures;
+pub use eval::{HoldoutConfig, HoldoutReport, evaluate_holdout, evaluate_holdout_filtered};
 pub use output::write_proposal_atomic;
+pub use proposal::draft_proposal;
 
 #[derive(Debug, Error)]
 pub enum ImproveError {
+    #[error("client_nda is vault-only and cannot be included in allowed_rights")]
+    ClientNdaNotAllowed,
+
     #[error("insufficient evidence: {0}")]
     InsufficientEvidence(String),
 
@@ -22,6 +29,30 @@ pub enum ImproveError {
 
     #[error("proposal output failed: {0}")]
     Output(#[from] std::io::Error),
+}
+
+/// Restricts every improvement step to the intersection of rights and repository.
+/// The [`SearchableCardSource`] enforces effective rights and excludes vault-only cases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImproveFilter {
+    /// `None` includes both open and private searchable cases. An empty list selects none.
+    pub allowed_rights: Option<Vec<DataRights>>,
+    /// Exact repository ID, or `None` for all repositories.
+    pub repo_id: Option<String>,
+}
+
+impl ImproveFilter {
+    pub fn validate(&self) -> Result<(), ImproveError> {
+        if self
+            .allowed_rights
+            .iter()
+            .flatten()
+            .any(|rights| !rights.allows_agent_read())
+        {
+            return Err(ImproveError::ClientNdaNotAllowed);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -55,24 +86,50 @@ pub trait ProposalEngine: Send + Sync {
     fn draft_proposal(&self, cluster: &FailureCluster) -> Result<ProposalDraft, ImproveError>;
 }
 
-#[derive(Debug)]
-pub struct SqliteProposalEngine<'a> {
-    index: &'a SqliteIndex,
+/// Applies the same scope to clustering, fresh proposal evidence, and holdout evaluation.
+pub struct CardProposalEngine<'a> {
+    source: &'a (dyn SearchableCardSource + Sync),
+    filter: ImproveFilter,
 }
 
-impl<'a> SqliteProposalEngine<'a> {
-    #[must_use]
-    pub const fn new(index: &'a SqliteIndex) -> Self {
-        Self { index }
+pub use CardProposalEngine as SqliteProposalEngine;
+
+impl fmt::Debug for CardProposalEngine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CardProposalEngine").finish_non_exhaustive()
     }
 }
 
-impl ProposalEngine for SqliteProposalEngine<'_> {
+impl<'a> CardProposalEngine<'a> {
+    #[must_use]
+    pub const fn new(source: &'a (dyn SearchableCardSource + Sync)) -> Self {
+        Self {
+            source,
+            filter: ImproveFilter {
+                allowed_rights: None,
+                repo_id: None,
+            },
+        }
+    }
+
+    /// Replaces the scope. Each operation validates it before reading any cards.
+    #[must_use]
+    pub fn with_filter(mut self, filter: ImproveFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    pub fn evaluate_holdout(&self, config: &HoldoutConfig) -> Result<HoldoutReport, ImproveError> {
+        evaluate_holdout_filtered(self.source, config, &self.filter)
+    }
+}
+
+impl ProposalEngine for CardProposalEngine<'_> {
     fn cluster_failures(&self, min_cases: usize) -> Result<Vec<FailureCluster>, ImproveError> {
-        cluster::failures(self.index, min_cases)
+        cluster_failures(self.source, min_cases, &self.filter)
     }
 
     fn draft_proposal(&self, cluster: &FailureCluster) -> Result<ProposalDraft, ImproveError> {
-        proposal::draft(self.index, cluster)
+        draft_proposal(self.source, cluster, &self.filter)
     }
 }

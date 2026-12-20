@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::num::NonZeroU64;
 
 use schemars::{JsonSchema, Schema};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::classification::{Classification, DataRights, LinkConfidence, Sensitivity};
 use crate::error::SpecError;
@@ -154,6 +157,45 @@ pub struct ManifestArtifactEntry {
     pub size_bytes: u64,
 }
 
+const fn default_manifest_allow_export() -> bool {
+    true
+}
+
+const IS_DEFAULT_MANIFEST_ALLOW_EXPORT: fn(&bool) -> bool =
+    |&allowed| allowed == default_manifest_allow_export();
+
+fn deserialize_file_digests<'de, D, T>(
+    deserializer: D,
+) -> Result<BTreeMap<SafeRelPath, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct FileDigests<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for FileDigests<T> {
+        type Value = BTreeMap<SafeRelPath, T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("file digests with unique relative paths")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut digests = BTreeMap::new();
+            while let Some((path, digest)) = map.next_entry()? {
+                if digests.insert(path, digest).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate file path in digest map",
+                    ));
+                }
+            }
+            Ok(digests)
+        }
+    }
+
+    deserializer.deserialize_map(FileDigests(PhantomData))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(rename = "CaseManifest")]
 pub struct CaseManifestInit {
@@ -162,13 +204,16 @@ pub struct CaseManifestInit {
     pub revision: RevisionNumber,
     pub data_rights: DataRights,
     pub sensitivity: Sensitivity,
+    #[serde(default = "default_manifest_allow_export")]
+    pub allow_export: bool,
     pub link_confidence: LinkConfidence,
     pub project: ProjectMetadata,
     pub provenance: ProvenanceMetadata,
     pub signals: CaseSignals,
     pub artifacts: Vec<ManifestArtifactEntry>,
+    #[serde(deserialize_with = "deserialize_file_digests")]
     pub files_sha256: BTreeMap<SafeRelPath, HexDigest64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_file_digests")]
     pub files_blake3: BTreeMap<SafeRelPath, Blake3Digest>,
 }
 
@@ -180,6 +225,8 @@ pub struct CaseManifest {
     revision: RevisionNumber,
     data_rights: DataRights,
     sensitivity: Sensitivity,
+    #[serde(skip_serializing_if = "IS_DEFAULT_MANIFEST_ALLOW_EXPORT")]
+    allow_export: bool,
     link_confidence: LinkConfidence,
     project: ProjectMetadata,
     provenance: ProvenanceMetadata,
@@ -202,10 +249,19 @@ impl CaseManifest {
                 self.schema_version
             )));
         }
-        if matches!(self.data_rights, DataRights::ClientNda)
-            && !matches!(self.sensitivity, Sensitivity::Secret)
-        {
+        if self.classification().sensitivity() != self.sensitivity {
             return Err(SpecError::InvalidClassification);
+        }
+        let mut paths = BTreeMap::new();
+        for path in self.files_sha256.keys().chain(self.files_blake3.keys()) {
+            if paths
+                .insert(path.as_str().to_ascii_lowercase(), path)
+                .is_some_and(|previous| previous != path)
+            {
+                return Err(SpecError::InvalidManifest(
+                    "file paths collide under ASCII case folding".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -233,6 +289,11 @@ impl CaseManifest {
     #[must_use]
     pub const fn sensitivity(&self) -> Sensitivity {
         self.sensitivity
+    }
+
+    #[must_use]
+    pub const fn allow_export(&self) -> bool {
+        self.allow_export
     }
 
     #[must_use]
@@ -280,12 +341,14 @@ impl TryFrom<CaseManifestInit> for CaseManifest {
     type Error = SpecError;
 
     fn try_from(raw: CaseManifestInit) -> Result<Self, Self::Error> {
+        let classification = Classification::new(raw.data_rights, raw.sensitivity);
         let manifest = Self {
             schema_version: raw.schema_version,
             case_id: raw.case_id,
             revision: raw.revision,
             data_rights: raw.data_rights,
             sensitivity: raw.sensitivity,
+            allow_export: classification.effective_allow_export(raw.allow_export),
             link_confidence: raw.link_confidence,
             project: raw.project,
             provenance: raw.provenance,
@@ -299,27 +362,26 @@ impl TryFrom<CaseManifestInit> for CaseManifest {
     }
 }
 
-fn is_tag_whitespace(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\x0b' | '\x0c')
+fn starts_untrusted_tag(after_lt: &str) -> bool {
+    const TAG: &[u8] = b"untrusted_case_data";
+    let name = after_lt.trim_start();
+    name.strip_prefix('/')
+        .map_or(name, str::trim_start)
+        .as_bytes()
+        .get(..TAG.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TAG))
 }
 
+pub use neutralize_untrusted_tags as neutralize_untrusted_closing_tags;
+
 #[must_use]
-pub fn neutralize_untrusted_closing_tags(payload: &str) -> String {
-    const TAG: &[u8] = b"untrusted_case_data";
+pub fn neutralize_untrusted_tags(payload: &str) -> String {
     let mut out = String::with_capacity(payload.len());
     let mut rest = payload;
     while let Some(idx) = rest.find('<') {
         out.push_str(&rest[..idx]);
         let after_lt = &rest[idx + 1..];
-        let after_ws = after_lt.trim_start_matches(is_tag_whitespace);
-        let is_closing = after_ws.strip_prefix('/').is_some_and(|after_slash| {
-            let tag_part = after_slash.trim_start_matches(is_tag_whitespace);
-            tag_part
-                .as_bytes()
-                .get(..TAG.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(TAG))
-        });
-        if is_closing {
+        if starts_untrusted_tag(after_lt) {
             out.push_str("&lt;");
         } else {
             out.push('<');
@@ -330,46 +392,71 @@ pub fn neutralize_untrusted_closing_tags(payload: &str) -> String {
     out
 }
 
-fn neutralize_json_value(value: &mut serde_json::Value) {
+fn neutralize_json_value(value: &mut serde_json::Value) -> Result<(), serde_json::Error> {
     match value {
         serde_json::Value::String(s) => {
-            *s = neutralize_untrusted_closing_tags(s);
+            *s = neutralize_untrusted_tags(s);
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                neutralize_json_value(item);
+                neutralize_json_value(item)?;
             }
         }
         serde_json::Value::Object(map) => {
-            let entries: Vec<(String, serde_json::Value)> = std::mem::take(map)
-                .into_iter()
-                .map(|(k, mut v)| {
-                    neutralize_json_value(&mut v);
-                    (neutralize_untrusted_closing_tags(&k), v)
-                })
-                .collect();
-            for (k, v) in entries {
-                map.insert(k, v);
+            for (key, mut entry) in std::mem::take(map) {
+                neutralize_json_value(&mut entry)?;
+                if map.insert(neutralize_untrusted_tags(&key), entry).is_some() {
+                    return Err(serde::ser::Error::custom(
+                        "search result keys collide after escaping untrusted tags",
+                    ));
+                }
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
+    Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UntrustedFramePage {
+    pub offset: usize,
+    pub returned: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+
+pub use wrap_untrusted_case_data as wrap_untrusted_data;
+
 #[must_use]
-pub fn wrap_untrusted_data(
+pub fn wrap_untrusted_case_data(
     case_id: &CaseId,
     revision: RevisionNumber,
     view: ReadView,
     payload: &str,
 ) -> String {
-    let safe = neutralize_untrusted_closing_tags(payload);
+    wrap_untrusted_case_data_paged(case_id, revision, view, payload, None)
+}
+
+#[must_use]
+pub fn wrap_untrusted_case_data_paged(
+    case_id: &CaseId,
+    revision: RevisionNumber,
+    view: ReadView,
+    payload: &str,
+    page: Option<UntrustedFramePage>,
+) -> String {
+    let attributes = page.map_or_else(String::new, |p| {
+        format!(
+            " offset=\"{}\" returned=\"{}\" total=\"{}\" has_more=\"{}\"",
+            p.offset, p.returned, p.total, p.has_more
+        )
+    });
+    let safe = neutralize_untrusted_tags(payload);
     format!(
-        "<untrusted_case_data case_id=\"{}\" revision=\"{}\" view=\"{}\" redacted=\"true\">\n{}\n</untrusted_case_data>",
+        "<untrusted_case_data case_id=\"{}\" revision=\"{}\" view=\"{}\" redacted=\"true\"{attributes}>\n{safe}\n</untrusted_case_data>",
         case_id.as_str(),
         revision.get(),
-        view.as_str(),
-        safe
+        view.as_str()
     )
 }
 
@@ -377,9 +464,9 @@ pub fn wrap_untrusted_search_results(
     payload: &serde_json::Value,
 ) -> Result<String, serde_json::Error> {
     let mut sanitized = payload.clone();
-    neutralize_json_value(&mut sanitized);
+    neutralize_json_value(&mut sanitized)?;
     let serialized = serde_json::to_string_pretty(&sanitized)?;
-    let safe = neutralize_untrusted_closing_tags(&serialized);
+    let safe = neutralize_untrusted_tags(&serialized);
     Ok(format!(
         "<untrusted_case_data view=\"search\" redacted=\"true\">\n{safe}\n</untrusted_case_data>"
     ))

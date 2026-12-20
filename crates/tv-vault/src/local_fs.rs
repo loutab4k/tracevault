@@ -1,0 +1,302 @@
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
+
+use bytes::Bytes;
+use tempfile::NamedTempFile;
+use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
+
+use crate::fs_guard::{FsRoot, check_identity, file_metadata, private_file, sync_directory};
+use crate::store::{Entry, Store, VAULT_META_PATH, parse_meta};
+use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path};
+
+/// A dedicated filesystem CAS. Its futures perform blocking filesystem I/O when polled.
+#[derive(Debug, Clone)]
+pub struct LocalFsVault {
+    root: FsRoot,
+    backend_id: String,
+    noclobber: bool,
+}
+
+impl LocalFsVault {
+    /// Tightens permissions on an existing root without creating any directories.
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, VaultError> {
+        Self::open(root.as_ref(), false)
+    }
+
+    pub fn open_or_create(root: impl AsRef<Path>) -> Result<Self, VaultError> {
+        Self::open(root.as_ref(), true)
+    }
+
+    fn open(root: &Path, create: bool) -> Result<Self, VaultError> {
+        Ok(Self {
+            root: FsRoot::open(root, create)?,
+            backend_id: "primary".into(),
+            noclobber: false,
+        })
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    #[must_use]
+    pub fn with_backend_id(mut self, id: impl Into<String>) -> Self {
+        self.backend_id = id.into();
+        self
+    }
+
+    /// Makes objects and refs write-once. Metadata is always write-once, proofs stay replaceable.
+    #[must_use]
+    pub fn with_noclobber_writes(mut self, enabled: bool) -> Self {
+        self.noclobber = enabled;
+        self
+    }
+
+    pub(crate) fn prepare_legacy_write(&self, rel: &str) -> Result<(), VaultError> {
+        let path = self.root.entry(rel, true)?;
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(VaultError::Backend("invalid filesystem vault entry".into())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(VaultError::from(e)),
+        }
+        self.root.directory(Path::new(".tmp"), true)?;
+        Ok(())
+    }
+
+    fn open_entry(&self, rel: &str) -> io::Result<(File, Metadata)> {
+        let path = self.root.entry(rel, false)?;
+        let meta = file_metadata(&path)?.ok_or(ErrorKind::NotFound)?;
+        let file = File::open(&path)?;
+        check_identity(&meta, &file)?;
+        let current = file_metadata(&self.root.entry(rel, false)?)?.ok_or(ErrorKind::NotFound)?;
+        check_identity(&current, &file)?;
+        private_file(&file)?;
+        Ok((file, current))
+    }
+
+    pub(crate) fn sync_legacy_write(&self, rel: &str) -> Result<(), VaultError> {
+        let (file, _) = self.open_entry(rel)?;
+        file.sync_all()?;
+        self.sync_parent(rel)
+    }
+
+    fn sync_parent(&self, rel: &str) -> Result<(), VaultError> {
+        let path = self.root.entry(rel, false)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| VaultError::Backend("missing vault parent".into()))?;
+        sync_directory(parent)?;
+        Ok(())
+    }
+
+    fn read_entry(&self, entry: Entry<'_>) -> io::Result<Bytes> {
+        let (file, meta) = self.open_entry(&entry.path())?;
+        if meta.len() > entry.limit() {
+            return Err(io::Error::other("vault entry exceeds read cap"));
+        }
+        let len = usize::try_from(meta.len()).map_err(io::Error::other)?;
+        let mut bytes = Vec::with_capacity(len);
+        (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
+        check_identity(&meta, &file)?;
+        if bytes.len() != len {
+            return Err(io::Error::other("vault entry changed during read"));
+        }
+        Ok(bytes.into())
+    }
+
+    fn head_entry(&self, path: &str) -> Result<Option<u64>, VaultError> {
+        match self.root.entry(path, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            result => Ok(file_metadata(&result?)?.map(|meta| meta.len())),
+        }
+    }
+
+    fn matches_bytes(&self, rel: &str, data: &[u8]) -> io::Result<bool> {
+        let (mut file, meta) = self.open_entry(rel)?;
+        if meta.len() != data.len() as u64 {
+            return Ok(false);
+        }
+        let mut buffer = [0; 16 * 1024];
+        for chunk in data.chunks(buffer.len()) {
+            let buf = &mut buffer[..chunk.len()];
+            file.read_exact(buf)?;
+            if buf != chunk {
+                return Ok(false);
+            }
+        }
+        check_identity(&meta, &file)?;
+        Ok(file.metadata()?.len() == meta.len())
+    }
+
+    fn check_existing(&self, entry: Entry<'_>, data: &[u8]) -> Result<(), VaultError> {
+        let rel = entry.path();
+        let same = if matches!(entry, Entry::Meta) {
+            parse_meta(&self.read_entry(entry)?)? == parse_meta(data)?
+        } else {
+            self.matches_bytes(&rel, data)?
+        };
+        if !same {
+            return Err(VaultError::Conflict(format!(
+                "{rel} already contains different data"
+            )));
+        }
+        self.sync_parent(&rel)
+    }
+
+    fn persist(&self, entry: Entry<'_>, data: &[u8]) -> Result<(), VaultError> {
+        if data.is_empty() || data.len() as u64 > entry.limit() {
+            return Err(VaultError::Backend("invalid vault entry size".into()));
+        }
+        if matches!(entry, Entry::Meta) {
+            let meta: VaultMeta = parse_meta(data)?;
+            meta.validate()?;
+        }
+        let rel = entry.path();
+        let path = self.root.entry(&rel, true)?;
+        let exists = file_metadata(&path)?.is_some();
+        let tmp = self.root.directory(Path::new(".tmp"), true)?;
+        let immutable = self.noclobber && matches!(entry, Entry::Object(..) | Entry::Ref(..));
+        if exists && immutable {
+            return self.check_existing(entry, data);
+        }
+        let mut staged = NamedTempFile::new_in(&tmp)?;
+        self.root.directory(Path::new(".tmp"), false)?;
+        private_file(staged.as_file())?;
+        staged.write_all(data)?;
+        staged.as_file().sync_all()?;
+        self.root.directory(Path::new(".tmp"), false)?;
+        let temp_meta = file_metadata(staged.path())?
+            .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
+        check_identity(&temp_meta, staged.as_file())?;
+        self.root.entry(&rel, false)?;
+        file_metadata(&path)?;
+
+        let installed = if matches!(entry, Entry::Meta) || immutable {
+            staged.persist_noclobber(&path)
+        } else {
+            staged.persist(&path)
+        };
+        match installed {
+            Ok(_) => self.sync_parent(&rel),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                self.check_existing(entry, data)
+            }
+            Err(e) => Err(VaultError::from(e.error)),
+        }
+    }
+
+    fn list_case(&self, id: &CaseId, refs: &mut Vec<RefKey>) -> io::Result<()> {
+        let case_dir = Path::new("refs").join(id.as_str());
+        let dir = self.root.directory(&case_dir, false)?;
+        for entry in fs::read_dir(dir)? {
+            let file = entry?;
+            if file_metadata(&file.path())?.is_none() {
+                continue;
+            }
+            let name = file.file_name();
+            let Some(number) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("rev-"))
+                .and_then(|s| s.strip_suffix(".json.age"))
+            else {
+                continue;
+            };
+            let revision = RevisionNumber::new(number.parse().map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+            if number != revision.get().to_string() {
+                return Err(io::Error::other("non-canonical revision filename"));
+            }
+            refs.push(RefKey {
+                case_id: id.clone(),
+                revision,
+            });
+        }
+        Ok(())
+    }
+
+    fn list(&self, case: Option<&CaseId>) -> io::Result<Vec<RefKey>> {
+        let mut refs = Vec::new();
+        if let Some(id) = case {
+            self.list_case(id, &mut refs)?;
+        } else {
+            let dir = self.root.directory(Path::new("refs"), false)?;
+            for entry in fs::read_dir(dir)? {
+                let file = entry?;
+                if !file.file_type()?.is_dir() {
+                    return Err(io::Error::other("invalid case directory"));
+                }
+                let name = file
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| io::Error::other("invalid case directory"))?;
+                let id =
+                    CaseId::parse(name).map_err(|_| io::Error::other("invalid case identifier"))?;
+                self.list_case(&id, &mut refs)?;
+            }
+        }
+        Ok(refs)
+    }
+
+    fn local_health(&self) -> Result<BackendHealth, VaultError> {
+        let path = self.root.entry(VAULT_META_PATH, false)?;
+        let present = file_metadata(&path)?.is_some();
+        Ok(BackendHealth {
+            backend_id: self.backend_id.clone(),
+            scheme: "fs".into(),
+            reachable: true,
+            detail: if present {
+                "vault.meta.json present"
+            } else {
+                "reachable (uninitialized)"
+            }
+            .into(),
+        })
+    }
+}
+
+impl Store for LocalFsVault {
+    fn id(&self) -> &str {
+        &self.backend_id
+    }
+
+    fn root_path(&self) -> Option<&Path> {
+        Some(self.root())
+    }
+
+    fn read(&self, entry: Entry<'_>) -> impl Future<Output = Result<Bytes, VaultError>> + Send {
+        std::future::ready(self.read_entry(entry).map_err(VaultError::from))
+    }
+
+    fn write(
+        &self,
+        entry: Entry<'_>,
+        data: Bytes,
+    ) -> impl Future<Output = Result<(), VaultError>> + Send {
+        std::future::ready(self.persist(entry, &data))
+    }
+
+    fn head(
+        &self,
+        domain: KeyDomain,
+        digest: &Blake3Digest,
+    ) -> impl Future<Output = Result<Option<u64>, VaultError>> + Send {
+        std::future::ready(self.head_entry(&object_rel_path(domain, digest)))
+    }
+
+    fn refs(
+        &self,
+        case: Option<&CaseId>,
+    ) -> impl Future<Output = Result<Vec<RefKey>, VaultError>> + Send {
+        std::future::ready(match self.list(case) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            result => result.map_err(VaultError::from),
+        })
+    }
+
+    fn health(&self) -> impl Future<Output = Result<BackendHealth, VaultError>> + Send {
+        std::future::ready(self.local_health())
+    }
+}

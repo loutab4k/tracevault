@@ -1,0 +1,202 @@
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Arc;
+
+use crate::VaultError;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+#[derive(Debug, Clone)]
+pub(crate) struct FsRoot {
+    path: PathBuf,
+    #[cfg(unix)]
+    directory: Arc<File>,
+}
+
+impl From<io::Error> for VaultError {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == ErrorKind::NotFound {
+            VaultError::NotFound("vault entry".into())
+        } else {
+            VaultError::Backend(format!("local vault: {error}"))
+        }
+    }
+}
+
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn check_identity(expected: &Metadata, opened: &File) -> io::Result<()> {
+    let actual = opened.metadata()?;
+    if expected.file_type() != actual.file_type() {
+        return Err(io::Error::other("vault entry type changed"));
+    }
+    #[cfg(unix)]
+    if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino())
+        || (actual.is_file() && actual.nlink() != 1)
+    {
+        return Err(io::Error::other("vault entry changed or is hard-linked"));
+    }
+    Ok(())
+}
+
+pub(crate) fn private_file(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    if file.metadata()?.mode() & 0o7777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+pub(crate) fn file_metadata(path: &Path) -> io::Result<Option<Metadata>> {
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !meta.is_file() {
+        return Err(io::Error::other("expected regular non-symlink vault file"));
+    }
+    #[cfg(unix)]
+    if meta.nlink() != 1 {
+        return Err(io::Error::other("refusing hard-linked vault file"));
+    }
+    Ok(Some(meta))
+}
+
+fn directory_metadata(path: &Path, create: bool) -> io::Result<Metadata> {
+    let meta = match path.symlink_metadata() {
+        Err(e) if create && e.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(path) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        sync_directory(parent)?;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            path.symlink_metadata()?
+        }
+        result => result?,
+    };
+    if !meta.is_dir() {
+        return Err(io::Error::other("expected non-symlink vault directory"));
+    }
+    Ok(meta)
+}
+
+fn private_directory(path: &Path, create: bool) -> io::Result<()> {
+    let meta = directory_metadata(path, create)?;
+    #[cfg(unix)]
+    if meta.mode() & 0o7777 != 0o700 {
+        let directory = File::open(path)?;
+        check_identity(&meta, &directory)?;
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Ok(())
+}
+
+fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
+    if root.as_os_str().is_empty() || root.components().any(|c| c == Component::ParentDir) {
+        return Err(io::Error::other("invalid vault root"));
+    }
+    let path: PathBuf = std::path::absolute(root)?.components().collect();
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("expected dedicated vault directory"))?;
+    for ancestor in parent.ancestors() {
+        match ancestor.symlink_metadata() {
+            Err(e) if create && e.kind() == ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        let mut resolved = ancestor.canonicalize()?;
+        if !resolved.is_dir() {
+            return Err(io::Error::other("invalid vault ancestor"));
+        }
+        let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+        for component in suffix.components() {
+            resolved.push(component);
+            private_directory(&resolved, create)?;
+        }
+        return Ok(resolved);
+    }
+    Err(io::Error::other("missing vault ancestor"))
+}
+
+impl FsRoot {
+    pub(crate) fn open(root: &Path, create: bool) -> Result<Self, VaultError> {
+        let path = resolve_root(root, create)?;
+        #[cfg(unix)]
+        let directory = {
+            let expected = directory_metadata(&path, false)?;
+            let handle = File::open(&path)?;
+            check_identity(&expected, &handle)?;
+            Arc::new(handle)
+        };
+        let root = Self {
+            path,
+            #[cfg(unix)]
+            directory,
+        };
+        match root.directory(Path::new(".tmp"), create) {
+            Err(e) if !create && e.kind() == ErrorKind::NotFound => {}
+            result => {
+                result?;
+            }
+        }
+        Ok(root)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn directory(&self, rel: &Path, create: bool) -> io::Result<PathBuf> {
+        let mut path = self.path.clone();
+        #[cfg(unix)]
+        {
+            let current = directory_metadata(&path, false)?;
+            check_identity(&current, &self.directory)?;
+            if current.mode() & 0o7777 != 0o700 {
+                self.directory
+                    .set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        #[cfg(not(unix))]
+        private_directory(&path, false)?;
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                return Err(io::Error::other("invalid vault path component"));
+            };
+            path.push(name);
+            private_directory(&path, create)?;
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn entry(&self, rel: &str, create: bool) -> io::Result<PathBuf> {
+        let path = Path::new(rel);
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid vault path"))?;
+        let file = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing vault filename"))?;
+        Ok(self.directory(parent, create)?.join(file))
+    }
+}

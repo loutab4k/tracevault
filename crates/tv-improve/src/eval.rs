@@ -2,11 +2,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tv_index::SqliteIndex;
+use tv_index::SearchableCardSource;
 
-use crate::ImproveError;
-use crate::cards::searchable_cards;
 use crate::cluster::{groups, tags};
+use crate::{ImproveError, ImproveFilter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldoutConfig {
@@ -52,20 +51,29 @@ pub struct HoldoutReport {
     pub uncovered_holdout_tags: Vec<String>,
 }
 
+/// Evaluates all searchable cards, including private cases. Use [`evaluate_holdout_filtered`] to restrict the scope.
 pub fn evaluate_holdout(
-    index: &SqliteIndex,
+    source: &dyn SearchableCardSource,
     config: &HoldoutConfig,
 ) -> Result<HoldoutReport, ImproveError> {
+    evaluate_holdout_filtered(source, config, &ImproveFilter::default())
+}
+
+/// Splits only the cases admitted by the filter into training and holdout sets.
+pub fn evaluate_holdout_filtered(
+    source: &dyn SearchableCardSource,
+    config: &HoldoutConfig,
+    filter: &ImproveFilter,
+) -> Result<HoldoutReport, ImproveError> {
+    let scope = filter.cards(source)?;
     config.validate()?;
-    let (holdout, train): (Vec<_>, Vec<_>) =
-        searchable_cards(index)?.into_iter().partition(|card| {
-            let digest = Sha256::digest(card.case_id.as_str().as_bytes());
-            let bucket = u64::from_be_bytes([
-                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
-                digest[7],
-            ]) % 100;
-            bucket < u64::from(config.holdout_ratio_pct)
-        });
+    let (holdout, train): (Vec<_>, Vec<_>) = scope.all()?.into_iter().partition(|card| {
+        let digest = Sha256::digest(card.case_id.as_str().as_bytes());
+        let bucket = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]) % 100;
+        bucket < u64::from(config.holdout_ratio_pct)
+    });
     let clusters = groups(&train, config.min_cases_per_cluster);
     let mut matched = BTreeSet::new();
     let mut uncovered = BTreeSet::new();

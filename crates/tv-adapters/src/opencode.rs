@@ -9,10 +9,12 @@ use serde_json::{Map, Value};
 use tv_spec::{Actor, EventType, SafeFilename};
 
 use crate::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
-use crate::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
+use crate::sqlite_snapshot::{
+    DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
+};
 use crate::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
-    SourceSession,
+    SourceSession, numeric_exit_code, outcome_from_events,
 };
 
 #[derive(Debug, Clone)]
@@ -90,72 +92,88 @@ fn parse_obj(raw: &str) -> Map<String, Value> {
 }
 
 fn query_opencode_session(conn: &Connection, session_id: &str) -> Result<LoadedOc, AdapterError> {
-    let map_err = |e: rusqlite::Error| AdapterError::SourceIo(e.to_string());
+    let columns = TableColumns::inspect(conn, "session")?;
+    let fields = columns.projection(&[
+        "project_id",
+        "directory",
+        "title",
+        "model",
+        "time_created",
+        "time_updated",
+    ]);
     let session = conn
         .query_row(
-            "SELECT id, project_id, directory, title, model, time_created, time_updated \
-             FROM session WHERE id = ?1",
+            &format!("SELECT id, {fields} FROM session WHERE id = ?1"),
             [session_id],
             |r| {
                 Ok(OcSessionRow {
                     id: r.get(0)?,
-                    project_id: r.get(1)?,
+                    project_id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     directory: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                     model: r.get(4)?,
-                    time_created: r.get(5)?,
-                    time_updated: r.get(6)?,
+                    time_created: r.get::<_, Option<i64>>(5)?.unwrap_or_default(),
+                    time_updated: r.get::<_, Option<i64>>(6)?.unwrap_or_default(),
                 })
             },
         )
-        .optional()
-        .map_err(map_err)?
+        .optional()?
         .ok_or_else(|| {
             AdapterError::NotFound(format!("OpenCode session not found: {session_id}"))
         })?;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, time_created, data FROM message \
-             WHERE session_id = ?1 ORDER BY time_created ASC, id ASC",
-        )
-        .map_err(map_err)?;
+    let clock = TableColumns::inspect(conn, "message")?.optional("time_created");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {clock}, data FROM message \
+         WHERE session_id = ?1 ORDER BY {clock} ASC, id ASC"
+    ))?;
     let messages = stmt
         .query_map([session_id], |r| {
             Ok(OcMessageRow {
                 id: r.get(0)?,
-                time_created: r.get(1)?,
+                time_created: r.get::<_, Option<i64>>(1)?.unwrap_or_default(),
                 data: r.get(2)?,
             })
-        })
-        .map_err(map_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_err)?;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, message_id, time_created, data FROM part \
-             WHERE session_id = ?1 ORDER BY time_created ASC, id ASC",
-        )
-        .map_err(map_err)?;
+    let parts = TableColumns::inspect(conn, "part")?;
+    let clock = parts.optional("time_created");
+    let belongs_to_session = if parts.has("session_id") {
+        "session_id = ?1"
+    } else {
+        "message_id IN (SELECT id FROM message WHERE session_id = ?1)"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, message_id, {clock}, data FROM part \
+         WHERE {belongs_to_session} ORDER BY {clock} ASC, id ASC"
+    ))?;
     let parts = stmt
         .query_map([session_id], |r| {
             Ok(OcPartRow {
                 id: r.get(0)?,
                 message_id: r.get(1)?,
-                time_created: r.get(2)?,
+                time_created: r.get::<_, Option<i64>>(2)?.unwrap_or_default(),
                 data: r.get(3)?,
             })
-        })
-        .map_err(map_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_err)?;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(LoadedOc {
         session,
         messages,
         parts,
     })
+}
+
+fn tool_exit_code(state: &Map<String, Value>) -> Option<i32> {
+    let code = |obj: &Map<String, Value>| {
+        obj.get("exit_code")
+            .or_else(|| obj.get("exitCode"))
+            .or_else(|| obj.get("exit"))
+            .and_then(numeric_exit_code)
+    };
+    code(state).or_else(|| code(state.get("metadata")?.as_object()?))
 }
 
 fn push_opencode_tool_events(
@@ -180,24 +198,22 @@ fn push_opencode_tool_events(
         .unwrap_or_default();
     let output = state
         .and_then(|s| {
-            let out_val = s.get("output").filter(|v| match v {
-                Value::Null => false,
-                Value::String(text) => !text.is_empty(),
-                _ => true,
-            });
-            out_val.or_else(|| {
-                s.get("error").filter(|v| match v {
-                    Value::Null => false,
-                    Value::String(text) => !text.is_empty(),
-                    _ => true,
-                })
-            })
+            [s.get("output"), s.get("error")]
+                .into_iter()
+                .flatten()
+                .find(|value| !value.is_null() && value.as_str() != Some(""))
         })
-        .and_then(|v| match v {
-            Value::String(s) => Some(s.clone()),
-            other => serde_json::to_string(other).ok(),
+        .map(|value| {
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
         })
         .unwrap_or_default();
+    let failed = matches!(status, "error" | "failed");
+    let exit_code = state
+        .and_then(tool_exit_code)
+        .or_else(|| tool_exit_code(obj))
+        .or_else(|| (failed || status == "completed").then_some(i32::from(failed)));
     let call_span = format!("opencode:call:{}", part.id);
     events.push(RawAdapterEvent {
         span_id: call_span.clone(),
@@ -213,8 +229,8 @@ fn push_opencode_tool_events(
         raw_content: input,
         reasoning: None,
     });
-    if !output.is_empty() || status == "error" {
-        let is_err = status == "error";
+    if !output.is_empty() || exit_code.is_some() {
+        let is_err = failed || exit_code.is_some_and(|code| code != 0);
         events.push(RawAdapterEvent {
             span_id: format!("opencode:out:{}", part.id),
             parent_span_id: Some(call_span),
@@ -227,7 +243,7 @@ fn push_opencode_tool_events(
                 EventType::ToolResult
             },
             tool_name: Some(tool_name),
-            exit_code: is_err.then_some(1),
+            exit_code,
             tokens: None,
             duration_ms: None,
             raw_content: output,
@@ -242,7 +258,8 @@ fn build_opencode_events(
     models: &mut Vec<String>,
 ) -> Vec<RawAdapterEvent> {
     let mut roles = BTreeMap::new();
-    for msg in messages {
+    let mut failures = Vec::new();
+    for (index, msg) in messages.iter().enumerate() {
         let obj = parse_obj(&msg.data);
         let role = obj
             .get("role")
@@ -253,7 +270,36 @@ fn build_opencode_events(
             "assistant" => Actor::Assistant,
             _ => Actor::System,
         };
-        roles.insert(msg.id.as_str(), actor);
+        roles.insert(msg.id.as_str(), (index, actor));
+        if let Some(error) = obj
+            .get("error")
+            .filter(|value| !value.is_null() && value.as_bool() != Some(false))
+        {
+            let at = obj
+                .get("time")
+                .and_then(|time| time.get("completed"))
+                .and_then(Value::as_i64)
+                .unwrap_or(msg.time_created);
+            failures.push((
+                index,
+                RawAdapterEvent {
+                    span_id: format!("opencode:error:{}", msg.id),
+                    parent_span_id: None,
+                    ts: epoch_auto_to_iso(at),
+                    source: "opencode".to_owned(),
+                    actor,
+                    event_type: EventType::Error,
+                    tool_name: None,
+                    exit_code: None,
+                    tokens: None,
+                    duration_ms: None,
+                    raw_content: error
+                        .as_str()
+                        .map_or_else(|| error.to_string(), str::to_owned),
+                    reasoning: None,
+                },
+            ));
+        }
         if let Some(m) = obj
             .get("modelID")
             .or_else(|| obj.get("model"))
@@ -266,60 +312,76 @@ fn build_opencode_events(
     }
 
     let mut events = Vec::new();
+    let mut failures = failures.into_iter().peekable();
     for part in parts {
-        let obj = parse_obj(&part.data);
-        let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        let ts = epoch_auto_to_iso(part.time_created);
-        let actor = roles
+        let (index, actor) = roles
             .get(part.message_id.as_str())
             .copied()
-            .unwrap_or(Actor::Assistant);
-        match ptype {
-            "text" => {
-                if let Some(txt) = obj.get("text").and_then(Value::as_str)
-                    && !txt.is_empty()
-                {
-                    events.push(RawAdapterEvent {
-                        span_id: format!("opencode:{}", part.id),
-                        parent_span_id: None,
-                        ts,
-                        source: "opencode".to_owned(),
-                        actor,
-                        event_type: EventType::Message,
-                        tool_name: None,
-                        exit_code: None,
-                        tokens: None,
-                        duration_ms: None,
-                        raw_content: txt.to_owned(),
-                        reasoning: None,
-                    });
-                }
-            }
-            "reasoning" => {
-                if let Some(txt) = obj.get("text").and_then(Value::as_str)
-                    && !txt.is_empty()
-                {
-                    events.push(RawAdapterEvent {
-                        span_id: format!("opencode:{}", part.id),
-                        parent_span_id: None,
-                        ts,
-                        source: "opencode".to_owned(),
-                        actor: Actor::Assistant,
-                        event_type: EventType::Message,
-                        tool_name: None,
-                        exit_code: None,
-                        tokens: None,
-                        duration_ms: None,
-                        raw_content: String::new(),
-                        reasoning: Some(txt.to_owned()),
-                    });
-                }
-            }
-            "tool" => push_opencode_tool_events(part, &obj, ts, &mut events),
-            _ => {}
+            .unwrap_or((0, Actor::Assistant));
+        while let Some((_, error)) = failures.next_if(|(failed_at, _)| *failed_at < index) {
+            events.push(error);
         }
+        push_opencode_part(part, actor, &mut events);
     }
+    events.extend(failures.map(|(_, event)| event));
     events
+}
+
+fn push_opencode_part(part: &OcPartRow, actor: Actor, events: &mut Vec<RawAdapterEvent>) {
+    let obj = parse_obj(&part.data);
+    let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let ts = epoch_auto_to_iso(part.time_created);
+    match ptype {
+        "text" | "error" => {
+            let txt = obj
+                .get("text")
+                .or_else(|| obj.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !txt.is_empty() || ptype == "error" {
+                events.push(RawAdapterEvent {
+                    span_id: format!("opencode:{}", part.id),
+                    parent_span_id: None,
+                    ts,
+                    source: "opencode".to_owned(),
+                    actor,
+                    event_type: if ptype == "error" {
+                        EventType::Error
+                    } else {
+                        EventType::Message
+                    },
+                    tool_name: None,
+                    exit_code: None,
+                    tokens: None,
+                    duration_ms: None,
+                    raw_content: txt.to_owned(),
+                    reasoning: None,
+                });
+            }
+        }
+        "reasoning" => {
+            if let Some(txt) = obj.get("text").and_then(Value::as_str)
+                && !txt.is_empty()
+            {
+                events.push(RawAdapterEvent {
+                    span_id: format!("opencode:{}", part.id),
+                    parent_span_id: None,
+                    ts,
+                    source: "opencode".to_owned(),
+                    actor: Actor::Assistant,
+                    event_type: EventType::Message,
+                    tool_name: None,
+                    exit_code: None,
+                    tokens: None,
+                    duration_ms: None,
+                    raw_content: String::new(),
+                    reasoning: Some(txt.to_owned()),
+                });
+            }
+        }
+        "tool" => push_opencode_tool_events(part, &obj, ts, events),
+        _ => {}
+    }
 }
 
 impl SourceAdapter for OpenCodeAdapter {
@@ -329,17 +391,16 @@ impl SourceAdapter for OpenCodeAdapter {
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
         with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
-            let map_err = |e: rusqlite::Error| AdapterError::SourceIo(e.to_string());
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, title, directory, time_updated FROM session \
-                     ORDER BY time_updated DESC, id ASC",
-                )
-                .map_err(map_err)?;
+            let columns = TableColumns::inspect(conn, "session")?;
+            let fields = columns.projection(&["title", "directory", "time_updated"]);
+            let clock = columns.optional("time_updated");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, {fields} FROM session ORDER BY {clock} DESC, id ASC"
+            ))?;
             let rows = stmt
                 .query_map([], |r| {
                     let dir: Option<String> = r.get(2)?;
-                    let updated: i64 = r.get(3)?;
+                    let updated = r.get::<_, Option<i64>>(3)?.unwrap_or_default();
                     Ok(DiscoveredSession {
                         source: "opencode".to_owned(),
                         native_id: r.get(0)?,
@@ -347,10 +408,8 @@ impl SourceAdapter for OpenCodeAdapter {
                         cwd: dir.filter(|s| !s.is_empty()).map(PathBuf::from),
                         updated_at: epoch_auto_to_iso(updated),
                     })
-                })
-                .map_err(map_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_err)?;
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
     }
@@ -405,7 +464,7 @@ impl SourceAdapter for OpenCodeAdapter {
             models,
             linked_native_ids: Vec::new(),
             first_user_text,
-            outcome: "success".to_owned(),
+            outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("opencode:{}", loaded.session.id),
                 source: "opencode".to_owned(),

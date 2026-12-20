@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
@@ -14,6 +17,7 @@ workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+globset.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -25,3 +29,6 @@ tv-redact.workspace = true
 tv-spec.workspace = true
 url.workspace = true
 zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

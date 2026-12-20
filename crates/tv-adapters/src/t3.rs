@@ -1,7 +1,9 @@
+mod origin;
+mod queries;
+
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tv_spec::{Actor, EventType, SafeFilename};
@@ -179,24 +181,14 @@ fn item_to_parts(row: &T3TurnItemRow, payload: &Map<String, Value>) -> EventPart
                 reasoning: None,
             }
         }
-        "file_change" | "dynamic_tool" | "web_search" => {
-            let summary = payload
-                .get("title")
-                .or_else(|| payload.get("input"))
-                .or_else(|| payload.get("output"));
-            let content = summary.map_or_else(
-                || serde_json::to_string(payload).unwrap_or_default(),
-                |v| stringify_val(Some(v)),
-            );
-            EventParts {
-                actor: Actor::Tool,
-                event_type: EventType::ToolCall,
-                tool_name: Some(row.r#type.clone()),
-                exit_code: None,
-                content,
-                reasoning: None,
-            }
-        }
+        "file_change" | "dynamic_tool" | "web_search" => EventParts {
+            actor: Actor::Tool,
+            event_type: EventType::ToolCall,
+            tool_name: Some(row.r#type.clone()),
+            exit_code: None,
+            content: row.payload_json.clone(),
+            reasoning: None,
+        },
         "error" => {
             let content = payload.get("message").map_or_else(
                 || serde_json::to_string(payload).unwrap_or_default(),
@@ -371,196 +363,18 @@ fn build_t3_events(items: &[T3TurnItemRow], messages: &[T3MessageRow]) -> Vec<Ra
         .collect()
 }
 
-fn query_t3_messages_and_items(
-    conn: &Connection,
-    thread_id: &str,
-) -> Result<(Vec<T3MessageRow>, Vec<T3TurnItemRow>), AdapterError> {
-    let map_err = |e: rusqlite::Error| AdapterError::SourceIo(e.to_string());
-    let mut stmt = conn
-        .prepare(
-            "SELECT message_id, run_id, role, created_at, updated_at, payload_json \
-             FROM orchestration_v2_projection_messages \
-             WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC",
-        )
-        .map_err(map_err)?;
-    let messages = stmt
-        .query_map([thread_id], |r| {
-            Ok(T3MessageRow {
-                message_id: r.get(0)?,
-                run_id: r.get(1)?,
-                role: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
-                payload_json: r.get(5)?,
-            })
-        })
-        .map_err(map_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_err)?;
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT turn_item_id, run_id, parent_item_id, ordinal, type, payload_json \
-             FROM orchestration_v2_projection_turn_items \
-             WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC",
-        )
-        .map_err(map_err)?;
-    let turn_items = stmt
-        .query_map([thread_id], |r| {
-            Ok(T3TurnItemRow {
-                turn_item_id: r.get(0)?,
-                run_id: r.get(1)?,
-                parent_item_id: r.get(2)?,
-                ordinal: r.get(3)?,
-                r#type: r.get(4)?,
-                payload_json: r.get(5)?,
-            })
-        })
-        .map_err(map_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_err)?;
-    Ok((messages, turn_items))
-}
-
-fn query_t3_thread(conn: &Connection, thread_id: &str) -> Result<LoadedT3, AdapterError> {
-    let map_err = |e: rusqlite::Error| AdapterError::SourceIo(e.to_string());
-    let thread = conn
-        .query_row(
-            "SELECT thread_id, project_id, title, default_provider, runtime_mode, \
-             interaction_mode, active_provider_thread_id, created_at, updated_at, \
-             archived_at, deleted_at, payload_json \
-             FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
-            [thread_id],
-            |r| {
-                Ok(T3ThreadRow {
-                    thread_id: r.get(0)?,
-                    project_id: r.get(1)?,
-                    title: r.get(2)?,
-                    default_provider: r.get(3)?,
-                    runtime_mode: r.get(4)?,
-                    interaction_mode: r.get(5)?,
-                    active_provider_thread_id: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                    archived_at: r.get(9)?,
-                    deleted_at: r.get(10)?,
-                    payload_json: r.get(11)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(map_err)?
-        .ok_or_else(|| AdapterError::NotFound(format!("T3 thread not found: {thread_id}")))?;
-
-    let project = conn
-        .query_row(
-            "SELECT project_id, title, workspace_root FROM projection_projects WHERE project_id = ?1",
-            [&thread.project_id],
-            |r| {
-                Ok(T3ProjectRow {
-                    project_id: r.get(0)?,
-                    title: r.get(1)?,
-                    workspace_root: r.get(2)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(map_err)?;
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT provider_thread_id, provider, status, payload_json \
-             FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1 \
-             ORDER BY first_run_ordinal ASC, provider_thread_id ASC",
-        )
-        .map_err(map_err)?;
-    let provider_threads = stmt
-        .query_map([thread_id], |r| {
-            Ok(T3ProviderThreadRow {
-                provider_thread_id: r.get(0)?,
-                provider: r.get(1)?,
-                status: r.get(2)?,
-                payload_json: r.get(3)?,
-            })
-        })
-        .map_err(map_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_err)?;
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT run_id, ordinal, provider, provider_thread_id, status, \
-             requested_at, completed_at, payload_json \
-             FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
-        )
-        .map_err(map_err)?;
-    let runs = stmt
-        .query_map([thread_id], |r| {
-            Ok(T3RunRow {
-                run_id: r.get(0)?,
-                ordinal: r.get(1)?,
-                provider: r.get(2)?,
-                provider_thread_id: r.get(3)?,
-                status: r.get(4)?,
-                requested_at: r.get(5)?,
-                completed_at: r.get(6)?,
-                payload_json: r.get(7)?,
-            })
-        })
-        .map_err(map_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_err)?;
-
-    let (messages, turn_items) = query_t3_messages_and_items(conn, thread_id)?;
-
-    Ok(LoadedT3 {
-        thread,
-        project,
-        provider_threads,
-        runs,
-        messages,
-        turn_items,
-    })
-}
-
 impl SourceAdapter for T3Adapter {
     fn source_name(&self) -> &'static str {
         "t3"
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
-        with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
-            let map_err = |e: rusqlite::Error| AdapterError::SourceIo(e.to_string());
-            let mut stmt = conn
-                .prepare(
-                    "SELECT t.thread_id, t.title, p.workspace_root, t.updated_at \
-                     FROM orchestration_v2_projection_threads t \
-                     LEFT JOIN projection_projects p ON p.project_id = t.project_id \
-                     WHERE t.deleted_at IS NULL \
-                     ORDER BY t.updated_at DESC, t.thread_id ASC",
-                )
-                .map_err(map_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let cwd: Option<String> = r.get(2)?;
-                    Ok(DiscoveredSession {
-                        source: "t3".to_owned(),
-                        native_id: r.get(0)?,
-                        title: r.get(1)?,
-                        cwd: cwd.filter(|s| !s.is_empty()).map(PathBuf::from),
-                        updated_at: r.get(3)?,
-                    })
-                })
-                .map_err(map_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_err)?;
-            Ok(rows)
-        })
+        with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, queries::discover)
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
         let loaded = with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
-            query_t3_thread(conn, native_id)
+            queries::load(conn, native_id)
         })?;
 
         let thread_payload = parse_json_obj(&loaded.thread.payload_json);
@@ -616,7 +430,7 @@ impl SourceAdapter for T3Adapter {
             native_id: loaded.thread.thread_id.clone(),
             title: loaded.thread.title,
             cwd,
-            repo_id: loaded.project.map(|p| p.title),
+            repo_id: loaded.project.and_then(origin::repo_id),
             branch,
             base_commit: None,
             final_commit: None,

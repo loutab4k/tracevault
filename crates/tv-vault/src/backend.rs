@@ -1,76 +1,20 @@
-use std::fs;
-use std::io;
+mod config;
+
+pub use config::BackendConfig;
+
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
+use opendal::layers::{ConcurrentLimitLayer, RetryLayer};
 use opendal::{ErrorKind, Operator, services};
-use secrecy::{ExposeSecret, SecretString};
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 
-use crate::cas::{object_rel_path, proof_rel_path, ref_rel_path};
-use crate::{
-    BackendHealth, BoxFuture, RefKey, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
-};
+use crate::local_fs::LocalFsVault;
+use crate::store::{Entry, Store, VAULT_META_PATH, vault_meta_bytes};
+use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path};
 
-const VAULT_META_PATH: &str = "vault.meta.json";
 const DEFAULT_CONCURRENCY: usize = 8;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_CIPHERTEXT_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_META_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackendConfig {
-    Memory {
-        backend_id: String,
-    },
-    Fs {
-        backend_id: String,
-        root: PathBuf,
-    },
-    S3 {
-        backend_id: String,
-        bucket: String,
-        region: String,
-        endpoint: Option<String>,
-        root: Option<String>,
-    },
-    WebDav {
-        backend_id: String,
-        endpoint: String,
-        root: Option<String>,
-    },
-    GDrive {
-        backend_id: String,
-        root: String,
-        access_token_env: String,
-    },
-}
-
-impl BackendConfig {
-    #[must_use]
-    pub fn backend_id(&self) -> &str {
-        match self {
-            Self::Memory { backend_id }
-            | Self::Fs { backend_id, .. }
-            | Self::S3 { backend_id, .. }
-            | Self::WebDav { backend_id, .. }
-            | Self::GDrive { backend_id, .. } => backend_id,
-        }
-    }
-
-    #[must_use]
-    pub const fn scheme(&self) -> &'static str {
-        match self {
-            Self::Memory { .. } => "memory",
-            Self::Fs { .. } => "fs",
-            Self::S3 { .. } => "s3",
-            Self::WebDav { .. } => "webdav",
-            Self::GDrive { .. } => "gdrive",
-        }
-    }
-}
 
 fn map_opendal_err(err: &opendal::Error, ctx: &str) -> VaultError {
     if err.kind() == ErrorKind::NotFound {
@@ -80,17 +24,9 @@ fn map_opendal_err(err: &opendal::Error, ctx: &str) -> VaultError {
     }
 }
 
-fn vault_meta_bytes(meta: &VaultMeta) -> Result<Bytes, VaultError> {
-    let mut bytes = serde_json::to_vec_pretty(meta)
-        .map_err(|e| VaultError::Backend(format!("serialize vault meta: {e}")))?;
-    bytes.push(b'\n');
-    Ok(Bytes::from(bytes))
-}
-
 fn apply_resilience_layers(op: Operator, max_concurrency: usize) -> Operator {
     op.layer(RetryLayer::new().with_max_times(4))
         .layer(ConcurrentLimitLayer::new(max_concurrency.max(1)))
-        .layer(TimeoutLayer::new().with_timeout(DEFAULT_TIMEOUT))
 }
 
 async fn read_bounded(op: &Operator, path: &str, max_bytes: u64) -> Result<Bytes, VaultError> {
@@ -110,20 +46,37 @@ async fn read_bounded(op: &Operator, path: &str, max_bytes: u64) -> Result<Bytes
         .await
         .map_err(|e| map_opendal_err(&e, path))?;
     let bytes = buf.to_bytes();
-    if (bytes.len() as u64) > max_bytes {
+    if bytes.len() as u64 != len {
         return Err(VaultError::Backend(format!(
-            "{path} exceeded {max_bytes} byte read cap"
+            "unexpected read length for {path}"
         )));
     }
     Ok(bytes)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenDalVault {
     backend_id: String,
-    scheme: String,
-    op: Operator,
-    deferred_fs_root: Option<PathBuf>,
+    scheme: &'static str,
+    storage: Storage,
+    fingerprint: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for OpenDalVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenDalVault")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+enum Storage {
+    Operator(Operator),
+    Local {
+        vault: LocalFsVault,
+        writer: Arc<OnceLock<Operator>>,
+    },
 }
 
 fn fs_path(path: &Path) -> Result<&str, VaultError> {
@@ -132,142 +85,18 @@ fn fs_path(path: &Path) -> Result<&str, VaultError> {
         .ok_or_else(|| VaultError::Backend("expected a nonempty UTF-8 vault path".into()))
 }
 
-fn private_directory(path: &Path, recursive: bool) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(recursive);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    if let Err(e) = builder.create(path)
-        && e.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
-    }
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_dir() {
-        return Err(io::Error::other(
-            "refusing symlink or non-directory vault path",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.mode() & 0o7777 != 0o700 {
-            let directory = fs::File::open(path)?;
-            let opened = directory.metadata()?;
-            if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
-                return Err(io::Error::other("vault directory changed"));
-            }
-            directory.set_permissions(fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
-}
-
-fn check_staging(root: &Path) -> io::Result<()> {
-    if !root.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("vault directory changed"));
-    }
-    let dir = root.join(".tmp").symlink_metadata()?;
-    if !dir.is_dir() {
-        return Err(io::Error::other("vault staging directory changed"));
-    }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::mode(&dir) & 0o7777 != 0o700 {
-        return Err(io::Error::other("expected private vault staging directory"));
-    }
-    Ok(())
-}
-
 fn fs_write_operator(root: &Path) -> Result<Operator, VaultError> {
-    let root_str = fs_path(root)?;
-    match root.symlink_metadata() {
-        Ok(meta) if !meta.is_dir() => {
-            return Err(VaultError::Backend(
-                "refusing symlink or non-directory fs vault root".into(),
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            private_directory(root, true)
-                .map_err(|e| VaultError::Backend(format!("create fs vault root: {e}")))?;
-        }
-        Err(e) => return Err(VaultError::Backend(format!("stat fs vault root: {e}"))),
-    }
-    let staging = root.join(".tmp");
-    private_directory(&staging, false)
-        .map_err(|e| VaultError::Backend(format!("prepare fs vault staging directory: {e}")))?;
     let builder = services::Fs::default()
-        .root(root_str)
-        .atomic_write_dir(fs_path(&staging)?);
-    Operator::new(builder)
-        .map_err(|e| VaultError::Backend(format!("init fs backend: {}", e.kind())))
+        .root(fs_path(root)?)
+        .atomic_write_dir(fs_path(&root.join(".tmp"))?);
+    let op = Operator::new(builder)
+        .map_err(|e| VaultError::Backend(format!("init fs backend: {}", e.kind())))?;
+    Ok(apply_resilience_layers(op, DEFAULT_CONCURRENCY))
 }
 
 impl OpenDalVault {
     pub fn from_config(config: &BackendConfig) -> Result<Self, VaultError> {
-        let (op, concurrency) = match config {
-            BackendConfig::Memory { .. } => {
-                let op = Operator::new(services::Memory::default()).map_err(|e| {
-                    VaultError::Backend(format!("init memory backend: {}", e.kind()))
-                })?;
-                (op, DEFAULT_CONCURRENCY)
-            }
-            BackendConfig::Fs { root, .. } => (fs_write_operator(root)?, DEFAULT_CONCURRENCY),
-            BackendConfig::S3 {
-                bucket,
-                region,
-                endpoint,
-                root,
-                ..
-            } => {
-                let mut builder = services::S3::default().bucket(bucket).region(region);
-                if let Some(ep) = endpoint {
-                    builder = builder.endpoint(ep);
-                }
-                if let Some(r) = root {
-                    builder = builder.root(r);
-                }
-                let op = Operator::new(builder)
-                    .map_err(|e| VaultError::Backend(format!("init s3 backend: {}", e.kind())))?;
-                (op, DEFAULT_CONCURRENCY)
-            }
-            BackendConfig::WebDav { endpoint, root, .. } => {
-                let mut builder = services::Webdav::default().endpoint(endpoint);
-                if let Some(r) = root {
-                    builder = builder.root(r);
-                }
-                let op = Operator::new(builder).map_err(|e| {
-                    VaultError::Backend(format!("init webdav backend: {}", e.kind()))
-                })?;
-                (op, 4)
-            }
-            BackendConfig::GDrive {
-                root,
-                access_token_env,
-                ..
-            } => {
-                let raw_tok = std::env::var(access_token_env).map_err(|_| {
-                    VaultError::Backend(format!(
-                        "missing Google Drive token env var {access_token_env}"
-                    ))
-                })?;
-                let token = SecretString::from(raw_tok);
-                let builder = services::Gdrive::default()
-                    .root(root)
-                    .access_token(token.expose_secret());
-                let op = Operator::new(builder).map_err(|e| {
-                    VaultError::Backend(format!("init gdrive backend: {}", e.kind()))
-                })?;
-                (op, 2)
-            }
-        };
-
-        Ok(Self {
-            backend_id: config.backend_id().to_owned(),
-            scheme: config.scheme().to_owned(),
-            op: apply_resilience_layers(op, concurrency),
-            deferred_fs_root: None,
-        })
+        config.build()
     }
 
     pub fn memory(backend_id: impl Into<String>) -> Result<Self, VaultError> {
@@ -277,83 +106,82 @@ impl OpenDalVault {
     }
 
     pub fn fs(backend_id: impl Into<String>, root: PathBuf) -> Result<Self, VaultError> {
-        Self::from_config(&BackendConfig::Fs {
-            backend_id: backend_id.into(),
-            root,
-        })
+        fs_path(&root)?;
+        let vault = LocalFsVault::open_or_create(root)?;
+        let writer = OnceLock::from(fs_write_operator(vault.root())?);
+        Ok(Self::local(backend_id.into(), vault, writer))
     }
 
     pub fn fs_existing(backend_id: impl Into<String>, root: &Path) -> Result<Self, VaultError> {
-        let meta = std::fs::symlink_metadata(root).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                VaultError::NotFound(format!("fs vault root missing: {}", root.display()))
-            } else {
-                VaultError::Backend(format!("stat fs vault root: {e}"))
+        fs_path(root)?;
+        let vault = LocalFsVault::open_existing(root)?;
+        Ok(Self::local(backend_id.into(), vault, OnceLock::new()))
+    }
+
+    fn local(backend_id: String, vault: LocalFsVault, writer: OnceLock<Operator>) -> Self {
+        Self {
+            storage: Storage::Local {
+                vault: vault.with_backend_id(backend_id.clone()),
+                writer: Arc::new(writer),
+            },
+            backend_id,
+            scheme: "fs",
+            fingerprint: None,
+        }
+    }
+
+    fn write_operator(&self, path: &str) -> Result<&Operator, VaultError> {
+        match &self.storage {
+            Storage::Operator(op) => Ok(op),
+            Storage::Local { vault, writer } => {
+                vault.prepare_legacy_write(path)?;
+                if let Some(op) = writer.get() {
+                    return Ok(op);
+                }
+                let op = fs_write_operator(vault.root())?;
+                Ok(writer.get_or_init(|| op))
             }
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(VaultError::Backend(format!(
-                "refusing symlink or non-directory fs vault root: {}",
-                root.display()
-            )));
         }
-        let root = root
-            .canonicalize()
-            .map_err(|e| VaultError::Backend(format!("resolve fs vault root: {e}")))?;
-        let builder = services::Fs::default().root(fs_path(&root)?);
-        let op = Operator::new(builder)
-            .map_err(|e| VaultError::Backend(format!("init fs backend: {}", e.kind())))?;
-        Ok(Self {
-            backend_id: backend_id.into(),
-            scheme: "fs".to_owned(),
-            op: apply_resilience_layers(op, DEFAULT_CONCURRENCY),
-            deferred_fs_root: Some(root),
-        })
     }
 
-    fn write_operator(&self) -> Result<Operator, VaultError> {
-        if let Some(root) = &self.deferred_fs_root {
-            return Ok(apply_resilience_layers(
-                fs_write_operator(root)?,
-                DEFAULT_CONCURRENCY,
-            ));
-        }
-        if self.scheme == "fs" {
-            let root = self.op.info().root();
-            check_staging(Path::new(&root).components().as_path()).map_err(|e| {
-                VaultError::Backend(format!("check fs vault staging directory: {e}"))
-            })?;
-        }
-        Ok(self.op.clone())
-    }
-
-    async fn write(&self, path: &str, data: Bytes) -> Result<(), VaultError> {
-        self.write_operator()?
-            .write(path, data)
-            .await
-            .map(|_| ())
-            .map_err(|e| map_opendal_err(&e, path))
-    }
-
-    pub async fn put_vault_meta_if_absent(&self, meta: &VaultMeta) -> Result<bool, VaultError> {
-        let bytes = vault_meta_bytes(meta)?;
-        match self
-            .write_operator()?
-            .write_with(VAULT_META_PATH, bytes)
-            .if_not_exists(true)
-            .await
-        {
-            Ok(_) => Ok(true),
+    async fn write_entry(
+        &self,
+        path: &str,
+        data: Bytes,
+        if_absent: bool,
+    ) -> Result<bool, VaultError> {
+        let op = self.write_operator(path)?;
+        match op.write_with(path, data).if_not_exists(if_absent).await {
+            Ok(_) => {
+                if let Storage::Local { vault, .. } = &self.storage {
+                    vault.sync_legacy_write(path)?;
+                }
+                Ok(true)
+            }
             Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-                ) =>
+                if if_absent
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                    ) =>
             {
                 Ok(false)
             }
-            Err(e) => Err(map_opendal_err(&e, VAULT_META_PATH)),
+            Err(e) => Err(map_opendal_err(&e, path)),
         }
+    }
+
+    pub async fn put_vault_meta_if_absent(&self, meta: &VaultMeta) -> Result<bool, VaultError> {
+        if let Storage::Operator(op) = &self.storage
+            && !op.info().capability().write_with_if_not_exists()
+        {
+            return Err(VaultError::Backend(format!(
+                "{} does not support atomic metadata creation. Initialize the secondary vault before replication.",
+                self.scheme
+            )));
+        }
+        self.write_entry(VAULT_META_PATH, vault_meta_bytes(meta)?, true)
+            .await
     }
 }
 
@@ -376,170 +204,90 @@ fn parse_ref_key_from_path(path: &str) -> Option<RefKey> {
     })
 }
 
-impl SanitizedVaultReader for OpenDalVault {
-    fn backend_id(&self) -> &str {
+impl Store for OpenDalVault {
+    fn id(&self) -> &str {
         &self.backend_id
     }
 
-    fn get_sanitized_object<'a>(
-        &'a self,
-        digest: &'a Blake3Digest,
-    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
-        Box::pin(async move {
-            let path = object_rel_path(KeyDomain::Sanitized, digest);
-            read_bounded(&self.op, &path, MAX_CIPHERTEXT_BYTES).await
-        })
+    fn fingerprint(&self) -> Option<[u8; 32]> {
+        self.fingerprint
     }
 
-    fn head_sanitized_object<'a>(
-        &'a self,
-        digest: &'a Blake3Digest,
-    ) -> BoxFuture<'a, Result<Option<u64>, VaultError>> {
-        Box::pin(async move {
-            let path = object_rel_path(KeyDomain::Sanitized, digest);
-            match self.op.stat(&path).await {
-                Ok(meta) => Ok(Some(meta.content_length())),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(map_opendal_err(&e, &path)),
-            }
-        })
+    fn root_path(&self) -> Option<&Path> {
+        match &self.storage {
+            Storage::Local { vault, .. } => Some(vault.root()),
+            Storage::Operator(_) => None,
+        }
     }
 
-    fn get_ref<'a>(
-        &'a self,
-        case_id: &'a CaseId,
-        revision: RevisionNumber,
-    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
-        Box::pin(async move {
-            let path = ref_rel_path(case_id, revision);
-            read_bounded(&self.op, &path, MAX_CIPHERTEXT_BYTES).await
-        })
+    async fn read(&self, entry: Entry<'_>) -> Result<Bytes, VaultError> {
+        match &self.storage {
+            Storage::Local { vault, .. } => vault.read(entry).await,
+            Storage::Operator(op) => read_bounded(op, &entry.path(), entry.limit()).await,
+        }
     }
 
-    fn list_refs<'a>(
-        &'a self,
-        case_id: Option<&'a CaseId>,
-    ) -> BoxFuture<'a, Result<Vec<RefKey>, VaultError>> {
-        Box::pin(async move {
-            let prefix = match case_id {
-                Some(id) => format!("refs/{}/", id.as_str()),
-                None => "refs/".to_owned(),
-            };
-            let entries = match self.op.list_with(&prefix).recursive(true).await {
-                Ok(list) => list,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(map_opendal_err(&e, &prefix)),
-            };
-            let mut refs: Vec<RefKey> = entries
-                .into_iter()
-                .filter_map(|e| parse_ref_key_from_path(e.path()))
-                .collect();
-            refs.sort_by(|a, b| {
-                a.case_id
-                    .as_str()
-                    .cmp(b.case_id.as_str())
-                    .then_with(|| a.revision.get().cmp(&b.revision.get()))
-            });
-            Ok(refs)
-        })
+    async fn write(&self, entry: Entry<'_>, data: Bytes) -> Result<(), VaultError> {
+        self.write_entry(&entry.path(), data, false)
+            .await
+            .map(|_| ())
     }
 
-    fn get_vault_meta(&self) -> BoxFuture<'_, Result<VaultMeta, VaultError>> {
-        Box::pin(async move {
-            let bytes = read_bounded(&self.op, VAULT_META_PATH, MAX_META_BYTES).await?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| VaultError::Backend(format!("parse vault meta failed: {e}")))
-        })
+    async fn initialize_meta(&self, meta: &VaultMeta) -> Result<(), VaultError> {
+        self.put_vault_meta_if_absent(meta).await.map(|_| ())
     }
 
-    fn health_check(&self) -> BoxFuture<'_, Result<BackendHealth, VaultError>> {
-        Box::pin(async move {
-            match self.op.exists(VAULT_META_PATH).await {
-                Ok(has_meta) => Ok(BackendHealth {
-                    backend_id: self.backend_id.clone(),
-                    scheme: self.scheme.clone(),
-                    reachable: true,
-                    detail: if has_meta {
-                        "vault.meta.json present".to_owned()
-                    } else {
-                        "reachable (uninitialized)".to_owned()
-                    },
-                }),
-                Err(e) => Ok(BackendHealth {
-                    backend_id: self.backend_id.clone(),
-                    scheme: self.scheme.clone(),
-                    reachable: false,
-                    detail: format!("unreachable: {}", e.kind()),
-                }),
-            }
-        })
-    }
-}
-
-impl VaultBackend for OpenDalVault {
-    fn put_vault_meta<'a>(&'a self, meta: &'a VaultMeta) -> BoxFuture<'a, Result<(), VaultError>> {
-        Box::pin(async move { self.write(VAULT_META_PATH, vault_meta_bytes(meta)?).await })
-    }
-
-    fn put_object<'a>(
-        &'a self,
+    async fn head(
+        &self,
         domain: KeyDomain,
-        digest: &'a Blake3Digest,
-        ciphertext: Bytes,
-    ) -> BoxFuture<'a, Result<(), VaultError>> {
-        Box::pin(async move {
-            self.write(&object_rel_path(domain, digest), ciphertext)
-                .await
-        })
+        digest: &Blake3Digest,
+    ) -> Result<Option<u64>, VaultError> {
+        let op = match &self.storage {
+            Storage::Local { vault, .. } => return vault.head(domain, digest).await,
+            Storage::Operator(op) => op,
+        };
+        let path = object_rel_path(domain, digest);
+        match op.stat(&path).await {
+            Ok(meta) => Ok(Some(meta.content_length())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(map_opendal_err(&e, &path)),
+        }
     }
 
-    fn get_object<'a>(
-        &'a self,
-        domain: KeyDomain,
-        digest: &'a Blake3Digest,
-    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
-        Box::pin(async move {
-            let path = object_rel_path(domain, digest);
-            read_bounded(&self.op, &path, MAX_CIPHERTEXT_BYTES).await
-        })
+    async fn refs(&self, case: Option<&CaseId>) -> Result<Vec<RefKey>, VaultError> {
+        let op = match &self.storage {
+            Storage::Local { vault, .. } => return vault.refs(case).await,
+            Storage::Operator(op) => op,
+        };
+        let prefix = match case {
+            Some(id) => format!("refs/{}/", id.as_str()),
+            None => "refs/".to_owned(),
+        };
+        let entries = match op.list_with(&prefix).recursive(true).await {
+            Ok(list) => list,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(map_opendal_err(&e, &prefix)),
+        };
+        Ok(entries
+            .into_iter()
+            .filter_map(|e| parse_ref_key_from_path(e.path()))
+            .collect())
     }
 
-    fn head_object<'a>(
-        &'a self,
-        domain: KeyDomain,
-        digest: &'a Blake3Digest,
-    ) -> BoxFuture<'a, Result<Option<u64>, VaultError>> {
-        Box::pin(async move {
-            let path = object_rel_path(domain, digest);
-            match self.op.stat(&path).await {
-                Ok(meta) => Ok(Some(meta.content_length())),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(map_opendal_err(&e, &path)),
-            }
-        })
-    }
-
-    fn put_ref<'a>(
-        &'a self,
-        case_id: &'a CaseId,
-        revision: RevisionNumber,
-        ciphertext: Bytes,
-    ) -> BoxFuture<'a, Result<(), VaultError>> {
-        Box::pin(async move {
-            self.write(&ref_rel_path(case_id, revision), ciphertext)
-                .await
-        })
-    }
-
-    fn put_proof<'a>(
-        &'a self,
-        case_id: &'a CaseId,
-        revision: RevisionNumber,
-        proof_json: Bytes,
-    ) -> BoxFuture<'a, Result<(), VaultError>> {
-        Box::pin(async move {
-            self.write(&proof_rel_path(case_id, revision), proof_json)
-                .await
+    async fn health(&self) -> Result<BackendHealth, VaultError> {
+        let status = match &self.storage {
+            Storage::Local { vault, .. } => return vault.health().await,
+            Storage::Operator(op) => op.exists(VAULT_META_PATH).await,
+        };
+        Ok(BackendHealth {
+            backend_id: self.backend_id.clone(),
+            scheme: self.scheme.to_owned(),
+            reachable: status.is_ok(),
+            detail: match status {
+                Ok(true) => "vault.meta.json present".to_owned(),
+                Ok(false) => "reachable (uninitialized)".to_owned(),
+                Err(e) => format!("unreachable: {}", e.kind()),
+            },
         })
     }
 }

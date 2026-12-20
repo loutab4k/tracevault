@@ -1,211 +1,197 @@
 mod paths;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bytes::Bytes;
 use clap::Args;
-use serde_json::json;
-use tv_index::{IndexError, IndexWriter, SqliteIndex};
-use tv_spec::{
-    ArtifactState, Blake3Digest, CaseId, CaseManifest, KeyDomain, SecondaryReplicationProof,
-    SpecError, TransitionGuards,
-};
+use tv_adapters::hash::sha256_digest;
+use tv_index::directory::{MissingDirectory, checked_directory};
+use tv_index::{IndexError, IndexWriter, IndexedRevisionRecord, SqliteIndex};
+use tv_spec::{ArtifactState, CaseId, HexDigest64, SpecError, TransitionGuards};
 use tv_vault::{
-    OpenDalVault, SanitizedVaultReader, VaultBackend, VaultMeta, domain_for_staged_path,
-    object_rel_path, ref_rel_path,
+    AgeSanitizedKeyRing, LocalFsVault, ReplicationReport, SanitizedKeyRing, VaultBackend,
+    VaultError, replicate_revision_opaque,
 };
 
-use self::paths::{check_entry, prepare_destination, separate_destination};
-use super::revision::{indexed_revision, verified_meta, verified_ref};
+use self::paths::{prepare_destination, separate_destination};
+use super::revision::{existing_index, indexed_revision};
 use super::{CommandResult, failure, invalid_argument, json_output, open_primary};
+use crate::backend::{Backend, http_backend};
 use crate::paths::VaultPaths;
 
-const META: &str = "vault.meta.json";
-
+/// Destination for a verified encrypted copy.
 #[derive(Debug, Args)]
-pub struct ReplicateArgs {
-    pub case_id: String,
-    #[arg(long)]
-    pub revision: Option<u32>,
+pub struct SecondaryArgs {
+    /// Copy ciphertext into a separate local vault.
+    #[arg(long, value_name = "PATH", conflicts_with = "secondary_url")]
+    pub secondary_dir: Option<PathBuf>,
+    /// Copy ciphertext to a separate tracevaultd endpoint.
+    #[arg(long, value_name = "URL")]
+    pub secondary_url: Option<String>,
+    /// Read the secondary token from this environment variable.
     #[arg(
         long,
-        help = "Separate filesystem vault for the verified ciphertext copy"
+        value_name = "VAR",
+        requires = "secondary_url",
+        conflicts_with = "secondary_token_file"
     )]
-    pub secondary_dir: PathBuf,
-    #[arg(long, default_value = "secondary")]
+    pub secondary_token_env: Option<String>,
+    /// Read the secondary token from a private file.
+    #[arg(long, value_name = "PATH", requires = "secondary_url")]
+    pub secondary_token_file: Option<PathBuf>,
+    /// Label the independent destination in the verification report.
+    #[arg(long, default_value = "secondary", value_name = "ID")]
     pub secondary_backend_id: String,
 }
 
-async fn ensure_secondary_meta(secondary: &OpenDalVault, primary: &VaultMeta) -> CommandResult<()> {
-    secondary
-        .put_vault_meta_if_absent(primary)
-        .await
-        .map_err(failure)?;
-    let meta = secondary.get_vault_meta().await.map_err(failure)?;
-    if &meta != primary {
-        return Err(failure(
-            "secondary vault.meta.json format or recipients do not match primary",
-        ));
-    }
-    Ok(())
+/// One verified revision and its independent destination.
+#[derive(Debug, Args)]
+pub struct ReplicateArgs {
+    /// Case whose encrypted files should be copied.
+    pub case_id: String,
+    /// Select a revision number (default: latest).
+    #[arg(long, value_name = "N")]
+    pub revision: Option<u32>,
+    #[command(flatten)]
+    pub secondary: SecondaryArgs,
 }
 
-struct Replication<'a> {
-    primary: &'a OpenDalVault,
-    primary_dir: &'a Path,
-    secondary: OpenDalVault,
-    secondary_dir: &'a Path,
-}
-
-impl Replication<'_> {
-    async fn copy_object(&self, domain: KeyDomain, digest: &Blake3Digest) -> CommandResult<bool> {
-        let path = object_rel_path(domain, digest);
-        check_entry(self.primary_dir, &path)?;
-        check_entry(self.secondary_dir, &path)?;
-        let bytes = self
-            .primary
-            .get_object(domain, digest)
-            .await
-            .map_err(failure)?;
-        if bytes.is_empty() {
-            return Err(failure("empty ciphertext in primary vault"));
-        }
-        let expected = blake3::hash(&bytes);
-        let size = self
-            .secondary
-            .head_object(domain, digest)
-            .await
-            .map_err(failure)?;
-        let matches = size == Some(bytes.len() as u64)
-            && self
-                .secondary
-                .get_object(domain, digest)
-                .await
-                .map_err(failure)?
-                == bytes;
-        if !matches {
-            self.secondary
-                .put_object(domain, digest, bytes)
-                .await
-                .map_err(failure)?;
-        }
-        let read_back = self
-            .secondary
-            .get_object(domain, digest)
-            .await
-            .map_err(failure)?;
-        if blake3::hash(&read_back) != expected {
-            return Err(failure("secondary object ciphertext mismatch"));
-        }
-        Ok(matches)
+impl SecondaryArgs {
+    pub(super) fn selected(&self) -> bool {
+        self.secondary_dir.is_some() || self.secondary_url.is_some()
     }
 
-    async fn copy_revision(
-        &self,
-        manifest: &CaseManifest,
-        encrypted_ref: Bytes,
-    ) -> CommandResult<(SecondaryReplicationProof, usize)> {
-        let mut deduplicated = 0;
-        let mut verified = 0;
-        for (rel, digest) in manifest.files_blake3() {
-            let domain = domain_for_staged_path(rel).map_err(failure)?;
-            deduplicated += usize::from(self.copy_object(domain, digest).await?);
-            verified += 1;
+    pub(super) fn validate(&self) -> CommandResult<()> {
+        let id = self.secondary_backend_id.trim();
+        if id.is_empty() || id == "primary" || id.chars().any(char::is_control) {
+            return Err(invalid_argument(
+                "--secondary-backend-id must be nonempty and distinct from primary",
+            ));
         }
-        let id = manifest.case_id();
-        let rev = manifest.revision();
-        check_entry(self.secondary_dir, &ref_rel_path(id, rev))?;
-        let expected = blake3::hash(&encrypted_ref);
-        self.secondary
-            .put_ref(id, rev, encrypted_ref)
-            .await
-            .map_err(failure)?;
-        let read_back = self.secondary.get_ref(id, rev).await.map_err(failure)?;
-        if blake3::hash(&read_back) != expected {
-            return Err(failure("secondary ref ciphertext mismatch"));
+        if !self.selected() {
+            return Err(invalid_argument(
+                "specify --secondary-dir or --secondary-url",
+            ));
         }
-        let proof = SecondaryReplicationProof::new(
-            id.clone(),
-            rev,
-            self.primary.backend_id(),
-            self.secondary.backend_id(),
-            verified,
-        )
-        .map_err(failure)?;
-        Ok((proof, deduplicated))
+        if self.secondary_url.is_some()
+            && self.secondary_token_env.is_none()
+            && self.secondary_token_file.is_none()
+        {
+            return Err(invalid_argument(
+                "--secondary-url requires --secondary-token-env or --secondary-token-file",
+            ));
+        }
+        Ok(())
+    }
+
+    fn open(&self, primary: &Backend) -> CommandResult<Backend> {
+        let id = self.secondary_backend_id.trim();
+        if let Some(url) = &self.secondary_url {
+            return http_backend(
+                url,
+                self.secondary_token_env.as_deref(),
+                self.secondary_token_file.as_deref(),
+                id,
+            );
+        }
+        let path = self
+            .secondary_dir
+            .as_deref()
+            .ok_or_else(|| invalid_argument("missing secondary directory"))?;
+        let dest = if let Some(source) = primary.local_root() {
+            separate_destination(source, path)?
+        } else {
+            checked_directory(path, MissingDirectory::Allow).map_err(invalid_argument)?
+        };
+        let vault =
+            LocalFsVault::open_or_create(prepare_destination(&dest)?).map_err(replication_error)?;
+        Ok(Backend::new(vault.with_backend_id(id)))
     }
 }
 
-fn report(proof: &SecondaryReplicationProof, deduplicated: usize, as_json: bool) -> CommandResult {
-    let copied = proof.verified_objects() - deduplicated;
-    if as_json {
-        return json_output(&json!({
-            "case_id": proof.case_id(),
-            "revision": proof.revision(),
-            "primary_backend_id": proof.primary_backend_id(),
-            "secondary_backend_id": proof.secondary_backend_id(),
-            "replicated_objects": copied,
-            "deduplicated_objects": deduplicated,
-            "verified_objects": proof.verified_objects(),
-            "state": ArtifactState::ReplicatedSecondary.as_str(),
-        }));
-    }
-    Ok(format!(
-        "Replicated {} rev-{} to {} ({copied} copied, {deduplicated} deduplicated, {} verified)",
-        proof.case_id(),
-        proof.revision().get(),
-        proof.secondary_backend_id(),
-        proof.verified_objects()
-    ))
+// Pin the exact manifest that the opaque copier consumes to the verified SQLite row.
+struct ManifestKey<'a> {
+    keys: &'a AgeSanitizedKeyRing,
+    digest: &'a HexDigest64,
 }
 
-pub(super) async fn run(paths: &VaultPaths, args: &ReplicateArgs, as_json: bool) -> CommandResult {
-    let secondary_id = args.secondary_backend_id.trim();
-    if secondary_id.is_empty() || secondary_id == "primary" {
-        return Err(invalid_argument(
-            "--secondary-backend-id must be nonempty and distinct from primary",
-        ));
+impl SanitizedKeyRing for ManifestKey<'_> {
+    fn recipient_string(&self) -> String {
+        self.keys.recipient_string()
     }
-    let id = CaseId::parse(&args.case_id).map_err(invalid_argument)?;
-    let dest = separate_destination(&paths.vault_dir, &args.secondary_dir)?;
-    let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
-    let record = indexed_revision(&index, &id, args.revision)?;
-    let state = index
-        .get_revision_state(&id, record.revision)
-        .map_err(failure)?
-        .ok_or_else(|| failure("revision missing in index"))?;
+    fn encrypt_sanitized(&self, _: &[u8]) -> Result<Bytes, VaultError> {
+        Err(VaultError::KeyDomainViolation("replication is read-only"))
+    }
+    fn decrypt_sanitized(&self, ciphertext: &[u8]) -> Result<Bytes, VaultError> {
+        let bytes = self.keys.decrypt_sanitized(ciphertext)?;
+        if sha256_digest(&bytes)? != *self.digest {
+            return Err(VaultError::Backend(
+                "vault ref manifest sha256 mismatch".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+fn replication_error(error: VaultError) -> (u8, String) {
+    match &error {
+        VaultError::Conflict(reason) if reason == "secondary vault metadata differs" => {
+            failure("secondary vault format or recipients do not match primary")
+        }
+        VaultError::Conflict(reason)
+            if reason == "replication endpoints coincide"
+                || reason == "vault directories overlap" =>
+        {
+            invalid_argument(error)
+        }
+        VaultError::Backend(reason)
+            if reason.contains("symlink") || reason.contains("hard-linked") =>
+        {
+            invalid_argument(error)
+        }
+        _ => failure(error),
+    }
+}
+
+pub(super) async fn replicate(
+    paths: &VaultPaths,
+    index: &SqliteIndex,
+    record: &IndexedRevisionRecord,
+    args: &SecondaryArgs,
+) -> CommandResult<ReplicationReport> {
     if !matches!(
-        state,
+        record.state,
         ArtifactState::RestoredVerified | ArtifactState::ReplicatedSecondary
     ) {
         return Err(failure(format!(
             "refusing replication from revision state {}",
-            state.as_str()
+            record.state.as_str()
         )));
     }
     let (primary, keys) = open_primary(paths)?;
-    check_entry(&paths.vault_dir, META)?;
-    let meta = verified_meta(&primary, &keys).await?;
-    check_entry(&paths.vault_dir, &ref_rel_path(&id, record.revision))?;
-    let (manifest, encrypted_ref) = verified_ref(&primary, &keys, &record).await?;
-
-    let secondary = OpenDalVault::fs(secondary_id, prepare_destination(&dest)?).map_err(failure)?;
-    check_entry(&dest, META)?;
-    ensure_secondary_meta(&secondary, &meta).await?;
-    let replication = Replication {
-        primary: &primary,
-        primary_dir: &paths.vault_dir,
-        secondary,
-        secondary_dir: &dest,
+    let secondary = args.open(&primary)?;
+    let key = ManifestKey {
+        keys: &keys,
+        digest: &record.manifest_sha256,
     };
-    let (proof, deduplicated) = replication.copy_revision(&manifest, encrypted_ref).await?;
-    if state == ArtifactState::RestoredVerified {
+    let outcome = replicate_revision_opaque(
+        &primary,
+        &secondary,
+        &key,
+        &record.case_id,
+        record.revision,
+        &args.secondary_backend_id,
+    )
+    .await
+    .map_err(replication_error)?;
+    let proof = outcome.proof;
+    if record.state == ArtifactState::RestoredVerified {
         match index.transition_revision_state(
             proof.case_id(),
             proof.revision(),
             ArtifactState::ReplicatedSecondary,
             TransitionGuards {
-                link_confidence: manifest.link_confidence(),
+                link_confidence: record.link_confidence,
                 restore_verified: true,
                 replicated_secondary: true,
                 native_delete_supported: false,
@@ -219,5 +205,27 @@ pub(super) async fn run(paths: &VaultPaths, args: &ReplicateArgs, as_json: bool)
             Err(error) => return Err(failure(error)),
         }
     }
-    report(&proof, deduplicated, as_json)
+    Ok(outcome.report)
+}
+
+pub(super) async fn run(paths: &VaultPaths, args: &ReplicateArgs, as_json: bool) -> CommandResult {
+    args.secondary.validate()?;
+    let id = CaseId::parse(&args.case_id).map_err(invalid_argument)?;
+    let index = existing_index(paths)?;
+    let record = indexed_revision(&index, &id, args.revision)?;
+    let report = replicate(paths, &index, &record, &args.secondary).await?;
+    if as_json {
+        let mut output = serde_json::to_value(&report).map_err(failure)?;
+        output["state"] = ArtifactState::ReplicatedSecondary.as_str().into();
+        return json_output(&output);
+    }
+    Ok(format!(
+        "Replicated {} rev-{} to {} ({} copied, {} deduplicated, {} verified)",
+        report.case_id,
+        report.revision,
+        report.secondary_backend_id,
+        report.replicated_objects,
+        report.deduplicated_objects,
+        report.verified_objects
+    ))
 }

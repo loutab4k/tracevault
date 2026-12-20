@@ -1,0 +1,6 @@
+---
+source: crates/tv-export/tests/export_suite.rs
+expression: snapshot
+---
+{"case_id":"case-open","revision":1,"data_rights":"own_open","repo_id":"case-open","outcome":"success","messages":[{"role":"user","content":"case-open"},{"role":"assistant","content":"case-open","reasoning":"trace case-open"}]}
+{"case_id":"case-private","revision":1,"data_rights":"own_private","repo_id":"case-private","outcome":"failure","messages":[{"role":"user","content":"case-private"},{"role":"assistant","content":"case-private","reasoning":"trace case-private"}]}

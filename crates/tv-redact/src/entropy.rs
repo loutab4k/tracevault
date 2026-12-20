@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use regex::Regex;
+
+use crate::replacement::replace_all_counted;
 
 const UNIX_SEGMENT_MAX_LEN: usize = 28;
 const UNIX_SEGMENT_HIGH_ENTROPY: f64 = 4.3;
@@ -47,7 +50,43 @@ pub fn char_class_count(token: &str) -> u8 {
 }
 
 fn is_hex_only(token: &str) -> bool {
-    !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit())
+    (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_hex_64(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn digest_context(prefix: &str) -> bool {
+    let start = prefix.ceil_char_boundary(prefix.len().saturating_sub(96));
+    let context = prefix[start..].trim_end_matches(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, ':' | '=' | '\\' | '"' | '\'' | '(' | '[')
+    });
+    let name = context
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .next()
+        .unwrap_or_default();
+    let field = name.rsplit('_').next().unwrap_or_default();
+    name.eq_ignore_ascii_case("blob_ref")
+        || [
+            "sha256", "sha-256", "blake3", "digest", "blob", "commit", "revision", "checksum",
+            "tree", "parent",
+        ]
+        .iter()
+        .any(|label| field.eq_ignore_ascii_case(label))
+        || context.ends_with("git rev-parse HEAD")
+}
+
+fn stored_digest(token: &str) -> bool {
+    token.rsplit_once('/').is_some_and(|(path, file)| {
+        is_hex_64(file)
+            && ["blobs", "objects/raw", "objects/sanitized"]
+                .iter()
+                .any(|root| {
+                    path.strip_suffix(root)
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+                })
+    })
 }
 
 fn is_unix_segment_char(b: u8) -> bool {
@@ -75,63 +114,61 @@ pub fn is_safe_filesystem_path(token: &str) -> bool {
     if !token.starts_with('/') {
         return false;
     }
-    let parts: Vec<&str> = token.split('/').filter(|p| !p.is_empty()).collect();
-    parts.len() >= 2 && parts.into_iter().all(is_safe_path_segment)
+    let mut parts = token.split('/').filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    is_safe_path_segment(first) && is_safe_path_segment(second) && parts.all(is_safe_path_segment)
 }
 
 #[must_use]
 pub fn is_placeholder(val: &str) -> bool {
-    val.strip_prefix("[REDACTED:")
-        .and_then(|rest| rest.strip_suffix(']'))
-        .is_some_and(|inner| {
-            !inner.is_empty()
-                && inner
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        })
+    placeholder_len(val) == Some(val.len())
+}
+
+pub(crate) fn placeholder_len(value: &str) -> Option<usize> {
+    let rest = value.strip_prefix("[REDACTED:")?;
+    let end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        .count();
+    (end > 0 && rest.as_bytes().get(end) == Some(&b']')).then_some("[REDACTED:".len() + end + 1)
 }
 
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-')
 }
 
-pub fn redact_high_entropy(
-    text: &str,
+pub fn redact_high_entropy<'a>(
+    text: &'a str,
     token_re: &Regex,
     counts: &mut BTreeMap<String, usize>,
-) -> String {
+) -> Cow<'a, str> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let mut hits = 0usize;
-
-    for m in token_re.find_iter(text) {
+    let matches = token_re.find_iter(text).filter_map(|m| {
         let start = m.start();
         let end = m.end();
-        if start < cursor {
-            continue;
-        }
-        let left_ok = start == 0 || !is_token_char(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_token_char(bytes[end]);
-        if !left_ok || !right_ok {
-            continue;
+        if (start > 0 && is_token_char(bytes[start - 1]))
+            || (end < bytes.len() && is_token_char(bytes[end]))
+        {
+            return None;
         }
         let tok = m.as_str();
-        if is_placeholder(tok) || is_hex_only(tok) || is_safe_filesystem_path(tok) {
-            continue;
+        if is_hex_64(tok) {
+            return (!digest_context(&text[..start])).then(|| m.range());
         }
-        if char_class_count(tok) >= 3 && shannon_entropy(tok) >= HIGH_ENTROPY_THRESHOLD {
-            out.push_str(&text[cursor..start]);
-            out.push_str("[REDACTED:HIGH_ENTROPY]");
-            cursor = end;
-            hits += 1;
+        if is_placeholder(tok)
+            || is_hex_only(tok)
+            || stored_digest(tok)
+            || is_safe_filesystem_path(tok)
+        {
+            return None;
         }
-    }
-
-    if hits == 0 {
-        return text.to_owned();
-    }
-    out.push_str(&text[cursor..]);
-    *counts.entry("HIGH_ENTROPY".to_owned()).or_insert(0) += hits;
-    out
+        (char_class_count(tok) >= 3 && shannon_entropy(tok) >= HIGH_ENTROPY_THRESHOLD)
+            .then(|| m.range())
+    });
+    replace_all_counted(text, matches, "HIGH_ENTROPY", counts)
 }

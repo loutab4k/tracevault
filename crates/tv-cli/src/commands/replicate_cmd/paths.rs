@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use tv_index::directory::{MissingDirectory, checked_directory};
@@ -25,28 +24,6 @@ pub(super) fn prepare_destination(dest: &Path) -> CommandResult<PathBuf> {
         return Err(invalid_argument("secondary vault directory changed"));
     }
     Ok(dir)
-}
-
-pub(super) fn check_entry(root: &Path, relative: &str) -> CommandResult<()> {
-    let mut path = root.to_path_buf();
-    let mut parts = Path::new(relative).iter().peekable();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        let meta = match path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(failure(e)),
-        };
-        let leaf = parts.peek().is_none();
-        if (leaf && !meta.is_file()) || (!leaf && !meta.is_dir()) {
-            return Err(invalid_argument("refusing symlink or invalid vault entry"));
-        }
-        #[cfg(unix)]
-        if leaf && std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
-            return Err(invalid_argument("refusing hard-linked vault entry"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]

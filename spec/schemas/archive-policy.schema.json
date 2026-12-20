@@ -8,16 +8,27 @@
       "default": "0.2"
     },
     "data_rights": {
-      "$ref": "#/$defs/DataRights",
-      "default": "own_private"
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DataRights"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "default_sensitivity": {
-      "$ref": "#/$defs/Sensitivity",
-      "default": "normal"
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Sensitivity"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "allow_export": {
-      "type": "boolean",
-      "default": false
+      "type": "boolean"
     },
     "redact_extra_patterns": {
       "type": "array",

@@ -1,0 +1,364 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use chrono::{SecondsFormat, Utc};
+use clap::Args;
+use serde_json::json;
+use tv_adapters::hash::sha256_digest;
+use tv_adapters::{
+    AdapterError, ClaudeAdapter, CodexAdapter, OpenCodeAdapter, PluginAdapter, SourceAdapter,
+    StageOptions, T3Adapter, find_heuristic_codex_match, link_sessions, stage_case,
+};
+use tv_index::{
+    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter, SecureCache,
+    SqliteIndex,
+};
+use tv_spec::{ArchivePolicy, LinkConfidence, RevisionNumber};
+
+use super::{
+    CliDataRights, CliSensitivity, CommandResult, SourcePaths, classification_label, failure,
+    invalid_argument, staging,
+};
+use crate::paths::{VaultPaths, initialize, load_repo_policy};
+use tv_index::directory::{MissingDirectory, checked_directory};
+
+#[cfg(test)]
+mod tests;
+
+/// One native session and any optional classification overrides.
+#[derive(Debug, Args)]
+pub struct CollectArgs {
+    /// Collect a T3 thread and any linked Codex sessions.
+    #[arg(long)]
+    pub t3_thread: Option<String>,
+    /// Collect a Codex thread by native ID.
+    #[arg(long)]
+    pub codex_thread: Option<String>,
+    /// Collect a Claude Code session by native ID.
+    #[arg(long)]
+    pub claude_session: Option<String>,
+    /// Collect a session from opencode.db by native ID.
+    #[arg(long)]
+    pub opencode_session: Option<String>,
+    /// Run this adapter executable for plugin collection.
+    #[arg(long)]
+    pub plugin_bin: Option<PathBuf>,
+    /// Identify the plugin source in this archive.
+    #[arg(long)]
+    pub plugin_name: Option<String>,
+    /// Load this native session through the selected plugin.
+    #[arg(long)]
+    pub plugin_session: Option<String>,
+    #[command(flatten)]
+    pub inputs: SourcePaths,
+    /// Set a rights floor. Existing restrictions still apply.
+    #[arg(long, value_enum)]
+    pub data_rights: Option<CliDataRights>,
+    /// Raise sensitivity without relaxing prior restrictions.
+    #[arg(long, value_enum)]
+    pub sensitivity: Option<CliSensitivity>,
+    /// Try matching a Codex session when a T3 link is missing.
+    #[arg(long)]
+    pub heuristic_link: bool,
+}
+
+fn count_selected_sources(args: &CollectArgs) -> usize {
+    let plugin_any =
+        args.plugin_bin.is_some() || args.plugin_name.is_some() || args.plugin_session.is_some();
+    usize::from(args.t3_thread.is_some())
+        + usize::from(args.codex_thread.is_some())
+        + usize::from(args.claude_session.is_some())
+        + usize::from(args.opencode_session.is_some())
+        + usize::from(plugin_any)
+}
+
+fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, String> {
+    let source_count = count_selected_sources(args);
+    if source_count == 0 {
+        return Err(
+            "specify one source: --t3-thread, --codex-thread, --claude-session, --opencode-session, or --plugin-*"
+                .to_owned(),
+        );
+    }
+    if source_count > 1 {
+        return Err(
+            "specify only one source flag at a time (--t3-thread, --codex-thread, --claude-session, --opencode-session, or --plugin-*)"
+                .to_owned(),
+        );
+    }
+
+    let inputs = &args.inputs;
+    let (source, id): (Box<dyn SourceAdapter>, &str) = if let Some(id) = &args.t3_thread {
+        (Box::new(T3Adapter::new(inputs.t3_db())), id)
+    } else if let Some(id) = &args.codex_thread {
+        (Box::new(CodexAdapter::new(inputs.codex_dir())), id)
+    } else if let Some(id) = &args.claude_session {
+        (Box::new(ClaudeAdapter::new(inputs.claude_dir())), id)
+    } else if let Some(id) = &args.opencode_session {
+        (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id)
+    } else if let (Some(bin), Some(name), Some(id)) =
+        (&args.plugin_bin, &args.plugin_name, &args.plugin_session)
+    {
+        if super::discover_cmd::reserved(name) {
+            return Err("plugin name is reserved for a built-in adapter".into());
+        }
+        (
+            Box::new(
+                PluginAdapter::new(name, bin.clone()).map_err(|_| "invalid adapter plugin name")?,
+            ),
+            id,
+        )
+    } else {
+        return Err(
+            "plugin collection requires --plugin-bin, --plugin-name, and --plugin-session"
+                .to_owned(),
+        );
+    };
+    load_linked_case(source.as_ref(), id, inputs, args.heuristic_link)
+}
+
+pub(super) fn load_linked_case(
+    source: &dyn SourceAdapter,
+    id: &str,
+    inputs: &SourcePaths,
+    heuristic_link: bool,
+) -> Result<tv_adapters::LinkedCase, String> {
+    let session = source
+        .load_session(id)
+        .map_err(super::discover_cmd::adapter_error)?;
+    if session.source != "t3" {
+        return link_sessions(session, Vec::new(), LinkConfidence::Exact)
+            .map_err(|e| e.to_string());
+    }
+    let codex = CodexAdapter::new(inputs.codex_dir());
+    let mut linked_sessions = Vec::new();
+    let mut confidence = LinkConfidence::Exact;
+    for (src, cid) in &session.linked_native_ids {
+        if src == "codex" {
+            match codex.load_session(cid) {
+                Ok(cs) => linked_sessions.push(cs),
+                Err(AdapterError::NotFound(_)) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to load linked codex session: {}",
+                        super::discover_cmd::adapter_error(e)
+                    ));
+                }
+            }
+        }
+    }
+    if linked_sessions.is_empty()
+        && heuristic_link
+        && let Ok(summaries) = codex.list_summaries()
+        && let Some(matched_id) = find_heuristic_codex_match(&session, &summaries)
+        && let Ok(cs) = codex.load_session(&matched_id)
+    {
+        linked_sessions.push(cs);
+        confidence = LinkConfidence::Heuristic;
+    }
+    link_sessions(session, linked_sessions, confidence).map_err(|e| e.to_string())
+}
+
+fn merge_repo_policies(policies: &[ArchivePolicy]) -> Result<Option<ArchivePolicy>, String> {
+    if policies.is_empty() {
+        return Ok(None);
+    }
+    let rights = policies
+        .iter()
+        .filter_map(ArchivePolicy::explicit_data_rights)
+        .max();
+    let sensitivity = policies
+        .iter()
+        .filter_map(ArchivePolicy::explicit_sensitivity)
+        .max();
+    let allow = policies
+        .iter()
+        .filter_map(ArchivePolicy::explicit_allow_export)
+        .min();
+    let extra: BTreeSet<_> = policies
+        .iter()
+        .flat_map(ArchivePolicy::redact_extra_patterns)
+        .collect();
+    let exclude: BTreeSet<_> = policies
+        .iter()
+        .flat_map(ArchivePolicy::exclude_paths)
+        .collect();
+    let mut merged = json!({
+        "schema_version":tv_spec::POLICY_SCHEMA_VERSION,
+        "data_rights":rights,
+        "default_sensitivity":sensitivity,
+        "redact_extra_patterns":extra,
+        "exclude_paths":exclude,
+    });
+    let restricted = rights == Some(tv_spec::DataRights::ClientNda)
+        || sensitivity == Some(tv_spec::Sensitivity::Secret);
+    if let Some(grant) = allow.filter(|grant| !*grant || !restricted) {
+        merged["allow_export"] = json!(grant);
+    }
+    serde_json::from_value(merged)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn load_effective_repo_policy(
+    linked: &tv_adapters::LinkedCase,
+) -> Result<Option<ArchivePolicy>, String> {
+    let mut seen_cwds = BTreeSet::new();
+    let mut found = Vec::new();
+    for sess in &linked.sessions {
+        if let Some(cwd) = sess.cwd.as_deref().filter(|p| !p.as_os_str().is_empty())
+            && seen_cwds.insert(cwd.to_path_buf())
+            && let Some(policy) = load_repo_policy(Some(cwd))?
+        {
+            found.push(policy);
+        }
+    }
+    merge_repo_policies(&found)
+}
+
+pub(super) async fn cmd_collect(
+    paths: &VaultPaths,
+    args: &CollectArgs,
+    as_json: bool,
+) -> Result<String, (u8, String)> {
+    let linked = resolve_linked_case(args).map_err(invalid_argument)?;
+    initialize(paths).await?;
+    let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
+    let (staged, effective) =
+        collect_linked(paths, &index, &linked, args.data_rights, args.sensitivity)?;
+    format_collect_output(&staged, effective, as_json)
+}
+
+pub(super) fn collect_linked(
+    paths: &VaultPaths,
+    index: &SqliteIndex,
+    linked: &tv_adapters::LinkedCase,
+    rights: Option<CliDataRights>,
+    sensitivity: Option<CliSensitivity>,
+) -> CommandResult<(tv_adapters::StagedCase, tv_spec::Classification)> {
+    let user_policy = paths.load_policy().map_err(|e| (2, e))?;
+    let repo_policy = load_effective_repo_policy(linked).map_err(|e| (2, e))?;
+    let redactor = super::redactor(user_policy.as_ref(), repo_policy.as_ref())?;
+    let existing = index
+        .get_case(&linked.case_id)
+        .map_err(|e| (1, e.to_string()))?;
+    let next_rev_u32 = existing
+        .as_ref()
+        .map_or(1, |c| c.latest_revision.get().saturating_add(1));
+    let revision = RevisionNumber::new(next_rev_u32).map_err(|e| (1, e.to_string()))?;
+
+    let staged = stage_case(
+        linked,
+        &redactor,
+        None,
+        &StageOptions {
+            staging_root: &paths.staging_dir,
+            revision,
+            repo_policy: repo_policy.as_ref(),
+            user_policy: user_policy.as_ref(),
+            cli_data_rights: rights.map(Into::into),
+            cli_sensitivity: sensitivity.map(Into::into),
+            existing_classification: existing.as_ref().map(|c| c.classification),
+            existing_allow_export: existing.as_ref().map(|c| c.allow_export),
+            home_rules_sha: None,
+            dotfiles_sha: None,
+            refuse_existing_stage_dir: true,
+        },
+    )
+    .map_err(|e| (1, e.to_string()))?;
+
+    let effective = record_staged(index, linked, &staged).map_err(|original| {
+        if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
+            failure(format!(
+                "{}; staging rollback failed: {cleanup}",
+                original.1
+            ))
+        } else {
+            original
+        }
+    })?;
+    if effective.is_vault_only() {
+        let cache =
+            SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES).map_err(failure)?;
+        cache.purge_case(&linked.case_id).map_err(failure)?;
+    }
+    Ok((staged, effective))
+}
+
+fn record_staged(
+    index: &SqliteIndex,
+    linked: &tv_adapters::LinkedCase,
+    staged: &tv_adapters::StagedCase,
+) -> CommandResult<tv_spec::Classification> {
+    let dir = checked_directory(&staged.stage_dir, MissingDirectory::Reject).map_err(failure)?;
+    let manifest_bytes = staging::read_file(
+        &dir,
+        &tv_spec::SafeRelPath::parse("manifest.json").map_err(failure)?,
+    )?;
+    let manifest_sha256 = sha256_digest(&manifest_bytes).map_err(|e| (1, e.to_string()))?;
+    let excerpt = staged
+        .events
+        .iter()
+        .take(12)
+        .map(|e| e.content.chars().take(240).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let primary = linked
+        .sessions
+        .first()
+        .ok_or_else(|| failure("linked case has no primary session"))?;
+    let created_at = if primary.created_at.is_empty() {
+        now.clone()
+    } else {
+        primary.created_at.clone()
+    };
+    let updated_at = if primary.updated_at.is_empty() {
+        now
+    } else {
+        primary.updated_at.clone()
+    };
+
+    index
+        .record_distilled_revision(&DistilledRevisionWrite {
+            manifest: staged.manifest.clone(),
+            manifest_sha256,
+            card: staged.card.clone(),
+            sanitized_excerpt: excerpt,
+            created_at,
+            updated_at,
+        })
+        .map_err(failure)
+}
+
+fn format_collect_output(
+    staged: &tv_adapters::StagedCase,
+    effective: tv_spec::Classification,
+    as_json: bool,
+) -> CommandResult {
+    if as_json {
+        let payload = json!({
+            "case_id": staged.manifest.case_id().as_str(),
+            "revision": staged.manifest.revision().get(),
+            "stage_dir": staged.stage_dir.display().to_string(),
+            "data_rights": effective.data_rights(),
+            "sensitivity": effective.sensitivity(),
+            "link_confidence": staged.manifest.link_confidence(),
+            "artifacts": staged.manifest.artifacts().len(),
+            "events": staged.events.len(),
+            "blobs": staged.blobs.len(),
+            "redaction_counts": staged.redaction_counts,
+        });
+        super::json_output(&payload)
+    } else {
+        Ok(format!(
+            "Collected {} rev-{} ({}, {} artifacts, {} events, {} blobs)",
+            staged.manifest.case_id().as_str(),
+            staged.manifest.revision().get(),
+            classification_label(effective),
+            staged.manifest.artifacts().len(),
+            staged.events.len(),
+            staged.blobs.len(),
+        ))
+    }
+}

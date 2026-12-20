@@ -1,16 +1,28 @@
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
 use std::num::NonZeroU64;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use tv_redact::Redactor;
 use tv_spec::{
     ArchivePolicy, CaseCard, CaseManifest, CaseManifestInit, CaseSignals, Classification,
     DataRights, EventSpan, EventType, HexDigest64, ManifestArtifactEntry, OTF_SCHEMA_VERSION,
     ProjectMetadata, ProvenanceMetadata, RevisionNumber, SafeRelPath, Sensitivity,
 };
+
+mod encode;
+mod exclusions;
+mod publish;
+
+use encode::{FileBuffer, check_size, pretty_json};
+use exclusions::{ExcludedPaths, is_tool_event};
+
+pub fn validate_exclude_patterns(patterns: &[String]) -> Result<(), AdapterError> {
+    exclusions::validate_exclude_patterns(patterns)
+}
+
+use publish::write_staged_files_atomically;
 
 use crate::blobs::{BLOB_THRESHOLD_BYTES, PREVIEW_EDGE_CHARS, offload_event_content};
 use crate::distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
@@ -27,9 +39,50 @@ pub struct StageOptions<'a> {
     pub cli_data_rights: Option<DataRights>,
     pub cli_sensitivity: Option<Sensitivity>,
     pub existing_classification: Option<Classification>,
+    pub existing_allow_export: Option<bool>,
     pub home_rules_sha: Option<String>,
     pub dotfiles_sha: Option<String>,
     pub refuse_existing_stage_dir: bool,
+}
+
+impl<'a> StageOptions<'a> {
+    #[must_use]
+    pub const fn new(staging_root: &'a Path, revision: RevisionNumber) -> Self {
+        Self {
+            staging_root,
+            revision,
+            repo_policy: None,
+            user_policy: None,
+            cli_data_rights: None,
+            cli_sensitivity: None,
+            existing_classification: None,
+            existing_allow_export: None,
+            home_rules_sha: None,
+            dotfiles_sha: None,
+            refuse_existing_stage_dir: true,
+        }
+    }
+
+    fn resolve_policy(&self, secret: bool) -> (Classification, bool) {
+        let resolved = Classification::resolve_layers(
+            self.cli_data_rights,
+            self.cli_sensitivity,
+            self.repo_policy,
+            self.user_policy,
+            self.existing_classification,
+        );
+        let classification = if secret {
+            Classification::new(resolved.data_rights(), Sensitivity::Secret)
+        } else {
+            resolved
+        };
+        let repo_export = self
+            .repo_policy
+            .and_then(ArchivePolicy::explicit_allow_export);
+        let no_veto = repo_export != Some(false) && self.existing_allow_export != Some(false);
+        let allow_export = classification.effective_allow_export(no_veto);
+        (classification, allow_export)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,226 +96,174 @@ pub struct StagedCase {
     pub files_content: BTreeMap<SafeRelPath, Bytes>,
 }
 
-fn ensure_dir_0700_stepwise(base: &Path, rel: &Path) -> Result<PathBuf, AdapterError> {
-    let mut cur = base.to_path_buf();
-    if let Ok(meta) = fs::symlink_metadata(&cur) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(AdapterError::SourceIo(format!(
-                "staging base is not a non-symlink directory: {}",
-                cur.display()
-            )));
-        }
-    } else {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&cur)
-            .map_err(|e| AdapterError::SourceIo(format!("create staging root failed: {e}")))?;
-    }
-
-    for comp in rel.components() {
-        let Component::Normal(part) = comp else {
-            return Err(AdapterError::SourceIo(
-                "invalid non-normal component in staging path".to_owned(),
-            ));
-        };
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(AdapterError::SourceIo(format!(
-                    "refusing symlink in staging path: {}",
-                    cur.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(&cur).map_err(|err| {
-                    AdapterError::SourceIo(format!("create staging dir failed: {err}"))
-                })?;
-            }
-            Err(e) => {
-                return Err(AdapterError::SourceIo(format!(
-                    "stat staging dir failed: {e}"
-                )));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
-                .map_err(|e| AdapterError::SourceIo(format!("chmod dir 0700 failed: {e}")))?;
-        }
-    }
-    Ok(cur)
+struct Redactions<'a> {
+    redactor: &'a dyn Redactor,
+    counts: BTreeMap<String, usize>,
+    secret: bool,
 }
 
-fn write_file_0600_synced(path: &Path, bytes: &[u8]) -> Result<(), AdapterError> {
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+impl Redactions<'_> {
+    fn text(&mut self, value: &str) -> String {
+        let redacted = self.redactor.redact(value);
+        for (kind, count) in redacted.counts {
+            *self.counts.entry(kind).or_default() += count;
+        }
+        self.secret |= redacted.escalated_secret;
+        redacted.text
     }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| AdapterError::SourceIo(format!("create staged file failed: {e}")))?;
-    f.write_all(bytes)
-        .map_err(|e| AdapterError::SourceIo(format!("write staged file failed: {e}")))?;
-    f.sync_all()
-        .map_err(|e| AdapterError::SourceIo(format!("sync staged file failed: {e}")))
-}
 
-fn merge_counts(target: &mut BTreeMap<String, usize>, delta: &BTreeMap<String, usize>) {
-    for (k, &v) in delta {
-        *target.entry(k.clone()).or_insert(0) += v;
+    fn excluded(&mut self) -> String {
+        self.secret = true;
+        *self.counts.entry("EXCLUDED_PATH".to_owned()).or_default() += 1;
+        "[REDACTED:EXCLUDED_PATH]".to_owned()
     }
 }
 
-fn collect_ordered_events(sessions: &[SourceSession]) -> Vec<(usize, &RawAdapterEvent)> {
-    let mut flat: Vec<(usize, &RawAdapterEvent)> = Vec::new();
+struct OrderedEvent<'a> {
+    raw: &'a RawAdapterEvent,
+    nanos: Option<i64>,
+    excluded: bool,
+}
+
+fn collect_ordered_events<'a>(
+    sessions: &'a [SourceSession],
+    exclusions: &ExcludedPaths,
+) -> Vec<OrderedEvent<'a>> {
+    let mut flat = Vec::new();
     for session in sessions {
-        for (idx, ev) in session.events.iter().enumerate() {
-            flat.push((idx, ev));
+        let excluded = exclusions.event_ids(session);
+        let start = flat.len();
+        let mut last_seen = None;
+        for raw in &session.events {
+            let at = DateTime::parse_from_rfc3339(&raw.ts)
+                .ok()
+                .and_then(|dt| dt.with_timezone(&Utc).timestamp_nanos_opt());
+            let first_dated = last_seen.is_none() && at.is_some();
+            last_seen = at.or(last_seen);
+            flat.push(OrderedEvent {
+                raw,
+                nanos: last_seen,
+                excluded: !excluded.is_empty()
+                    && is_tool_event(raw)
+                    && (excluded.contains(raw.span_id.as_str())
+                        || raw
+                            .parent_span_id
+                            .as_deref()
+                            .is_some_and(|id| excluded.contains(id))),
+            });
+            if first_dated && flat.len() > start + 1 {
+                let group = &mut flat[start..];
+                group.rotate_right(1);
+                for leading in &mut group[1..] {
+                    leading.nanos = at;
+                }
+            }
         }
     }
-    flat.sort_by(|(idx_a, a), (idx_b, b)| {
-        a.ts.cmp(&b.ts)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| idx_a.cmp(idx_b))
-    });
+    flat.sort_by_key(|event| (event.nanos.is_none(), event.nanos));
     flat
 }
 
 struct RedactedEvents {
+    jsonl: Bytes,
     events: Vec<EventSpan>,
     blobs: BTreeMap<HexDigest64, Bytes>,
-    counts: BTreeMap<String, usize>,
-    escalated_secret: bool,
 }
 
 fn redact_and_offload_events(
     linked: &LinkedCase,
-    redactor: &dyn Redactor,
+    redactions: &mut Redactions<'_>,
+    exclusions: &ExcludedPaths,
 ) -> Result<RedactedEvents, AdapterError> {
-    let ordered = collect_ordered_events(&linked.sessions);
+    let ordered = collect_ordered_events(&linked.sessions, exclusions);
     let mut events = Vec::with_capacity(ordered.len());
+    let mut jsonl = FileBuffer::new();
     let mut blobs = BTreeMap::new();
-    let mut counts = BTreeMap::new();
-    let mut escalated_secret = false;
 
-    for (idx, (_, raw_ev)) in ordered.into_iter().enumerate() {
-        let red = redactor.redact(&raw_ev.raw_content);
-        merge_counts(&mut counts, &red.counts);
-        escalated_secret |= red.escalated_secret;
-
-        let redacted_reasoning = raw_ev.reasoning.as_ref().map(|r| {
-            let rr = redactor.redact(r);
-            merge_counts(&mut counts, &rr.counts);
-            escalated_secret |= rr.escalated_secret;
-            rr.text
-        });
-
+    for (idx, event) in ordered.into_iter().enumerate() {
+        let raw = event.raw;
+        let (content, reasoning) = if event.excluded {
+            (redactions.excluded(), None)
+        } else {
+            (
+                redactions.text(&raw.raw_content),
+                raw.reasoning.as_deref().map(|r| redactions.text(r)),
+            )
+        };
+        check_size("redacted event content", content.len())?;
         let seq =
             NonZeroU64::new(u64::try_from(idx + 1).unwrap_or(u64::MAX)).unwrap_or(NonZeroU64::MIN);
         let span = EventSpan {
             case_id: linked.case_id.clone(),
             seq,
-            span_id: raw_ev.span_id.clone(),
-            parent_span_id: raw_ev.parent_span_id.clone(),
-            ts: raw_ev.ts.clone(),
-            source: raw_ev.source.clone(),
-            actor: raw_ev.actor,
-            event_type: raw_ev.event_type,
-            tool_name: raw_ev.tool_name.clone(),
-            exit_code: raw_ev.exit_code,
-            tokens: raw_ev.tokens,
-            duration_ms: raw_ev.duration_ms,
-            content: red.text,
+            span_id: raw.span_id.clone(),
+            parent_span_id: raw.parent_span_id.clone(),
+            ts: raw.ts.clone(),
+            source: raw.source.clone(),
+            actor: raw.actor,
+            event_type: raw.event_type,
+            tool_name: raw.tool_name.as_deref().map(|name| redactions.text(name)),
+            exit_code: raw.exit_code,
+            tokens: raw.tokens,
+            duration_ms: raw.duration_ms,
+            content,
             blob_ref: None,
-            reasoning: redacted_reasoning,
+            reasoning,
         };
 
         let offloaded = offload_event_content(span, BLOB_THRESHOLD_BYTES, PREVIEW_EDGE_CHARS)?;
         if let (Some(digest), Some(blob_bytes)) = (offloaded.blob_sha256, offloaded.blob_bytes) {
             blobs.insert(digest, blob_bytes);
         }
+        jsonl.event(&offloaded.event)?;
         events.push(offloaded.event);
     }
 
     Ok(RedactedEvents {
         events,
         blobs,
-        counts,
-        escalated_secret,
+        jsonl: jsonl.finish(),
     })
 }
 
 fn build_project_and_provenance(
     sessions: &[SourceSession],
-    redactor: &dyn Redactor,
-    counts: &mut BTreeMap<String, usize>,
-    home_rules_sha: Option<String>,
-    dotfiles_sha: Option<String>,
-) -> (ProjectMetadata, ProvenanceMetadata, bool) {
-    let primary = &sessions[0];
-    let mut escalated = false;
-
-    let raw_repo = sessions
+    redactions: &mut Redactions<'_>,
+    opts: &StageOptions<'_>,
+) -> (ProjectMetadata, ProvenanceMetadata) {
+    let repo_id = sessions
         .iter()
         .rev()
-        .find_map(|s| s.repo_id.clone())
-        .or_else(|| primary.repo_id.clone());
-    let repo_id = raw_repo.map(|r| {
-        let out = redactor.redact(&r);
-        merge_counts(counts, &out.counts);
-        escalated |= out.escalated_secret;
-        out.text
-    });
-
-    let cwd = primary
-        .cwd
-        .as_ref()
-        .or_else(|| sessions.iter().find_map(|s| s.cwd.as_ref()));
-    let cwd_hash = cwd.map(|p| {
+        .find_map(|s| s.repo_id.as_deref())
+        .map(|r| redactions.text(r));
+    let cwd_hash = sessions.iter().find_map(|s| s.cwd.as_ref()).map(|p| {
         let normalized = p.to_string_lossy();
         format!("sha256:{}", sha256_hex_string(normalized.as_bytes()))
     });
 
-    let raw_branch = primary
-        .branch
-        .clone()
-        .or_else(|| sessions.iter().find_map(|s| s.branch.clone()));
-    let branch = raw_branch.map(|b| {
-        let out = redactor.redact(&b);
-        merge_counts(counts, &out.counts);
-        escalated |= out.escalated_secret;
-        out.text
-    });
-
-    let base_commit = sessions.iter().find_map(|s| s.base_commit.clone());
-    let final_commit = sessions.iter().find_map(|s| s.final_commit.clone());
+    let branch = sessions
+        .iter()
+        .find_map(|s| s.branch.as_deref())
+        .map(|b| redactions.text(b));
+    let base_commit = sessions
+        .iter()
+        .find_map(|s| s.base_commit.as_deref())
+        .map(|s| redactions.text(s));
+    let final_commit = sessions
+        .iter()
+        .find_map(|s| s.final_commit.as_deref())
+        .map(|s| redactions.text(s));
 
     let mut clients = Vec::new();
     let mut models = Vec::new();
     for s in sessions {
-        if !clients.iter().any(|c| c == &s.source) {
+        if !clients.contains(&s.source) {
             clients.push(s.source.clone());
         }
         for m in &s.models {
-            if !models.iter().any(|existing| existing == m) {
-                models.push(m.clone());
+            let model = redactions.text(m);
+            if !models.contains(&model) {
+                models.push(model);
             }
         }
     }
@@ -278,91 +279,15 @@ fn build_project_and_provenance(
         ProvenanceMetadata {
             clients,
             models: Some(models),
-            home_rules_sha,
-            dotfiles_sha,
+            home_rules_sha: opts.home_rules_sha.as_deref().map(|s| redactions.text(s)),
+            dotfiles_sha: opts.dotfiles_sha.as_deref().map(|s| redactions.text(s)),
         },
-        escalated,
     )
-}
-
-fn write_staged_files_atomically(
-    staging_root: &Path,
-    case_id: &str,
-    rev: RevisionNumber,
-    files: &BTreeMap<SafeRelPath, Bytes>,
-    manifest_bytes: &[u8],
-    refuse_existing: bool,
-) -> Result<PathBuf, AdapterError> {
-    let parent = ensure_dir_0700_stepwise(staging_root, &PathBuf::from("cases").join(case_id))?;
-    let final_dir = parent.join(format!("rev-{}", rev.get()));
-    if refuse_existing && fs::symlink_metadata(&final_dir).is_ok() {
-        return Err(AdapterError::SourceIo(format!(
-            "refusing to overwrite existing stage dir: {}",
-            final_dir.display()
-        )));
-    }
-
-    let tmp_guard = tempfile::Builder::new()
-        .prefix(".tmp-stage-")
-        .tempdir_in(&parent)
-        .map_err(|e| AdapterError::SourceIo(format!("create temp stage dir failed: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp_guard.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|e| AdapterError::SourceIo(format!("chmod temp stage dir failed: {e}")))?;
-    }
-
-    for (rel, bytes) in files {
-        let rel_path = Path::new(rel.as_str());
-        if let Some(rel_parent) = rel_path.parent()
-            && !rel_parent.as_os_str().is_empty()
-        {
-            let _ = ensure_dir_0700_stepwise(tmp_guard.path(), rel_parent)?;
-        }
-        write_file_0600_synced(&tmp_guard.path().join(rel_path), bytes)?;
-    }
-    write_file_0600_synced(&tmp_guard.path().join("manifest.json"), manifest_bytes)?;
-
-    let had_existing = fs::symlink_metadata(&final_dir).is_ok();
-    if refuse_existing && had_existing {
-        return Err(AdapterError::SourceIo(format!(
-            "refusing to overwrite existing stage dir: {}",
-            final_dir.display()
-        )));
-    }
-    let backup_dir = if !refuse_existing && had_existing {
-        let bak = parent.join(format!(
-            ".bak-stage-rev-{}-{}",
-            rev.get(),
-            std::process::id()
-        ));
-        fs::rename(&final_dir, &bak)
-            .map_err(|e| AdapterError::SourceIo(format!("move existing stage dir failed: {e}")))?;
-        Some(bak)
-    } else {
-        None
-    };
-
-    let tmp_path = tmp_guard.keep();
-    if let Err(err) = fs::rename(&tmp_path, &final_dir) {
-        if let Some(bak) = backup_dir {
-            let _ = fs::rename(&bak, &final_dir);
-        }
-        let _ = fs::remove_dir_all(&tmp_path);
-        return Err(AdapterError::SourceIo(format!(
-            "commit staged dir failed: {err}"
-        )));
-    }
-    if let Some(bak) = backup_dir {
-        let _ = fs::remove_dir_all(&bak);
-    }
-    Ok(final_dir)
 }
 
 fn assemble_staged_files(
     sessions: &[SourceSession],
-    events: &[EventSpan],
+    jsonl: Bytes,
     blobs: &BTreeMap<HexDigest64, Bytes>,
     card: &CaseCard,
 ) -> Result<(BTreeMap<SafeRelPath, Bytes>, Vec<ManifestArtifactEntry>), AdapterError> {
@@ -389,59 +314,19 @@ fn assemble_staged_files(
         });
     }
 
-    let mut events_buf = String::new();
-    for ev in events {
-        let line = serde_json::to_string(ev)
-            .map_err(|e| AdapterError::MalformedRecord(format!("serialize event failed: {e}")))?;
-        events_buf.push_str(&line);
-        events_buf.push('\n');
-    }
-    files_content.insert(
-        SafeRelPath::parse("sanitized/events.jsonl")?,
-        Bytes::from(events_buf.into_bytes()),
-    );
+    files_content.insert(SafeRelPath::parse("sanitized/events.jsonl")?, jsonl);
 
     for (digest, blob_bytes) in blobs {
         let rel = SafeRelPath::parse(format!("sanitized/blobs/{digest}.txt"))?;
         files_content.insert(rel, blob_bytes.clone());
     }
 
-    let mut card_json = serde_json::to_string_pretty(card)
-        .map_err(|e| AdapterError::MalformedRecord(format!("serialize card failed: {e}")))?;
-    card_json.push('\n');
     files_content.insert(
         SafeRelPath::parse("distilled/card.json")?,
-        Bytes::from(card_json.into_bytes()),
+        pretty_json(card)?,
     );
 
     Ok((files_content, artifacts))
-}
-
-fn resolve_classification(opts: &StageOptions<'_>, escalated_secret: bool) -> Classification {
-    let base = ArchivePolicy::resolve_effective(
-        None,
-        opts.repo_policy,
-        opts.user_policy,
-        opts.existing_classification,
-    );
-    let has_policy = opts.repo_policy.is_some()
-        || opts.user_policy.is_some()
-        || opts.existing_classification.is_some();
-
-    let rights = match opts.cli_data_rights {
-        Some(dr) if has_policy => base.data_rights().ratchet(dr),
-        Some(dr) => dr,
-        None => base.data_rights(),
-    };
-    let sens = match opts.cli_sensitivity {
-        Some(s) => base.sensitivity().ratchet(s),
-        None => base.sensitivity(),
-    };
-    let mut final_class = Classification::new(rights, sens);
-    if escalated_secret {
-        final_class = final_class.ratchet(Classification::new(rights, Sensitivity::Secret));
-    }
-    final_class
 }
 
 pub fn stage_case(
@@ -456,41 +341,41 @@ pub fn stage_case(
         ));
     }
     let primary = &linked.sessions[0];
+    let exclusions = ExcludedPaths::compile(opts)?;
+    exclusions.check_cwds(&linked.sessions)?;
+    for session in &linked.sessions {
+        check_size("raw artifact", session.raw_artifact.raw_bytes.len())?;
+    }
+
+    let mut redactions = Redactions {
+        redactor,
+        counts: BTreeMap::new(),
+        secret: false,
+    };
     let RedactedEvents {
         events,
         blobs,
-        mut counts,
-        mut escalated_secret,
-    } = redact_and_offload_events(linked, redactor)?;
-
-    let (project, provenance, proj_escalated) = build_project_and_provenance(
-        &linked.sessions,
-        redactor,
-        &mut counts,
-        opts.home_rules_sha.clone(),
-        opts.dotfiles_sha.clone(),
-    );
-    escalated_secret |= proj_escalated;
+        jsonl,
+    } = redact_and_offload_events(linked, &mut redactions, &exclusions)?;
+    let (project, provenance) =
+        build_project_and_provenance(&linked.sessions, &mut redactions, opts);
+    let redacted_title = redactions.text(&primary.title);
+    let outcome = redactions.text(&primary.outcome);
 
     let default_distiller = DeterministicCardDistiller;
     let card_distiller = distiller.unwrap_or(&default_distiller);
-    let redacted_title = redactor.redact(&primary.title);
-    merge_counts(&mut counts, &redacted_title.counts);
-    escalated_secret |= redacted_title.escalated_secret;
-
     let models_slice = provenance.models.as_deref().unwrap_or(&[]);
     let card = card_distiller.distill(&DistillInput {
         case_id: &linked.case_id,
-        title: &redacted_title.text,
+        title: &redacted_title,
         repo_id: project.repo_id.as_deref(),
-        outcome: &primary.outcome,
+        outcome: &outcome,
         models: models_slice,
         events: &events,
     });
 
-    let final_class = resolve_classification(opts, escalated_secret);
-    let (files_content, artifacts) =
-        assemble_staged_files(&linked.sessions, &events, &blobs, &card)?;
+    let (final_class, allow_export) = opts.resolve_policy(redactions.secret);
+    let (files_content, artifacts) = assemble_staged_files(&linked.sessions, jsonl, &blobs, &card)?;
 
     let mut files_sha256 = BTreeMap::new();
     let mut files_blake3 = BTreeMap::new();
@@ -504,7 +389,7 @@ pub fn stage_case(
         .iter()
         .any(|e| e.event_type == EventType::Error || e.exit_code.is_some_and(|c| c != 0));
     let signals = CaseSignals {
-        outcome: primary.outcome.clone(),
+        outcome,
         verification_ran,
         tests_passed: verification_ran && !has_errors,
         human_corrections: 0,
@@ -517,6 +402,7 @@ pub fn stage_case(
         revision: opts.revision,
         data_rights: final_class.data_rights(),
         sensitivity: final_class.sensitivity(),
+        allow_export,
         link_confidence: linked.link_confidence,
         project,
         provenance,
@@ -526,16 +412,13 @@ pub fn stage_case(
         files_blake3,
     })?;
 
-    let mut manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| AdapterError::MalformedRecord(format!("serialize manifest failed: {e}")))?;
-    manifest_json.push('\n');
-
+    let manifest_json = pretty_json(&manifest)?;
     let stage_dir = write_staged_files_atomically(
         opts.staging_root,
         linked.case_id.as_str(),
         opts.revision,
         &files_content,
-        manifest_json.as_bytes(),
+        &manifest_json,
         opts.refuse_existing_stage_dir,
     )?;
 
@@ -545,7 +428,7 @@ pub fn stage_case(
         card,
         events,
         blobs,
-        redaction_counts: counts,
+        redaction_counts: redactions.counts,
         files_content,
     })
 }

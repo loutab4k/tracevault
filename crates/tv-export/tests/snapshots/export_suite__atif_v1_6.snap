@@ -1,0 +1,84 @@
+---
+source: crates/tv-export/tests/export_suite.rs
+expression: snapshot
+---
+[
+  {
+    "schema_version": "ATIF-v1.6",
+    "case_id": "case-open",
+    "revision": 1,
+    "data_rights": "own_open",
+    "repo_id": "case-open",
+    "outcome": "success",
+    "title": "Fix case-open",
+    "steps": [
+      {
+        "step_id": 1,
+        "span_id": "first",
+        "parent_span_id": null,
+        "timestamp": "2026-12-03T09:00:00Z",
+        "source": "t3",
+        "role": "user",
+        "kind": "message",
+        "tool_name": null,
+        "exit_code": null,
+        "content": "case-open",
+        "reasoning": null,
+        "blob_ref": null
+      },
+      {
+        "step_id": 2,
+        "span_id": "second",
+        "parent_span_id": "first",
+        "timestamp": "2026-12-03T09:00:00Z",
+        "source": "t3",
+        "role": "assistant",
+        "kind": "message",
+        "tool_name": null,
+        "exit_code": null,
+        "content": "case-open",
+        "reasoning": "trace case-open",
+        "blob_ref": null
+      }
+    ]
+  },
+  {
+    "schema_version": "ATIF-v1.6",
+    "case_id": "case-private",
+    "revision": 1,
+    "data_rights": "own_private",
+    "repo_id": "case-private",
+    "outcome": "failure",
+    "title": "Fix case-private",
+    "steps": [
+      {
+        "step_id": 1,
+        "span_id": "first",
+        "parent_span_id": null,
+        "timestamp": "2026-12-03T09:00:00Z",
+        "source": "t3",
+        "role": "user",
+        "kind": "message",
+        "tool_name": null,
+        "exit_code": null,
+        "content": "case-private",
+        "reasoning": null,
+        "blob_ref": null
+      },
+      {
+        "step_id": 2,
+        "span_id": "second",
+        "parent_span_id": "first",
+        "timestamp": "2026-12-03T09:00:00Z",
+        "source": "t3",
+        "role": "assistant",
+        "kind": "message",
+        "tool_name": null,
+        "exit_code": null,
+        "content": "case-private",
+        "reasoning": "trace case-private",
+        "blob_ref": null
+      }
+    ]
+  }
+]

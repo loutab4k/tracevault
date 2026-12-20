@@ -22,10 +22,12 @@ pub use codex::{CodexAdapter, CodexThreadSummary, normalize_repo_id};
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
-pub use packager::{StageOptions, StagedCase, stage_case};
+pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patterns};
 pub use plugin::{PluginAdapter, discover_plugin_adapters};
 pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
 pub use t3::T3Adapter;
+
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -40,6 +42,12 @@ pub enum AdapterError {
 
     #[error("external adapter protocol error: {0}")]
     PluginProtocol(String),
+
+    #[error("invalid archive policy: {0}")]
+    InvalidPolicy(String),
+
+    #[error("collection refused by exclude_paths: {0}")]
+    ExcludedPath(String),
 
     #[error(transparent)]
     Spec(#[from] SpecError),
@@ -79,6 +87,26 @@ pub struct RawAdapterEvent {
     pub duration_ms: Option<u64>,
     pub raw_content: String,
     pub reasoning: Option<String>,
+}
+
+fn outcome_from_events(events: &[RawAdapterEvent]) -> String {
+    for event in events.iter().rev() {
+        if event.event_type == EventType::Error || event.exit_code.is_some_and(|code| code != 0) {
+            return "failed".to_owned();
+        }
+        if (event.event_type == EventType::ToolResult && event.exit_code == Some(0))
+            || (event.actor == Actor::Assistant
+                && event.event_type == EventType::Message
+                && !event.raw_content.trim().is_empty())
+        {
+            break;
+        }
+    }
+    "success".to_owned()
+}
+
+fn numeric_exit_code(value: &serde_json::Value) -> Option<i32> {
+    value.as_i64().and_then(|code| i32::try_from(code).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
