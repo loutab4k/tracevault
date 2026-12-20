@@ -91,8 +91,16 @@ fn parse_obj(raw: &str) -> Map<String, Value> {
     }
 }
 
-fn query_opencode_session(conn: &Connection, session_id: &str) -> Result<LoadedOc, AdapterError> {
+fn session_columns(conn: &Connection) -> Result<TableColumns, AdapterError> {
     let columns = TableColumns::inspect(conn, "session")?;
+    if !columns.has("id") {
+        return Err(AdapterError::SourceIo("missing OpenCode session.id".into()));
+    }
+    Ok(columns)
+}
+
+fn query_opencode_session(conn: &Connection, session_id: &str) -> Result<LoadedOc, AdapterError> {
+    let columns = session_columns(conn)?;
     let fields = columns.projection(&[
         "project_id",
         "directory",
@@ -391,7 +399,7 @@ impl SourceAdapter for OpenCodeAdapter {
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
         with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
-            let columns = TableColumns::inspect(conn, "session")?;
+            let columns = session_columns(conn)?;
             let fields = columns.projection(&["title", "directory", "time_updated"]);
             let clock = columns.optional("time_updated");
             let mut stmt = conn.prepare(&format!(

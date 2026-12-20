@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -14,11 +15,26 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKUP_STEP_PAGES: i32 = 256;
 const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
 const IDLE_COPY_ATTEMPTS: usize = 3;
+// SQLite's wal-index header version (wal.c: WALINDEX_MAX_VERSION = 3007000).
+const SQLITE_WAL_INDEX_VERSION: u32 = 3_007_000;
+const SQLITE_SHM_MIN_BYTES: u64 = 32;
 
 impl From<rusqlite::Error> for AdapterError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::SourceIo(error.to_string())
+        sqlite_error("SQLite source query failed", &error)
     }
+}
+
+// SQLite's full message can contain database-controlled text, including schema identifiers.
+fn sqlite_error(operation: &'static str, error: &rusqlite::Error) -> AdapterError {
+    let message = match error {
+        rusqlite::Error::SqliteFailure(code, _)
+        | rusqlite::Error::SqlInputError { error: code, .. } => {
+            format!("{operation}: {code}")
+        }
+        _ => operation.to_owned(),
+    };
+    AdapterError::SourceIo(message)
 }
 
 pub(crate) struct TableColumns(BTreeSet<String>);
@@ -61,8 +77,31 @@ struct FileStamp {
     inode: u64,
 }
 
+fn inspect_regular_file(path: &Path) -> Result<Option<fs::Metadata>, AdapterError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(AdapterError::SourceIo(
+            "refusing symlink or non-regular SQLite file".into(),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AdapterError::SourceIo(format!("sqlite stat failed: {e}"))),
+    }
+}
+
+fn validate_sqlite_files(resolved: &Path) -> Result<fs::Metadata, AdapterError> {
+    let meta = inspect_regular_file(resolved)?
+        .ok_or_else(|| AdapterError::SourceIo("expected a regular SQLite database file".into()))?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = inspect_regular_file(&sidecar_path(resolved, suffix))?;
+    }
+    Ok(meta)
+}
+
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let mtime_nanos = meta
         .modified()
         .ok()
@@ -102,14 +141,86 @@ fn encode_sqlite_uri_path(path: &Path) -> String {
     out
 }
 
-fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path) -> bool {
-    let wal_path = sidecar_path(resolved, "-wal");
-    let shm_path = sidecar_path(resolved, "-shm");
-    let journal_path = sidecar_path(resolved, "-journal");
-    if shm_path.exists() || journal_path.exists() {
+fn sidecar_meta(db: &Path, suffix: &str) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(sidecar_path(db, suffix)).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_file()).then_some(meta)
+}
+
+fn sidecar_exists(db: &Path, suffix: &str) -> bool {
+    fs::symlink_metadata(sidecar_path(db, suffix)).is_ok()
+}
+
+fn nonempty_sidecar(db: &Path, suffix: &str) -> bool {
+    sidecar_meta(db, suffix).is_some_and(|meta| meta.len() > 0)
+}
+
+fn initialized_shm(db: &Path) -> bool {
+    let path = sidecar_path(db, "-shm");
+    let Some(meta) = sidecar_meta(db, "-shm") else {
+        return false;
+    };
+    if meta.len() < SQLITE_SHM_MIN_BYTES {
+        return false;
+    }
+    let mut header = [0; 4];
+    File::open(&path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header == SQLITE_WAL_INDEX_VERSION.to_ne_bytes()
+}
+
+fn live_wal(db: &Path) -> bool {
+    initialized_shm(db) && nonempty_sidecar(db, "-wal") && !nonempty_sidecar(db, "-journal")
+}
+
+fn live_rollback_journal(db: &Path) -> bool {
+    // A leftover journal beside a WAL database can cause a read-only open to create -shm.
+    // SQLite file format bytes 18 and 19 are both 1 only in rollback mode.
+    let mut header = [0; 20];
+    nonempty_sidecar(db, "-journal")
+        && File::open(db)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+        && header[18..] == [1, 1]
+}
+
+fn needs_online_backup(db: &Path) -> bool {
+    live_wal(db)
+        || nonempty_sidecar(db, "-journal")
+        || (sidecar_exists(db, "-shm") && nonempty_sidecar(db, "-wal"))
+}
+
+fn copy_regular_bounded(src: &Path, dst: &Path, max_bytes: u64) -> io::Result<()> {
+    let before = fs::symlink_metadata(src)?;
+    if before.file_type().is_symlink() || !before.is_file() || before.len() > max_bytes {
+        return Err(io::Error::other("refusing invalid SQLite source file"));
+    }
+    let file = File::open(src)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() > max_bytes {
+        return Err(io::Error::other("refusing invalid SQLite source file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+            return Err(io::Error::other("SQLite source changed during open"));
+        }
+    }
+    let mut out = File::create(dst)?;
+    let copied = io::copy(&mut file.take(max_bytes + 1), &mut out)?;
+    if copied > max_bytes {
+        return Err(io::Error::other("SQLite source exceeded copy limit"));
+    }
+    Ok(())
+}
+
+fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path, max_bytes: u64) -> bool {
+    if validate_sqlite_files(resolved).is_err() || needs_online_backup(resolved) {
         return false;
     }
 
+    let wal_path = sidecar_path(resolved, "-wal");
     let before_db = file_stamp(resolved);
     let before_wal = file_stamp(&wal_path);
     if before_db.is_none() {
@@ -117,8 +228,8 @@ fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path) -> bool {
     }
 
     let snap_wal = sidecar_path(snap_path, "-wal");
-    let copied = fs::copy(resolved, snap_path).is_ok()
-        && (before_wal.is_none() || fs::copy(&wal_path, &snap_wal).is_ok());
+    let copied = copy_regular_bounded(resolved, snap_path, max_bytes).is_ok()
+        && (before_wal.is_none() || copy_regular_bounded(&wal_path, &snap_wal, max_bytes).is_ok());
 
     if !copied {
         let _ = fs::remove_file(snap_path);
@@ -128,10 +239,10 @@ fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path) -> bool {
 
     let after_db = file_stamp(resolved);
     let after_wal = file_stamp(&wal_path);
-    if before_db == after_db
+    if validate_sqlite_files(resolved).is_ok()
+        && before_db == after_db
         && before_wal == after_wal
-        && !shm_path.exists()
-        && !journal_path.exists()
+        && !needs_online_backup(resolved)
     {
         return true;
     }
@@ -146,11 +257,11 @@ fn backup_via_online_api(resolved: &Path, snap_path: &Path) -> Result<(), Adapte
         resolved,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| AdapterError::SourceIo(format!("open readonly source failed: {e}")))?;
+    .map_err(|e| sqlite_error("open readonly source failed", &e))?;
     src.busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| AdapterError::SourceIo(format!("set busy_timeout failed: {e}")))?;
+        .map_err(|e| sqlite_error("set busy_timeout failed", &e))?;
     src.pragma_update(None, "query_only", "ON")
-        .map_err(|e| AdapterError::SourceIo(format!("set query_only failed: {e}")))?;
+        .map_err(|e| sqlite_error("set query_only failed", &e))?;
 
     let mut dst = Connection::open_with_flags(
         snap_path,
@@ -158,13 +269,13 @@ fn backup_via_online_api(resolved: &Path, snap_path: &Path) -> Result<(), Adapte
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| AdapterError::SourceIo(format!("create snapshot db failed: {e}")))?;
+    .map_err(|e| sqlite_error("create snapshot db failed", &e))?;
 
-    let backup = Backup::new(&src, &mut dst)
-        .map_err(|e| AdapterError::SourceIo(format!("init sqlite backup failed: {e}")))?;
+    let backup =
+        Backup::new(&src, &mut dst).map_err(|e| sqlite_error("init sqlite backup failed", &e))?;
     backup
         .run_to_completion(BACKUP_STEP_PAGES, BACKUP_STEP_PAUSE, None)
-        .map_err(|e| AdapterError::SourceIo(format!("sqlite online backup failed: {e}")))?;
+        .map_err(|e| sqlite_error("sqlite online backup failed", &e))?;
     Ok(())
 }
 
@@ -172,23 +283,23 @@ fn read_large_db<T, F>(resolved: &Path, reader: F) -> Result<T, AdapterError>
 where
     F: FnOnce(&Connection) -> Result<T, AdapterError>,
 {
-    let wal_exists = sidecar_path(resolved, "-wal").exists();
-    let shm_exists = sidecar_path(resolved, "-shm").exists();
-    let journal_exists = sidecar_path(resolved, "-journal").exists();
+    let _ = validate_sqlite_files(resolved)?;
+    let wal_exists = sidecar_exists(resolved, "-wal");
+    let shm_exists = sidecar_exists(resolved, "-shm");
+    let journal_exists = sidecar_exists(resolved, "-journal");
 
-    if shm_exists && !journal_exists {
+    if wal_exists && initialized_shm(resolved) && !journal_exists {
         let conn = Connection::open_with_flags(
             resolved,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| AdapterError::SourceIo(format!("open live wal db readonly failed: {e}")))?;
+        .map_err(|e| sqlite_error("open live wal db readonly failed", &e))?;
         conn.busy_timeout(BUSY_TIMEOUT)
-            .map_err(|e| AdapterError::SourceIo(format!("set busy_timeout failed: {e}")))?;
+            .map_err(|e| sqlite_error("set busy_timeout failed", &e))?;
         conn.pragma_update(None, "query_only", "ON")
-            .map_err(|e| AdapterError::SourceIo(format!("set query_only failed: {e}")))?;
-        conn.execute_batch("BEGIN DEFERRED").map_err(|e| {
-            AdapterError::SourceIo(format!("begin readonly snapshot tx failed: {e}"))
-        })?;
+            .map_err(|e| sqlite_error("set query_only failed", &e))?;
+        conn.execute_batch("BEGIN DEFERRED")
+            .map_err(|e| sqlite_error("begin readonly snapshot tx failed", &e))?;
         let res = reader(&conn);
         let _ = conn.execute_batch("ROLLBACK");
         return res;
@@ -209,14 +320,14 @@ where
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| AdapterError::SourceIo(format!("open large immutable db failed: {e}")))?;
+    .map_err(|e| sqlite_error("open large immutable db failed", &e))?;
     let result = reader(&conn)?;
     drop(conn);
 
     let after = file_stamp(resolved);
-    let sidecars_appeared = sidecar_path(resolved, "-wal").exists()
-        || sidecar_path(resolved, "-shm").exists()
-        || sidecar_path(resolved, "-journal").exists();
+    let sidecars_appeared = sidecar_exists(resolved, "-wal")
+        || sidecar_exists(resolved, "-shm")
+        || sidecar_exists(resolved, "-journal");
     if before.is_none() || before != after || sidecars_appeared {
         return Err(AdapterError::SourceIo(
             "large sqlite db changed during immutable read; aborting torn snapshot".to_owned(),
@@ -247,9 +358,8 @@ where
 {
     let resolved = fs::canonicalize(db_path)
         .map_err(|e| AdapterError::SourceIo(format!("sqlite path unreadable: {e}")))?;
-    let meta = fs::metadata(&resolved)
-        .map_err(|e| AdapterError::SourceIo(format!("sqlite stat failed: {e}")))?;
-    let wal_len = fs::metadata(sidecar_path(&resolved, "-wal")).map_or(0, |m| m.len());
+    let meta = validate_sqlite_files(&resolved)?;
+    let wal_len = sidecar_meta(&resolved, "-wal").map_or(0, |m| m.len());
     let total_bytes = meta.len().saturating_add(wal_len);
     if total_bytes > backup_max_bytes {
         return read_large_db(&resolved, reader);
@@ -262,22 +372,21 @@ where
 
     let mut copied = false;
     for _ in 0..IDLE_COPY_ATTEMPTS {
-        if try_consistent_idle_copy(&resolved, &snap_path) {
+        let _ = validate_sqlite_files(&resolved)?;
+        if try_consistent_idle_copy(&resolved, &snap_path, backup_max_bytes) {
             copied = true;
             break;
         }
-        if sidecar_path(&resolved, "-shm").exists() || sidecar_path(&resolved, "-journal").exists()
-        {
+        if needs_online_backup(&resolved) {
             break;
         }
     }
 
     if !copied {
-        if !sidecar_path(&resolved, "-shm").exists()
-            && !sidecar_path(&resolved, "-journal").exists()
-        {
+        let _ = validate_sqlite_files(&resolved)?;
+        if !live_wal(&resolved) && !live_rollback_journal(&resolved) {
             return Err(AdapterError::SourceIo(
-                "idle sqlite db changed repeatedly during copy; refusing direct open".to_owned(),
+                "cannot safely open SQLite source with changing or inconsistent sidecars".into(),
             ));
         }
         backup_via_online_api(&resolved, &snap_path)?;
@@ -287,6 +396,6 @@ where
         &snap_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| AdapterError::SourceIo(format!("open snapshot readonly failed: {e}")))?;
+    .map_err(|e| sqlite_error("open snapshot readonly failed", &e))?;
     reader(&conn)
 }
