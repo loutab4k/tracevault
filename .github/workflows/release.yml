@@ -1,0 +1,93 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.event.deleted == false
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    steps:
+      - name: Check that the tag is safe for asset names
+        run: '[[ "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9.+-]+$ ]]'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+      - name: Check each isolated dependency tree
+        run: |
+          for package in tv-gateway tv-export tv-improve tv-daemon; do
+            echo "Checking $package"
+            cargo tree -p "$package" -e features --locked --target "$TARGET" -f '{p} {f}' |
+              awk '/raw-custody/ { exit 1 } END { if (!NR) exit 1 }'
+          done
+      - run: cargo build --release --locked -p tv-cli --target "$TARGET"
+      - run: cargo build --release --locked -p tv-daemon --target "$TARGET"
+      - name: Verify CLI positive control and reject raw key markers in tracevaultd
+        run: |
+          nm -C "target/$TARGET/release/tracevault" |
+            LC_ALL=C awk '/AgeRawKeyRing|RawKeyRing/ { found = 1 } END { exit !found }'
+          strings "target/$TARGET/release/tracevault" |
+            LC_ALL=C awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+          check_daemon() {
+            LC_ALL=C awk '/AgeRawKeyRing|RawKeyRing|raw\.agekey/ { exit 1 } END { if (!NR) exit 1 }'
+          }
+          nm -C "target/$TARGET/release/tracevaultd" | check_daemon
+          strings "target/$TARGET/release/tracevaultd" | check_daemon
+      - name: Package the CLI and daemon separately
+        run: |
+          mkdir "$RUNNER_TEMP/archives"
+          for binary in tracevault tracevaultd; do
+            tar -czf "$RUNNER_TEMP/archives/$binary-$GITHUB_REF_NAME-$TARGET.tar.gz" \
+              LICENSE -C "target/$TARGET/release" "$binary"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: binaries-${{ matrix.target }}
+          path: ${{ runner.temp }}/archives/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: dist
+      - name: Publish all four archives with one checksum file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          archives=(tracevault{,d}-"$GITHUB_REF_NAME"-{x86_64-unknown-linux-gnu,aarch64-apple-darwin}.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
+            "${archives[@]}" SHA256SUMS.txt

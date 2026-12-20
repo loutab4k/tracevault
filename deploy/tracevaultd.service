@@ -1,0 +1,33 @@
+[Unit]
+Description=TraceVault ciphertext receiver and sanitized MCP gateway
+After=network.target
+RequiresMountsFor=/var/lib/tracevault/vault
+
+[Service]
+Type=exec
+User=tracevault
+Group=tracevault
+UMask=0077
+StateDirectory=tracevault
+StateDirectoryMode=0700
+EnvironmentFile=/etc/tracevault/tracevaultd.env
+ExecStart=/usr/local/bin/tracevaultd --bind 127.0.0.1:8787 --vault-home /var/lib/tracevault --auth-token-env TRACEVAULTD_TOKEN
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+ReadWritePaths=/var/lib/tracevault
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+services:
+  tracevaultd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      TRACEVAULTD_TOKEN: "${TRACEVAULTD_TOKEN:?set a >=32-byte random token}"
+    read_only: true
+    tmpfs:
+      - "/tmp:mode=0700,noexec,nosuid,uid=10001,gid=10001"
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - primary:/var/lib/tracevault
+      - secondary:/var/lib/tracevault-secondary
+    restart: unless-stopped
+
+volumes:
+  primary:
+  secondary:

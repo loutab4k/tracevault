@@ -80,7 +80,7 @@ Every Case and Revision carries two orthogonal classifications:
 
 ## 6. Project Archive Policy (`.archive-policy.toml`)
 
-Repositories may ship a `.archive-policy.toml` file (or match a rule in `~/.config/tracevault/policy.toml`) to declare default data rights and redaction overrides before collection:
+Repositories may ship a `.archive-policy.toml` file (or use `<vault_home>/policy.toml`, default `~/.local/share/tracevault/policy.toml`) to declare default data rights and redaction overrides before collection:
 
 ```toml
 schema_version = "0.2"
@@ -92,7 +92,7 @@ exclude_paths = [".env*", "secrets/**"]
 ```
 
 Precedence (strictest explicitly configured classification wins via monotonic ratchet; default `own_private / normal` applies only when no layer is specified):
-`explicit CLI flag` ⊔ `repo .archive-policy.toml` ⊔ `user ~/.config/tracevault/policy.toml` ⊔ `existing DB classification` (fallback when all absent: `own_private / normal`).
+`explicit CLI flag` ⊔ `repo .archive-policy.toml` ⊔ `user <vault_home>/policy.toml` ⊔ `existing DB classification` (fallback when all absent: `own_private / normal`).
 
 ## 7. Typestate Artifact Lifecycle (`ArtifactState`)
 

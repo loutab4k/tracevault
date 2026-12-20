@@ -31,14 +31,14 @@ Every backend (local filesystem/ZFS, SFTP, S3/R2/B2/MinIO/Garage, WebDAV, Google
 
 ```text
 <vault-root>/
-├── vault.json                                   # Public vault metadata (format version, public recipients, hash alg)
+├── vault.meta.json                              # Public vault metadata (format version, public recipients, hash alg)
 ├── objects/
 │   ├── raw/<b3[0..2]>/<blake3>.zst.age          # zstd-compressed, encrypted with raw_recipient
 │   └── sanitized/<b3[0..2]>/<blake3>.zst.age    # zstd-compressed, encrypted with sanitized_recipient
 ├── refs/
-│   └── cases/<case_id>/rev-<N>.json.age         # Revision pointer (encrypted with sanitized_recipient)
+│   └── <case_id>/rev-<N>.json.age               # Revision pointer (encrypted with sanitized_recipient)
 └── proofs/
-    └── <case_id>/rev-<N>.verify.json            # Optional scrub/verification audit records
+    └── <case_id>/rev-<N>.proof.json             # Optional scrub/verification audit records
 ```
 
 ### Object Framing & Integrity

@@ -1,6 +1,7 @@
 node_modules/
 /target/
 .local-status.md
+AGENT_LEARNINGS.md
 .DS_Store
 dist/
 *.sqlite
