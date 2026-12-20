@@ -9,6 +9,7 @@ mod workflow;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -36,13 +37,19 @@ impl CliFixture {
         self.0.path().join(name)
     }
 
-    fn run(&self, args: &[&str], code: i32) -> TestValue<String> {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_tracevault"))
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tracevault"));
+        command
             .current_dir(self.0.path())
             .env("HOME", self.0.path())
-            .args(["--vault-home", "home"])
-            .args(args)
-            .output()?;
+            .env_remove("XDG_DATA_HOME")
+            .env("PATH", self.0.path())
+            .args(["--vault-home", "home"]);
+        command
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> TestValue<String> {
+        let out = self.command().args(args).output()?;
         let stderr = String::from_utf8(out.stderr)?;
         assert_eq!(out.status.code(), Some(code), "{args:?} {stderr}");
         if code != 0 {
@@ -148,10 +155,28 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
     assert!(help.contains("TRACEVAULT_HOME"));
     insta::assert_snapshot!("help", help);
     documented(&tv_cli::Cli::command());
+    for subcommand in ["discover", "sync", "collect", "doctor"] {
+        let help = cli.run(&[subcommand, "--help"], 0)?;
+        assert!(help.contains("--gemini-dir") && help.contains("--zed-db"));
+        if matches!(subcommand, "discover" | "sync") {
+            assert!(help.contains("- gemini-cli:") && help.contains("- zed:"));
+        } else if subcommand == "collect" {
+            assert!(help.contains("--gemini-session") && help.contains("--zed-thread"));
+        }
+    }
     for name in ["bash", "fish", "zsh", "elvish", "powershell"] {
         let output = cli.run(&["completions", name], 0)?;
         assert!(
-            output.contains("tracevault") && output.contains("upload-and-verify"),
+            [
+                "tracevault",
+                "upload-and-verify",
+                "gemini-dir",
+                "zed-db",
+                "gemini-session",
+                "zed-thread",
+            ]
+            .iter()
+            .all(|flag| output.contains(flag)),
             "{name}"
         );
     }

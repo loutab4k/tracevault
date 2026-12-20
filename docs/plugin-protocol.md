@@ -16,10 +16,10 @@ The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process
 
 ## Discovery and selection
 
-Name the executable `tracevault-adapter-<name>`, where `<name>` matches `^[a-z0-9_-]{1,48}$` and is not one of the reserved built-in adapter names (`t3`, `codex`, `claude`, `opencode`). On Unix, the target must be a regular file with at least one execute bit set; file metadata follows symlinks.
+Name the executable `tracevault-adapter-<name>`, where `<name>` matches `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli`, and `zed` for built-in adapters. On Unix, the target must be a regular file with at least one execute bit set. File metadata follows symlinks.
 
 - **PATH auto-discovery:** [`discover_plugin_adapters`](../crates/tv-adapters/src/plugin.rs) scans directories in `PATH` order, skipping unreadable entries and non-UTF-8 filenames, keeping the first valid executable per name, and sorting results by name.
-- **Health check (`tracevault doctor`):** [Doctor](../crates/tv-cli/src/doctor.rs) lists each discovered plugin as `plugin:<name>` without executing it or enumerating its sessions.
+- **Health check (`tracevault doctor`):** [Doctor](../crates/tv-cli/src/doctor.rs) skips reserved names and lists other plugins as `plugin:<name>` without executing them or enumerating their sessions.
 - **Batch discovery & sync:** [`tracevault discover`](../crates/tv-cli/src/commands/discover_cmd.rs) and [`tracevault sync`](../crates/tv-cli/src/commands/sync_cmd.rs) automatically discover non-reserved `tracevault-adapter-*` executables on `PATH` (pass `--source plugin` to target plugins alone). `discover` runs `<plugin> discover`, while `sync` discovers and loads new or updated sessions via `<plugin> load <native_id>`.
 - **Single-session collection:** Try the shipped sample plugin directly or place it on `PATH`:
 
@@ -37,7 +37,7 @@ tracevault collect \
 - `--plugin-bin`, `--plugin-name`, and `--plugin-session` are **all three required together**, and only one source selector is allowed per invocation.
 - Collection invokes `load <native_id>` directly (it does not call `discover`).
 - `--plugin-bin` accepts either a program name on `PATH` or an explicit path.
-- `--plugin-name` is validated against `^[a-z0-9_-]{1,48}$` independently of the binary filename and cannot reuse a reserved built-in name (`t3`, `codex`, `claude`, `opencode`).
+- `--plugin-name` must match `^[a-z0-9_-]{1,48}$` independently of the binary filename. The same reserved names apply to explicit collection.
 
 > [!TIP]
 > Use a stable, distinct `--plugin-name` and `native_id`—both contribute to the [case ID](../crates/tv-adapters/src/linker.rs).

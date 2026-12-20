@@ -6,8 +6,9 @@ use clap::Args;
 use serde_json::json;
 use tv_adapters::hash::sha256_digest;
 use tv_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, OpenCodeAdapter, PluginAdapter, SourceAdapter,
-    StageOptions, T3Adapter, find_heuristic_codex_match, link_sessions, stage_case,
+    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter, PluginAdapter,
+    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, find_heuristic_codex_match, link_sessions,
+    stage_case,
 };
 use tv_index::{
     DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter, SecureCache,
@@ -40,6 +41,12 @@ pub struct CollectArgs {
     /// Collect a session from opencode.db by native ID.
     #[arg(long)]
     pub opencode_session: Option<String>,
+    /// Collect a Gemini CLI session by native ID.
+    #[arg(long)]
+    pub gemini_session: Option<String>,
+    /// Collect a Zed agent thread by native ID.
+    #[arg(long)]
+    pub zed_thread: Option<String>,
     /// Run this adapter executable for plugin collection.
     #[arg(long)]
     pub plugin_bin: Option<PathBuf>,
@@ -69,22 +76,22 @@ fn count_selected_sources(args: &CollectArgs) -> usize {
         + usize::from(args.codex_thread.is_some())
         + usize::from(args.claude_session.is_some())
         + usize::from(args.opencode_session.is_some())
+        + usize::from(args.gemini_session.is_some())
+        + usize::from(args.zed_thread.is_some())
         + usize::from(plugin_any)
 }
 
 fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, String> {
+    const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
+                                --gemini-session, --zed-thread, or --plugin-*";
     let source_count = count_selected_sources(args);
     if source_count == 0 {
-        return Err(
-            "specify one source: --t3-thread, --codex-thread, --claude-session, --opencode-session, or --plugin-*"
-                .to_owned(),
-        );
+        return Err(format!("specify one source: {SOURCE_FLAGS}"));
     }
     if source_count > 1 {
-        return Err(
-            "specify only one source flag at a time (--t3-thread, --codex-thread, --claude-session, --opencode-session, or --plugin-*)"
-                .to_owned(),
-        );
+        return Err(format!(
+            "specify only one source flag at a time ({SOURCE_FLAGS})"
+        ));
     }
 
     let inputs = &args.inputs;
@@ -96,6 +103,10 @@ fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, St
         (Box::new(ClaudeAdapter::new(inputs.claude_dir())), id)
     } else if let Some(id) = &args.opencode_session {
         (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id)
+    } else if let Some(id) = &args.gemini_session {
+        (Box::new(GeminiCliAdapter::new(inputs.gemini_dir())), id)
+    } else if let Some(id) = &args.zed_thread {
+        (Box::new(ZedAdapter::new(inputs.zed_db())), id)
     } else if let (Some(bin), Some(name), Some(id)) =
         (&args.plugin_bin, &args.plugin_name, &args.plugin_session)
     {

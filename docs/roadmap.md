@@ -1,8 +1,8 @@
 # TraceVault Roadmap
 
-This roadmap tracks capabilities planned **after** the current `0.2.0-dev` milestone. Everything listed here is **Planned / Post-v0.2** and is not yet implemented in the workspace.
+Items marked **Shipped in `0.2.0-dev`** are available in the development workspace. The remaining work is planned for after v0.2.
 
-## Planned / Post-v0.2 (Stage 6+)
+## Stage 6 and beyond
 
 ### 1. Offline model catalog and cost attribution (`anomalyco/models.dev`)
 
@@ -13,10 +13,8 @@ This roadmap tracks capabilities planned **after** the current `0.2.0-dev` miles
 
 ### 2. Native `ZedAdapter` (Tier-1) and ACP compatibility
 
-- **Goal:** Add a native read-only adapter for Zed coding-agent threads alongside T3, Codex, Claude Code, and OpenCode.
-- **Design constraints:**
-  - Built on `tv-adapters`'s existing read-only MVCC/WAL SQLite snapshot engine (after inspecting Zed's real on-disk thread database paths and schema evolution).
-  - Account for the **Agent Client Protocol (ACP)** as a long-term interoperability standard for connecting coding agents without per-client database reverse-engineering.
+- **Shipped in `0.2.0-dev`** — [`ZedAdapter`](../crates/tv-adapters/src/zed.rs) reads local agent threads from a read-only SQLite snapshot and supports both JSON and zstd-compressed JSON.
+- **Planned** — Explore Agent Client Protocol (ACP) interoperability so clients can share sessions without a separate database adapter for each storage format.
 
 ### 3. Deterministic simulated LLM driver and simulation testing
 
@@ -40,7 +38,7 @@ This roadmap tracks capabilities planned **after** the current `0.2.0-dev` miles
 
 ### 6. Native `GeminiCliAdapter` (`tv-adapters`)
 
-- **Goal:** Add a read-only JSON adapter for `google-gemini/gemini-cli` local sessions (`~/.gemini/tmp/<project>/chats/`, no WAL complexity), protecting users from Gemini CLI's default 30-day session expiration (after inspecting the live on-disk schema).
+- **Shipped in `0.2.0-dev`** — [`GeminiCliAdapter`](../crates/tv-adapters/src/gemini_cli.rs) reads JSONL and legacy JSON recordings under `~/.gemini/tmp/<project>/chats/`, including nested subagent recordings. It replays edits and rewinds without changing the source files.
 
 ### 7. ATIF v2.0 alignment and trajectory evaluation (`tv-export`, `tv-improve`)
 

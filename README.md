@@ -15,7 +15,7 @@ Coding-agent sessions pile up across incompatible local SQLite databases and JSO
 
 - **Cryptographic split-key isolation** — Raw source artifacts and redacted views are encrypted with two separate post-quantum `age::pq` identities (**ML-KEM-768 + X25519**) over a hardened filesystem CAS, remote HTTP `tracevaultd`, or OpenDAL cloud backends. Even if an agent, MCP client, or self-hosted `tracevaultd` instance is compromised, it physically lacks the key to decrypt `raw/` data.
 - **Redaction and data rights by construction** — A linear-time redaction gate masks API tokens, private keys, URL credentials, and high-entropy secrets before blob offloading or indexing. `exclude_paths` globs block excluded workspaces and redact matching tool events, repository `allow_export = false` persists as a monotonic export veto, and `client_nda` / `secret` classifications ratchet monotonically across every revision while staying excluded from FTS5, MCP, dataset exports, and failure analytics.
-- **One archive across coding agents** — Built-in read-only adapters for **T3**, **Codex**, **Claude Code**, and **OpenCode**, plus a language-agnostic [plugin protocol](docs/plugin-protocol.md) with a runnable [sample adapter](examples/plugins/tracevault-adapter-sample).
+- **One archive across coding agents** — Built-in read-only adapters for **T3**, **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **Zed**, plus a language-agnostic [plugin protocol](docs/plugin-protocol.md) with a runnable [sample adapter](examples/plugins/tracevault-adapter-sample).
 - **From past failures to datasets and fixes** — Export verified, rights-cleared cases to **Parquet**, **ATIF-v1.6**, **SFT**, **DPO**, **RLVR**, or **SWE-bench**, or use the **Fix Ladder** engine to cluster recurring failure tags, draft human-reviewed proposals, and evaluate holdout coverage.
 - **Single laptop today, own hardware tomorrow** — Runs completely offline on local storage with zero server required. When you want off-machine storage or shared read-only MCP, point `--vault-url` or `<vault_home>/config.toml` at an optional headless `tracevaultd` daemon (systemd, Docker Compose, or GHCR image) with scoped write/MCP tokens — without ever placing `raw.agekey` on the server.
 
@@ -23,7 +23,7 @@ Coding-agent sessions pile up across incompatible local SQLite databases and JSO
 
 ```mermaid
 flowchart LR
-    Clients["Coding Agents (T3, Codex, Claude, OpenCode, Plugins)"]
+    Clients["Coding Agent Sessions and Plugins"]
     Ingest["Read-Only Adapters, Path Exclusions & Redaction Gate"]
     Raw["Raw Artifacts (raw.agekey)"]
     San["Sanitized Trace & Card (sanitized.agekey)"]
@@ -65,7 +65,20 @@ Use DeltaDB to collaborate live on in-progress work, and TraceVault to preserve,
 | **Codex** | `--codex-thread <ID>` | Read-only `state_*.sqlite` snapshot (probing latest, falling back to `state_5.sqlite`) + JSONL / `.jsonl.zst` rollouts |
 | **Claude Code** | `--claude-session <ID>` | Read-only JSONL session files |
 | **OpenCode** | `--opencode-session <ID>` | Read-only SQLite snapshot (`session`, `message`, `part`) |
+| **Gemini CLI** | `--gemini-session <ID>` | JSONL and legacy JSON recordings under `~/.gemini/tmp/<project>/chats/` (override the root with `--gemini-dir`) |
+| **Zed** | `--zed-thread <ID>` | Read-only SQLite snapshot of agent threads, stored as JSON or zstd-compressed JSON (override the database with `--zed-db`) |
 | **External plugin** | `--plugin-bin`, `--plugin-name`, `--plugin-session` | Executable implementing `discover` and `load <native_id>` ([spec](docs/plugin-protocol.md), [sample](examples/plugins/tracevault-adapter-sample)) |
+
+TraceVault looks for Zed threads in `~/Library/Application Support/Zed/threads/threads.db` on macOS and `$XDG_DATA_HOME/zed/threads/threads.db` on Linux. If `XDG_DATA_HOME` is unset or empty on Linux, it uses `~/.local/share/zed/threads/threads.db`. By default, `tracevault doctor` only checks whether the Zed database exists. Pass `--zed-db <PATH>` to check thread discovery.
+
+To find a session, run the discovery command for its source.
+
+```sh
+tracevault discover --source gemini-cli
+tracevault discover --source zed
+```
+
+Use a native ID from the output with `tracevault collect --gemini-session <ID>` or `tracevault collect --zed-thread <ID>`.
 
 | Export format | Output | Intended use |
 | :--- | :--- | :--- |
@@ -128,7 +141,7 @@ tracevault doctor
 
 That links two source artifacts into one immutable revision with 7 redacted events and 1 offloaded blob, writes 5 encrypted CAS objects locally, reads every object back to verify integrity, clears the verified staging copy (`--purge-staging`, or run `tracevault purge-staging` later), and confirms vault health. No server is required.
 
-For daily workstation updates across all detected local agents and `PATH` plugins, use `tracevault sync --since 7d --upload --purge-staging`. For single sessions, pass `--t3-thread`, `--codex-thread`, `--claude-session`, `--opencode-session`, or the three plugin flags (`tracevault collect --help` lists path overrides) and set `--data-rights` accurately — `own-open` above is only for the synthetic fixture.
+For daily workstation updates across all detected local agents and `PATH` plugins, use `tracevault sync --since 7d --upload --purge-staging`. Add a source filter such as `--source gemini-cli` or `--source zed` to update one client. For a single session, choose the [source flags](#supported-sources-and-dataset-exports) and set `--data-rights` accurately. The `own-open` setting above is only for the synthetic fixture.
 
 ### 2. Search and inspect
 
@@ -214,7 +227,7 @@ TraceVault is a 10-crate pure Rust 2024 workspace with `unsafe_code = "forbid"`,
 | :--- | :--- |
 | [`tv-spec`](crates/tv-spec/src/lib.rs) | Open Trajectory Format types, monotonic classification, typestate lifecycle, Kani proofs, and JSON schemas |
 | [`tv-redact`](crates/tv-redact/src/lib.rs) | Linear-time redaction gate (Aho-Corasick prefilter, built-in/custom rules, entropy filter) |
-| [`tv-adapters`](crates/tv-adapters/src/lib.rs) | Read-only T3, Codex, Claude Code, OpenCode, and plugin loaders, `exclude_paths` enforcement, linking, blob offload, atomic staging |
+| [`tv-adapters`](crates/tv-adapters/src/lib.rs) | Six read-only native adapters, plugin loader, `exclude_paths` enforcement, linking, blob offload, atomic staging |
 | [`tv-vault`](crates/tv-vault/src/lib.rs) | Split-key `age::pq` crypto, hardened `LocalFsVault`, remote HTTP and OpenDAL CAS backends, round-trip verification, `raw-custody` feature gate |
 | [`tv-index`](crates/tv-index/src/lib.rs) | SQLite WAL + FTS5 index, monotonic ratcheting, `vault_only` metadata blanking, and digest-verified read cache |
 | [`tv-gateway`](crates/tv-gateway/src/lib.rs) | Rights-enforced sanitized reader, `<untrusted_case_data>` prompt-injection framing, `rmcp` tools |
@@ -231,7 +244,7 @@ TraceVault is a 10-crate pure Rust 2024 workspace with `unsafe_code = "forbid"`,
 | [Privacy and data rights](docs/privacy-and-data-rights.md) | `.archive-policy.toml`, monotonic ratcheting, `vault_only`, redaction gate, export authorization |
 | [Self-hosting](docs/self-hosting.md) | Deploying `tracevaultd` with systemd or Docker Compose, ZFS, Nginx TLS, replication, HTTP MCP |
 | [Plugin protocol](docs/plugin-protocol.md) | Writing a `tracevault-adapter-<name>` executable (plus [sample plugin](examples/plugins/tracevault-adapter-sample)) |
-| [Roadmap](docs/roadmap.md) | Planned post-v0.2 capabilities (ATIF v2.0, offline model catalog, Zed/Gemini adapters, sandboxed plugins) |
+| [Roadmap](docs/roadmap.md) | Shipped adapters and plans for ACP interoperability, ATIF v2.0, an offline model catalog, and sandboxed plugins |
 | [Demo tape](docs/demo.tape) | Reproducible VHS terminal recording script (`discover` → `collect` → `upload-and-verify` → `search` → `tui` → `export`) |
 | [Security](SECURITY.md) | Vulnerability reporting, split-key custody, release isolation & attestations, local hardening, scoped HTTP auth |
 | [Contributing](CONTRIBUTING.md) | Human-only contributor policy, Rust conventions, local CI, `cargo-deny`, Kani, mutation, and snapshot checks |

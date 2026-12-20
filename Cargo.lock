@@ -4354,6 +4354,7 @@ dependencies = [
  "crossterm",
  "insta",
  "ratatui",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

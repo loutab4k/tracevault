@@ -1,5 +1,6 @@
+mod gemini_zed;
+
 use std::fs;
-use std::process::Command;
 
 use serde_json::Value;
 
@@ -24,13 +25,26 @@ fn explicit_opencode_schema_errors_are_visible_in_discover_and_doctor() -> TestR
         discover.contains("opencode") && discover.contains("session"),
         "{discover}"
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_tracevault"))
-        .current_dir(cli.0.path())
-        .args(["doctor", "--vault-home", "home", "--json", "--opencode-db"])
+    let out = cli
+        .command()
+        .args(["doctor", "--json", "--opencode-db"])
         .arg(wrong)
         .output()?;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8(out.stdout)?.contains("opencode discovery failed"));
+    rusqlite::Connection::open(cli.path("bad.db"))?
+        .execute_batch(r#"CREATE VIEW session AS SELECT * FROM "private-payload""#)?;
+    let error = cli.run(
+        &[
+            "discover",
+            "--source",
+            "opencode",
+            "--opencode-db",
+            "bad.db",
+        ],
+        1,
+    )?;
+    assert!(!error.contains("private-payload"));
     Ok(())
 }
 
@@ -52,15 +66,7 @@ fi
 "#;
     fs::write(&bin, script)?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_tracevault"))
-            .current_dir(cli.0.path())
-            .env("HOME", cli.0.path())
-            .env("PATH", cli.0.path())
-            .args(["--vault-home", "home"])
-            .args(args)
-            .output()
-    };
+    let run = |args: &[&str]| cli.command().args(args).output();
     fs::write(cli.path("stamp"), "2026-03-11T00:00:00Z\n")?;
     let out = run(&["discover", "--source", "plugin", "--json"])?;
     let sessions: Value = serde_json::from_slice(&out.stdout)?;

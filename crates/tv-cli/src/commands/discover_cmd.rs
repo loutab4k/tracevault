@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use tv_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, DiscoveredSession, OpenCodeAdapter, SourceAdapter,
-    T3Adapter, discover_plugin_adapters,
+    AdapterError, ClaudeAdapter, CodexAdapter, DiscoveredSession, GeminiCliAdapter,
+    OpenCodeAdapter, SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
 };
 use tv_redact::{RedactionEngine, Redactor};
 use tv_spec::{ArchivePolicy, Classification};
@@ -25,6 +25,11 @@ pub enum Source {
     /// Sessions from the local opencode.db database.
     #[value(name = "opencode")]
     OpenCode,
+    /// Gemini CLI chat recordings.
+    #[value(name = "gemini-cli")]
+    GeminiCli,
+    /// Zed agent threads.
+    Zed,
     /// Executable tracevault-adapter-* plugins on PATH.
     Plugin,
 }
@@ -44,10 +49,19 @@ pub struct SourcePaths {
     /// Read sessions from this opencode.db SQLite database.
     #[arg(long, value_name = "PATH")]
     pub opencode_db: Option<PathBuf>,
+    /// Read Gemini CLI chats from this directory (default: ~/.gemini/tmp).
+    #[arg(long, value_name = "PATH")]
+    pub gemini_dir: Option<PathBuf>,
+    /// Read Zed agent threads from this SQLite database.
+    #[arg(long, value_name = "PATH")]
+    pub zed_db: Option<PathBuf>,
 }
 
 pub(super) fn reserved(name: &str) -> bool {
-    matches!(name, "t3" | "codex" | "claude" | "opencode")
+    matches!(
+        name,
+        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed"
+    )
 }
 
 fn codex_state(dir: &Path) -> bool {
@@ -83,6 +97,14 @@ impl SourcePaths {
             .clone()
             .unwrap_or_else(paths::default_opencode_db)
     }
+    pub(super) fn gemini_dir(&self) -> PathBuf {
+        self.gemini_dir
+            .clone()
+            .unwrap_or_else(paths::default_gemini_dir)
+    }
+    pub(super) fn zed_db(&self) -> PathBuf {
+        self.zed_db.clone().unwrap_or_else(paths::default_zed_db)
+    }
 
     pub(crate) fn adapters(&self, source: Option<Source>) -> Vec<Box<dyn SourceAdapter>> {
         let mut adapters: Vec<Box<dyn SourceAdapter>> = Vec::new();
@@ -99,6 +121,12 @@ impl SourcePaths {
         if wanted(Source::OpenCode) && (self.opencode_db.is_some() || self.opencode_db().is_file())
         {
             adapters.push(Box::new(OpenCodeAdapter::new(self.opencode_db())));
+        }
+        if wanted(Source::GeminiCli) && (self.gemini_dir.is_some() || self.gemini_dir().is_dir()) {
+            adapters.push(Box::new(GeminiCliAdapter::new(self.gemini_dir())));
+        }
+        if wanted(Source::Zed) && (self.zed_db.is_some() || self.zed_db().is_file()) {
+            adapters.push(Box::new(ZedAdapter::new(self.zed_db())));
         }
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {

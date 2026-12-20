@@ -63,6 +63,10 @@ flowchart TD
 
 ## From session to revision
 
+The Tier-1 read-only adapters are `T3Adapter`, `CodexAdapter`, `ClaudeAdapter`, `OpenCodeAdapter`, [`GeminiCliAdapter`](../crates/tv-adapters/src/gemini_cli.rs), and [`ZedAdapter`](../crates/tv-adapters/src/zed.rs). The Gemini CLI adapter replays JSONL recordings and reads legacy JSON files. The Zed adapter reads thread metadata from a SQLite snapshot during discovery and decodes JSON or zstd-compressed JSON when loading a thread.
+
+The CLI reserves all six source names when selecting [plugins](plugin-protocol.md#discovery-and-selection). By default, `doctor` checks for the Gemini CLI directory and the Zed database file without opening either source. Explicit `--gemini-dir` and `--zed-db` paths run discovery and report counts or errors.
+
 1. **Collect.** Select one source via `tracevault collect` (or batch-ingest new/updated sessions with `tracevault sync`). A T3 thread automatically pulls in linked Codex sessions by native reference; if none load, `--heuristic-link` can match a Codex session by working directory, timing, and text similarity. The [linker](../crates/tv-adapters/src/linker.rs) computes the case ID as `<YYYY-MM-DD>_<source>_<8-hex-sha256>`, taking the primary creation date, source name, and first 8 hex digits of SHA-256 over `source:native_id`. Each collection increments the revision number.
 2. **Stage and index.** The [packager](../crates/tv-adapters/src/packager.rs) enforces `exclude_paths` globs, preserves separate source artifacts, orders events by timestamp, source, and input position, and redacts text before offloading large values. It distills a case card, records both SHA-256 and BLAKE3 per file, persists any `allow_export = false` repository veto on the manifest, and publishes the revision directory atomically by rename. SQLite stores the manifest SHA-256, classification, export flag, and (when not `vault_only`) a searchable summary.
 3. **Upload and verify.** The [CLI](../crates/tv-cli/src/commands/revision.rs) validates the staged tree and manifest against SQLite (case ID, revision, manifest SHA-256, and classification). In [`workflow.rs`](../crates/tv-vault/src/workflow.rs), `check_staging` first enforces the **128 MiB** pre-upload plaintext cap on the manifest and every staged file, then uploads missing or corrupt objects (reusing valid deduplicated objects). `verify_uploaded_objects` reads back, decrypts, and verifies both BLAKE3 and SHA-256 on every newly uploaded object **before** `publish_and_verify_ref` writes the encrypted manifest reference (`put_ref` acts as the atomic commit point), verifies the reference on read-back, and stores the verification proof (`put_proof`). The CLI then runs [`complete_primary_verification`](../crates/tv-index/src/sqlite/writer.rs) in a single SQLite transaction to record sanitized object digests, advance `Distilled` through `UploadedPrimary` to `RestoredVerified`, update `latest_verified_revision`, and save `snapshot_id` + `verified_at`. Pass `--purge-staging` (or run `tracevault purge-staging` later) to remove verified plaintext staging directories without touching native client sessions.
@@ -152,7 +156,7 @@ User-wide defaults live at `<vault_home>/policy.toml`, and optional remote/cloud
     └── distilled/card.json
 ```
 
-- **Staging** retains plaintext after verification by default so you can inspect or re-upload locally: T3 and OpenCode store session-specific SQLite exports, Codex and Claude Code preserve original source file bytes, and plugins save their complete `load` response. Run `tracevault upload-and-verify --purge-staging`, `tracevault sync --upload --purge-staging`, or `tracevault purge-staging` to delete verified staging copies while leaving native client databases untouched.
+- **Staging** retains plaintext after verification by default so you can inspect or re-upload locally. T3, OpenCode, and Zed store session-specific SQLite exports. Codex, Claude Code, and Gemini CLI preserve original source file bytes. Plugins save their complete `load` response. Run `tracevault upload-and-verify --purge-staging`, `tracevault sync --upload --purge-staging`, or `tracevault purge-staging` to delete verified staging copies while leaving native client databases untouched.
 - **Read cache** stores only verified `sanitized/` and `distilled/` files needed for reads, targets `256 MiB`, and evicts older entries by modification time (`mtime`).
 - **Digest split:** A blob filename is the **SHA-256** of its full redacted content; its CAS object path uses **BLAKE3**.
 
@@ -195,7 +199,7 @@ TraceVault and Zed Delta / DeltaDB operate at complementary layers rather than c
 | **Zed Delta / DeltaDB** | Collaborative team workflow | Live code review, sharing work between commits, and replacing pull requests while code is being written. |
 | **TraceVault** | Local-first split-key archive & AI-lab data plane | Post-quantum (`age::pq`) split-key isolation, monotonic `client_nda` / `vault_only` governance, verified off-machine backups, rights-gated dataset exports (`Parquet`, `ATIF-v1.6`, `SFT`, `DPO`, `RLVR`, `SWE-bench`), and Fix Ladder failure improvement across heterogeneous coding agents. |
 
-Use a live-review layer while collaborating on in-progress code, and TraceVault to preserve, search, govern, and learn from completed trajectories across all your coding agents. Planned post-v0.2 adapters and interoperability tracks are listed in the [roadmap](roadmap.md).
+Use a live-review layer while collaborating on in-progress code, and TraceVault to preserve, search, govern, and learn from completed trajectories across all your coding agents. The [roadmap](roadmap.md) covers the native Zed adapter and planned Agent Client Protocol interoperability.
 
 ## Server interfaces
 

@@ -221,3 +221,27 @@ pub fn default_claude_dir() -> PathBuf {
 pub fn default_opencode_db() -> PathBuf {
     default_home_dir().join(".local/share/opencode/opencode.db")
 }
+
+/// Default Gemini CLI project directory containing chat recordings.
+#[must_use]
+pub fn default_gemini_dir() -> PathBuf {
+    default_home_dir().join(".gemini/tmp")
+}
+
+/// Default Zed agent thread database for the current platform.
+#[must_use]
+pub fn default_zed_db() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        default_home_dir().join("Library/Application Support/Zed/threads/threads.db")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        env::var_os("XDG_DATA_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| default_home_dir().join(".local/share"))
+            .join("zed/threads/threads.db")
+    }
+}

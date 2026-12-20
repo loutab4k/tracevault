@@ -40,6 +40,7 @@ tv-vault = { workspace = true, features = ["raw-custody", "cloud-backends", "rem
 
 [dev-dependencies]
 insta.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [package.metadata.binstall]
