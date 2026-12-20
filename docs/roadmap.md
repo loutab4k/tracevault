@@ -1,53 +1,74 @@
 # TraceVault Roadmap
 
-Items marked **Shipped in `0.2.0-dev`** are available in the development workspace. The remaining work is planned for after v0.2.
+**Product priority:** TraceVault exists first and foremost to accumulate high-value trajectory data and recursively improve LLMs. This roadmap is ordered for **minimum friction and fastest time to a daily-usable working loop** — everything not on that critical path is explicitly deferred to later phases.
 
-## Stage 6 and beyond
+## Already Shipped in `0.2.0-dev`
 
-### 1. Offline model catalog and cost attribution (`anomalyco/models.dev`)
+- **Six Tier-1 read-only adapters + Tier-2 plugin protocol:** `T3Adapter`, `CodexAdapter`, `ClaudeAdapter`, `OpenCodeAdapter`, [`GeminiCliAdapter`](../crates/tv-adapters/src/gemini_cli.rs) (JSONL + legacy JSON replay, subagents), and [`ZedAdapter`](../crates/tv-adapters/src/zed.rs) (read-only SQLite snapshot, JSON + zstd).
+- **Security & storage core:** Linear-time redaction (`tv-redact`), split-key post-quantum CAS vault (`tv-vault`), FTS5 SQLite index + LRU cache (`tv-index`), `<untrusted_case_data>` gateway & stdio MCP (`tv-gateway`), self-hosted `tracevaultd` daemon, and CLI + `ratatui` TUI (`tv-cli`).
+- **Baseline export & improvement:** Parquet/ATIF-v1.6/SFT/DPO/RLVR/SWE-bench exports (`tv-export`) and deterministic failure clustering, Fix Ladder drafts, and holdout splits (`tv-improve`).
 
-- **Goal:** Normalize heterogeneous client model identifiers into a single `canonical_model_id`, expose context-window limits, and compute per-case and loop-burn cost estimates (`estimated_cost_usd`) inside `tracevault tui` and `tv-improve`.
-- **Design constraints:**
-  - Based on the MIT-licensed [`anomalyco/models.dev`](https://github.com/anomalyco/models.dev) registry.
-  - **Zero network calls by default:** ships/reads an optional local snapshot (`catalog.json` or provider shards) refreshed only on explicit operator command with SHA-256 verification and `If-None-Match` caching.
+---
 
-### 2. Native `ZedAdapter` (Tier-1) and ACP compatibility
+## Phase 1 — Working Daily Loop (Minimum Friction, Next)
 
-- **Shipped in `0.2.0-dev`** — [`ZedAdapter`](../crates/tv-adapters/src/zed.rs) reads local agent threads from a read-only SQLite snapshot and supports both JSON and zstd-compressed JSON.
-- **Planned** — Explore Agent Client Protocol (ACP) interoperability so clients can share sessions without a separate database adapter for each storage format.
+Goal: accumulate real trajectories automatically with zero daily friction and run an end-to-end, measurable recursive LLM improvement loop.
 
-### 3. Deterministic simulated LLM driver and simulation testing
+### 1.1 Zero-friction production rollout & isolated development (`tv-cli`, `skills/`)
 
-- **Goal:** Make both the improvement pipeline and distributed vault invariants deterministically testable in CI without spending live tokens or relying on flaky timing.
-- **Planned tracks:**
-  - **Simulated LLM driver (`opencode-drive` pattern):** Reproducible mock/recorded LLM driver for a future live `tv-improve` loop (with strict `Proposer != Evaluator` separation on `benchmark_candidate` cases).
-  - **Fault-injection simulation (`turmoil` / `anomalyco/tear`):** Deterministic simulation of network partitions, mid-upload crashes between `put_object` and `put_ref`, concurrent `collect` + `vault_only` ratchets, and secondary replication recovery across `tv-vault` and `tracevaultd`.
+- **Prod vs. dev isolation & pinned releases:** Run daily archival from a pinned `stable` release binary installed through a declarative package manager (Homebrew formula or `mise` GitHub release with SHA-256 + `gh attestation verify` and instant version rollback, borrowing the channel/rollback discipline without a custom release service or self-updater) writing to `~/.local/share/tracevault`, while all active development and tests use ephemeral `--vault-home` directories or read-only snapshots of eligible `own_open`/`own_private` cases — never opening the live archive for writes from WIP branches.
+- **Fail-closed policies before autopilot:** Seed `~/.local/share/tracevault/policy.toml` (`own_private`, `allow_export = false`) and drop `.archive-policy.toml` (`data_rights = "client_nda"`) into client/NDA repos once, so automated collection can never leak sensitive work into FTS5, exports, or `tv-improve`.
+- **Silent background ingestion (`launchd`/cron):** Run `~/.local/bin/tracevault sync --upload --purge-staging` (optionally with `--secondary-dir`) every ~2 hours at low I/O priority so trajectories accumulate automatically before client retention expires (such as Gemini CLI's 30-day window) without blocking active agents or colliding with manual `tracevault tui` sessions.
+- **Reversible upgrades:** Snapshot `index.sqlite` before schema migrations and surface compatibility checks in `doctor` so stable binary upgrades remain one-command and instantly reversible.
+- **Agent Skill (`SKILL.md`):** Ship a single compact `SKILL.md` (`anthropics/skills` format) teaching external agents the safe `search_cases -> read_case` workflow, pagination handling, and `<untrusted_case_data>` isolation rules.
 
-### 4. Optional native / WASM visual explorer (long horizon)
+### 1.2 Recursive improvement core (`tv-improve`)
 
-- **Goal:** Keep the CLI and `ratatui` TUI as the primary, always-available interface, while exploring an optional graphical inspector for long trajectory trees, diffs, and evaluation graphs directly on top of the existing `tv-gateway` and `tv-index` Rust crates.
-- **Candidates under consideration:**
-  - [`zed-industries/gpui`](https://github.com/zed-industries/gpui) (Apache-2.0, native + WASM).
-  - [`anomalyco/rune`](https://github.com/anomalyco/rune) (MIT, headless rendering + accessible element tree for automated agent UI verification).
+- **Trajectory & trigger scoring:** Add deterministic tool-trajectory comparison modes (`EXACT` / `IN_ORDER` / `ANY_ORDER`, following `TrajectoryEvaluator`) and rule/skill trigger measurement (`google/skill-reach`).
+- **Deterministic simulated driver (`opencode-drive` pattern):** Add a reproducible mock/recorded LLM driver so the full improvement pipeline runs in CI with zero live tokens and zero timing flakiness.
+- **Fault-isolated `Proposer != Evaluator` loop:** Implement the 4-stage scenario evaluation loop (`Understanding -> Ideation -> Rollout -> Judgment`, following `safety-research/bloom`) over `benchmark_candidate` / searchable cases using the `NeMo Gym v0.7.0` runner discipline — separate run orchestration from the agent loop, record infrastructure failures as neutral facts, and save partial checkpoints so environment faults never corrupt rule scores.
+- **One OpenAI-compatible client first:** Drive live local and remote runs through a single OpenAI-compatible HTTP client — covering local Apple Silicon `ml-explore/mlx` (`mlx_lm.server`, external outer loop, not a core dependency) and hosted providers without maintaining multiple vendor SDKs up front.
 
-### 5. Supply-chain hardening, continuous fuzzing, and security audit
+### 1.3 Training-ready export & cost attribution (`tv-export`, `tv-spec`, `tv-improve`, `tv-cli`)
 
-- **OSV container & vendored C scanning:** Add `google/osv-scanner` in CI to complement `cargo-deny` across `deploy/Dockerfile` layers and vendored C libraries (`bundled` SQLite, `zstd`). Never enable experimental `--call-analysis=rust` (it runs unsandboxed `build.rs`).
-- **Continuous fuzzing:** Integrate `google/clusterfuzzlite` in GitHub Actions to fuzz `tv-redact`, `tv-adapters` parsers (malformed JSONL and external plugin stdout), and `tv-daemon` HTTP routes, followed by an `oss-fuzz` application once public adoption grows.
-- **Pre-launch security audit:** Run `google/mantis` locally (`static-only` or `libkrun` microVM on Apple Silicon, exporting SARIF 2.1.0) against `tv-vault`, `tv-daemon`, and `tv-gateway`. Reuse its 3-tier deterministic deduplication with fail-closed fallback as a design reference for `tv-improve` clustering without external embeddings.
+- **ATIF v2.0 & downstream RL/eval compatibility:** Add Harbor + Google ATIF v2.0 exports (`.atif.jsonl` and `.atif.tar.zst`, unified `Action` records, TraceVault metadata under `extensions["dev.tracevault"]`, verifying schema licensing before embedding) targeting `NVIDIA-NeMo/Gym` (`gym eval reverify` to recompute rewards without re-running inference) and `NVIDIA-NeMo/RL` (GRPO/LoRA post-training), plus local MLX LoRA/DoRA fine-tuning before dedicated GPU hardware.
+- **Offline model catalog & cost attribution (`anomalyco/models.dev`):** Normalize model IDs into `canonical_model_id`, expose context-window limits, and compute `estimated_cost_usd` and loop-burn efficiency inside `tv-improve` and `tracevault tui` using an MIT-licensed local snapshot (`catalog.json` / provider shards) with **zero network calls by default** and explicit operator refresh verified by SHA-256 + `If-None-Match`.
 
-### 6. Native `GeminiCliAdapter` (`tv-adapters`)
+---
 
-- **Shipped in `0.2.0-dev`** — [`GeminiCliAdapter`](../crates/tv-adapters/src/gemini_cli.rs) reads JSONL and legacy JSON recordings under `~/.gemini/tmp/<project>/chats/`, including nested subagent recordings. It replays edits and rewinds without changing the source files.
+## Phase 2 — Production Trust & Safe Expansion (After Phase 1 Proves Value)
 
-### 7. ATIF v2.0 alignment and trajectory evaluation (`tv-export`, `tv-improve`)
+Goal: harden untrusted execution, add cloud-free privacy auditing, and lock down supply-chain and parser security once the core loop is delivering value.
 
-- **ATIF v2.0:** Align trajectory exports with Harbor + Google's ATIF v2.0 format (`.atif.jsonl` / `.atif.tar.zst`, unified `Action` records, and TraceVault-specific fields under `extensions["dev.tracevault"]`, verifying schema licensing before embedding).
-- **Live holdout evaluation & `Proposer != Evaluator`:**
-  - Add tool-trajectory comparison modes (`EXACT` / `IN_ORDER` / `ANY_ORDER`, following the `TrajectoryEvaluator` pattern) and rule/skill trigger measurement (`google/skill-reach`).
-  - Support a native Claude provider via official `anthropics/anthropic-sdk-rust` (Apache-2.0) alongside an OpenAI-compatible client, using a 4-stage scenario evaluation loop (`Understanding -> Ideation -> Rollout -> Judgment`, following `safety-research/bloom`).
+### 2.1 OS-sandboxed `PluginAdapter` & isolated patch verification (`tv-adapters`, `tv-improve`)
 
-### 8. Agent Skill, MCP evolution, and OS-sandboxed plugins (`skills/`, `tv-gateway`, `tv-adapters`)
+- **Pure-Rust plugin sandbox (`openai/codex` architecture):** Run `tracevault-adapter-*` processes inside OS-level sandboxing — Seatbelt on macOS, `bubblewrap` + `seccomp` + Landlock on Linux, and the Windows sandbox — enforcing network-denied-by-default, strict fail-closed refusal (no unsafe fallback when sandboxing is unavailable), path-substitution protection, and physical read denial for `raw.agekey` and the vault directory.
+- **Isolated `Fix Ladder` verification on macOS (`apple/container`):** Add an optional external patch-verification runner built on `apple/container` (`Containerization`) — one isolated Linux VM per run with a network allowlist and no Docker dependency.
 
-- **Agent Skill (`SKILL.md`):** Ship a compact `SKILL.md` (`anthropics/skills` format) teaching external agents the safe `search_cases -> read_case` workflow, pagination handling, and `<untrusted_case_data>` isolation rules; track **Skills over MCP** and **MCP Tasks** in `rmcp` for `tv-gateway`.
-- **OS-sandboxed `PluginAdapter`:** Implement optional OS-level sandboxing for `tracevault-adapter-*` processes following `anthropics/sandbox-runtime` (ASRT) principles — Seatbelt (`sandbox-exec`) on macOS and `bubblewrap` + `seccomp` + network namespace on Linux — enforcing network-denied-by-default and physically blocking read access to `raw.agekey` and the vault directory.
+### 2.2 Cloud-free NDA audit & native Claude provider (`tv-improve`, `tv-redact`)
+
+- **Local policy/NDA second-tier audit:** Allow wiring local open-weights `openai/gpt-oss-safeguard-20b` (Apache-2.0) as an optional second-tier check for `client_nda` leaks and policy compliance without sending cases to external APIs.
+- **Native Claude provider:** Add official `anthropics/anthropic-sdk-rust` (Apache-2.0) alongside the OpenAI-compatible client for teams running Claude directly as Proposer or Evaluator.
+
+### 2.3 Supply-chain hardening, continuous fuzzing & security audit
+
+- **OSV container & vendored C scanning:** Add `google/osv-scanner` in CI across `deploy/Dockerfile` layers and vendored C libraries (`bundled` SQLite, `zstd`), without experimental `--call-analysis=rust` (runs unsandboxed `build.rs`).
+- **Continuous fuzzing:** Integrate `google/clusterfuzzlite` in GitHub Actions for `tv-redact`, `tv-adapters`, and `tv-daemon` HTTP routes, followed by `oss-fuzz` once public adoption grows.
+- **Pre-launch security audit:** Run `google/mantis` locally (`static-only` or `libkrun` microVM on Apple Silicon, SARIF 2.1.0) against `tv-vault`, `tv-daemon`, and `tv-gateway`, reusing its 3-tier deterministic deduplication with fail-closed fallback as a clustering reference.
+
+---
+
+## Phase 3 — Scale, Interop & Optional Surfaces (Deferred Until Needed)
+
+Items kept intentionally out of the critical path until real usage demands them:
+
+- **Distributed fault-injection simulation (`turmoil` / `anomalyco/tear`):** Deterministically simulate network partitions, mid-upload crashes between `put_object` and `put_ref`, concurrent `collect` + `vault_only` ratchets, and secondary replication recovery across `tv-vault` and `tracevaultd`.
+- **Gateway secret boundary & MCP evolution (`tracevaultd`, `tv-gateway`):** Follow the `OpenShell` (formerly NVIDIA, now CNCF Sandbox) principle of injecting credentials strictly at the gateway boundary so agent processes can never physically observe real secrets; track **Skills over MCP** and **MCP Tasks** in `rmcp`.
+- **Agent Client Protocol (ACP) interoperability:** Standardize session capture with ACP-speaking clients to reduce per-client storage adapters over time.
+- **Optional native / WASM visual explorer:** Keep CLI and `ratatui` TUI primary; explore [`zed-industries/gpui`](https://github.com/zed-industries/gpui) (Apache-2.0) or [`anomalyco/rune`](https://github.com/anomalyco/rune) (MIT) for graphical inspection of long trajectory trees and evaluation graphs.
+
+---
+
+## Explicit Non-Goals (Excluded from Core Rust Crates)
+
+- Do **not** add to `crates/` dependencies or plan into the Rust core: `NVIDIA-NeMo/Curator`, Apple `Foundation Models` / `Evaluations`, `apple/pkl` (configuration remains `TOML`), `openai/openai-agents-python`, or embedded Swift/Python runtimes.
