@@ -161,7 +161,7 @@ jobs:
               raise SystemExit("Unresolved Homebrew placeholder")
           (dist / "tracevault.rb").write_text(formula)
       - run: ruby -c dist/tracevault.rb
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: 'dist/*.tar.gz'
       - name: Publish the verified tag
@@ -208,7 +208,7 @@ jobs:
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.image.outputs.digest }}
