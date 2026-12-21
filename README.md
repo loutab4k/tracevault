@@ -210,7 +210,7 @@ Workstations can target a remote `tracevaultd` directly with `--vault-url https:
 | `export` | Write rights-filtered Parquet, ATIF-v1.6, SFT, DPO, RLVR, or SWE-bench datasets |
 | `improve` | Run `cluster`, `propose`, or `eval` over searchable failure cards |
 | `replicate`, `gc` | Replicate verified ciphertext to secondary storage; preview retention blockers (`gc` defaults to dry-run; `--execute` locked exit `2`) |
-| `mcp`, `completions` | Serve read-only sanitized `search_cases` and `read_case` over `rmcp` stdio; emit shell completion scripts |
+| `mcp`, `skills`, `completions` | Serve read-only sanitized `search_cases` and `read_case` over `rmcp` stdio; print the version-matched `SKILL.md` (`skills get`); emit shell completion scripts |
 
 Global options include `--vault-home`, `--vault-dir`, `--vault-url` (with `--vault-token-env` / `--vault-token-file`), and `--json`. The daemon binary also provides `tracevaultd healthcheck` for unauthenticated `/healthz` probes.
 
@@ -244,6 +244,7 @@ TraceVault is a 10-crate pure Rust 2024 workspace with `unsafe_code = "forbid"`,
 | [Privacy and data rights](docs/privacy-and-data-rights.md) | `.archive-policy.toml`, monotonic ratcheting, `vault_only`, redaction gate, export authorization |
 | [Self-hosting](docs/self-hosting.md) | Deploying `tracevaultd` with systemd or Docker Compose, ZFS, Nginx TLS, replication, HTTP MCP |
 | [Plugin protocol](docs/plugin-protocol.md) | Writing a `tracevault-adapter-<name>` executable (plus [sample plugin](examples/plugins/tracevault-adapter-sample)) |
+| [Agent skill](skills/tracevault/SKILL.md) | Version-matched `SKILL.md` guide (`tracevault skills get`) for safe `search_cases` → `read_case` usage |
 | [Roadmap](docs/roadmap.md) | Shipped adapters and plans for ACP interoperability, ATIF v2.0, an offline model catalog, and sandboxed plugins |
 | [Demo tape](docs/demo.tape) | Reproducible VHS terminal recording script (`discover` → `collect` → `upload-and-verify` → `search` → `tui` → `export`) |
 | [Security](SECURITY.md) | Vulnerability reporting, split-key custody, release isolation & attestations, local hardening, scoped HTTP auth |

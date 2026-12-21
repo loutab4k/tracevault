@@ -8,6 +8,7 @@ Current [workspace version](Cargo.toml): `0.2.0-dev`.
 
 ### Added
 
+- **`tracevault skills get` and [`skills/tracevault/SKILL.md`](skills/tracevault/SKILL.md)** — Ship a version-matched Agent Skills document teaching external agents safe `search_cases` → `read_case` retrieval, pagination, bare 64-hex `blob_ref` rules, and `<untrusted_case_data>` isolation without touching the vault on disk.
 - **`GeminiCliAdapter`** — Read local Gemini CLI JSONL and legacy JSON chats, including subagent recordings, edits, and rewinds.
 - **`ZedAdapter`** — Read JSON and zstd-compressed agent threads from a read-only snapshot of Zed's SQLite database.
 - **CLI and health checks** — Select `gemini-cli` or `zed` in `discover` and `sync`, or collect by `--gemini-session` or `--zed-thread`. Pass `--gemini-dir` or `--zed-db` to `doctor` to check discovery. The CLI reserves both source names against plugin collisions.

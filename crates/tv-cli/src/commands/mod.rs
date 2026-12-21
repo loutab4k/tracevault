@@ -5,6 +5,7 @@ mod improve_cmd;
 mod query_cmd;
 mod replicate_cmd;
 mod revision;
+mod skills_cmd;
 mod staging;
 mod sync_cmd;
 
@@ -30,6 +31,7 @@ pub use self::query_cmd::{ReadArgs, SearchArgs};
 use self::query_cmd::{cmd_gc, cmd_list, cmd_read, cmd_search, cmd_status};
 pub use self::replicate_cmd::{ReplicateArgs, SecondaryArgs};
 use self::revision::{cmd_scrub, cmd_upload_and_verify};
+pub use self::skills_cmd::{SkillsArgs, SkillsCommand};
 pub use self::sync_cmd::SyncArgs;
 use crate::doctor::run_with_sources;
 use crate::paths::{VaultPaths, initialize};
@@ -196,6 +198,8 @@ pub enum Command {
     Tui,
     /// Serve read-only, sanitized MCP tools over standard I/O.
     Mcp,
+    /// Print the version-matched agent skill document.
+    Skills(SkillsArgs),
     /// Write a shell completion script to standard output.
     Completions {
         /// Shell to generate completions for.
@@ -355,6 +359,7 @@ async fn execute(paths: &VaultPaths, command: Command, as_json: bool) -> Command
                 .map_err(failure)?;
             Ok(String::new())
         }
+        Command::Skills(args) => skills_cmd::run(&args, as_json),
         Command::Completions { shell } => completions(shell),
         Command::Doctor(inputs) => {
             let report = run_with_sources(paths, &inputs).await;

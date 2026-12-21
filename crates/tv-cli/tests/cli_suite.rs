@@ -5,6 +5,7 @@ mod pre_flight;
 mod protection;
 mod remote;
 mod replication;
+mod skills;
 mod sources;
 mod workflow;
 
