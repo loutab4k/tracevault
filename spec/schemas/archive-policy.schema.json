@@ -43,6 +43,20 @@
         "type": "string"
       },
       "default": []
+    },
+    "repo_rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PolicyRule"
+      },
+      "default": []
+    },
+    "path_rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PolicyRule"
+      },
+      "default": []
     }
   },
   "additionalProperties": false,
@@ -60,6 +74,56 @@
       "enum": [
         "normal",
         "secret"
+      ]
+    },
+    "PolicyRule": {
+      "description": "A monotonic policy overlay matched against a repository ID or working directory.\nRules can only tighten rights, sensitivity, redaction, exclusions, or veto export.",
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "data_rights": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataRights"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_sensitivity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sensitivity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allow_export": {
+          "type": "boolean"
+        },
+        "redact_extra_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "exclude_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern"
       ]
     }
   }

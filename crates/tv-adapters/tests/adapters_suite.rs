@@ -25,6 +25,8 @@ mod clients;
 mod distiller;
 #[path = "adapters_suite/edge_cases.rs"]
 mod edge_cases;
+#[path = "adapters_suite/pre_flight.rs"]
+mod pre_flight;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -314,6 +316,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
         updated_at: "2026-12-03T10:00:00Z".to_owned(),
         models: Vec::new(),
         linked_native_ids: Vec::new(),
+        parent_session_id: None,
         first_user_text: String::new(),
         outcome: "unknown".to_owned(),
         raw_artifact: RawArtifactPayload {
@@ -450,6 +453,7 @@ fn sample_session() -> Result<SourceSession, tv_spec::SpecError> {
         updated_at: String::new(),
         models: Vec::new(),
         linked_native_ids: Vec::new(),
+        parent_session_id: None,
         first_user_text: String::new(),
         outcome: "success".into(),
         raw_artifact: RawArtifactPayload {

@@ -1,14 +1,18 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde_json::Value;
 use tv_spec::{Actor, CaseCard, CaseId, CaseMetrics, EventSpan, EventType};
 
 use crate::hash::{parse_iso_epoch_ms, truncate_chars};
+
+const EVENT_SCAN_CHARS: usize = 4096;
 
 struct DistillerPatterns {
     stack_hints: Vec<(&'static str, Regex)>,
     error_tags: Vec<(&'static str, Regex)>,
     verify_cmd: Regex,
+    verify_tool_cmd: Regex,
 }
 
 fn patterns() -> Option<&'static DistillerPatterns> {
@@ -52,10 +56,15 @@ fn patterns() -> Option<&'static DistillerPatterns> {
         for (name, pat) in error_specs {
             error_tags.push((name, Regex::new(pat).ok()?));
         }
+        let verify_tool_cmd = Regex::new(
+            r"(?i)^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:env\s+)?)(?:cargo\s+(?:test|nextest|clippy|check|fmt|deny|build|kani)|(?:python[23]?\s+-m\s+|uv\s+run\s+)?(?:pytest|ruff|mypy|flake8)|(?:npm|pnpm|yarn|bun)\s+(?:test|check|lint|typecheck|build|run\s+(?:test|lint|check|typecheck|build))|(?:npx|bunx)\s+(?:vitest|jest|tsc|eslint|biome)|vitest|jest|tsc|eslint|biome|go\s+(?:test|vet|build)|golangci-lint|shellcheck|shfmt|make\s+(?:test|check|lint)|just\s+(?:test|check|lint)|deno\s+(?:test|check|lint)|swift\s+test|dotnet\s+test|rspec)\b",
+        )
+        .ok()?;
         Some(DistillerPatterns {
             stack_hints,
             error_tags,
             verify_cmd: Regex::new(r"(?m)^\$\s+(.{3,200})$").ok()?,
+            verify_tool_cmd,
         })
     })
     .as_ref()
@@ -66,6 +75,7 @@ pub struct DistillInput<'a> {
     pub case_id: &'a CaseId,
     pub title: &'a str,
     pub repo_id: Option<&'a str>,
+    pub parent_session_id: Option<&'a str>,
     pub outcome: &'a str,
     pub models: &'a [String],
     pub events: &'a [EventSpan],
@@ -98,25 +108,117 @@ fn calc_duration_sec(events: &[EventSpan]) -> u64 {
     }
 }
 
-fn detect_tags(corpus: &str, specs: &[(&'static str, Regex)]) -> Vec<String> {
-    specs
-        .iter()
-        .filter(|(_, re)| re.is_match(corpus))
-        .map(|(name, _)| (*name).to_owned())
-        .collect()
+fn slice_prefix_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
 }
 
-fn extract_verification_commands(events: &[EventSpan], verify_re: &Regex) -> Vec<String> {
+fn is_error_tag_eligible(event: &EventSpan) -> bool {
+    event.event_type == EventType::Error || event.exit_code.is_some_and(|code| code != 0)
+}
+
+fn scan_tags_streaming(
+    events: &[EventSpan],
+    pats: &DistillerPatterns,
+) -> (Vec<String>, Vec<String>) {
+    let mut stack_found = vec![false; pats.stack_hints.len()];
+    let mut error_found = vec![false; pats.error_tags.len()];
+    let mut stack_remaining = pats.stack_hints.len();
+    let mut error_remaining = pats.error_tags.len();
+
+    for ev in events {
+        if stack_remaining == 0 && error_remaining == 0 {
+            break;
+        }
+        let sample = slice_prefix_chars(&ev.content, EVENT_SCAN_CHARS);
+        if stack_remaining > 0 {
+            for (idx, (_, re)) in pats.stack_hints.iter().enumerate() {
+                if !stack_found[idx] && re.is_match(sample) {
+                    stack_found[idx] = true;
+                    stack_remaining -= 1;
+                }
+            }
+        }
+        if error_remaining > 0 && is_error_tag_eligible(ev) {
+            for (idx, (_, re)) in pats.error_tags.iter().enumerate() {
+                if !error_found[idx] && re.is_match(sample) {
+                    error_found[idx] = true;
+                    error_remaining -= 1;
+                }
+            }
+        }
+    }
+
+    let stack = pats
+        .stack_hints
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| stack_found[*idx])
+        .map(|(_, (name, _))| (*name).to_owned())
+        .collect();
+    let error_tags = pats
+        .error_tags
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| error_found[*idx])
+        .map(|(_, (name, _))| (*name).to_owned())
+        .collect();
+    (stack, error_tags)
+}
+
+fn push_unique_command(cmds: &mut Vec<String>, raw: &str) -> bool {
+    let cmd = truncate_chars(raw.trim(), 200);
+    if cmd.len() < 3 || cmds.iter().any(|existing| existing == &cmd) {
+        return false;
+    }
+    cmds.push(cmd);
+    cmds.len() >= 6
+}
+
+fn extract_json_command_str(value: &Value) -> Option<&str> {
+    let obj = value.as_object()?;
+    for key in ["command", "cmd", "CommandLine", "command_line"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some(s);
+        }
+    }
+    for nested_key in ["input", "arguments", "params"] {
+        if let Some(nested) = obj.get(nested_key)
+            && let Some(found) = extract_json_command_str(nested)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_verification_commands(events: &[EventSpan], pats: &DistillerPatterns) -> Vec<String> {
     let mut cmds = Vec::new();
     for ev in events {
         if ev.actor != Actor::Tool && ev.event_type != EventType::ToolCall {
             continue;
         }
-        for caps in verify_re.captures_iter(&ev.content) {
-            let cmd = caps.get(1).map_or("", |m| m.as_str()).trim();
-            if !cmd.is_empty() && !cmds.iter().any(|existing| existing == cmd) {
-                cmds.push(cmd.to_owned());
-                if cmds.len() >= 6 {
+        for caps in pats.verify_cmd.captures_iter(&ev.content) {
+            let cmd = caps.get(1).map_or("", |m| m.as_str());
+            if push_unique_command(&mut cmds, cmd) {
+                return cmds;
+            }
+        }
+        let trimmed = ev.content.trim_start();
+        if ev.event_type == EventType::ToolCall
+            && trimmed.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            && let Some(raw_cmd) = extract_json_command_str(&parsed)
+        {
+            for segment in raw_cmd.split(['\n', ';']).flat_map(|part| part.split("&&")) {
+                let candidate = segment.trim();
+                if pats.verify_tool_cmd.is_match(candidate)
+                    && push_unique_command(&mut cmds, candidate)
+                {
                     return cmds;
                 }
             }
@@ -138,16 +240,20 @@ fn failed_rust_tool(event: &EventSpan) -> bool {
     )
 }
 
+fn sum_tokens(events: &[EventSpan]) -> Option<u64> {
+    let mut total = 0_u64;
+    let mut seen = false;
+    for ev in events {
+        if let Some(tokens) = ev.tokens {
+            total = total.saturating_add(tokens);
+            seen = true;
+        }
+    }
+    seen.then_some(total)
+}
+
 impl CardDistiller for DeterministicCardDistiller {
     fn distill(&self, input: &DistillInput<'_>) -> CaseCard {
-        let corpus = input
-            .events
-            .iter()
-            .take(80)
-            .map(|e| truncate_chars(&e.content, 600))
-            .collect::<Vec<_>>()
-            .join("\n");
-
         let goal = input
             .events
             .iter()
@@ -157,17 +263,21 @@ impl CardDistiller for DeterministicCardDistiller {
                 |e| truncate_chars(&e.content, 320).trim().to_owned(),
             );
 
-        let what_worked = input
-            .events
-            .iter()
-            .rev()
-            .find(|e| {
-                e.actor == Actor::Assistant
-                    && e.event_type == EventType::Message
-                    && !e.content.trim().is_empty()
-            })
-            .map(|e| vec![truncate_chars(e.content.trim(), 360)])
-            .unwrap_or_default();
+        let what_worked = if input.outcome == "success" {
+            input
+                .events
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.actor == Actor::Assistant
+                        && e.event_type == EventType::Message
+                        && !e.content.trim().is_empty()
+                })
+                .map(|e| vec![truncate_chars(e.content.trim(), 360)])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let dead_ends: Vec<String> = input
             .events
@@ -182,17 +292,13 @@ impl CardDistiller for DeterministicCardDistiller {
         let (mut stack, mut error_tags, verification_commands) = patterns().map_or_else(
             || (Vec::new(), Vec::new(), Vec::new()),
             |pats| {
-                (
-                    detect_tags(&corpus, &pats.stack_hints),
-                    detect_tags(&corpus, &pats.error_tags),
-                    extract_verification_commands(input.events, &pats.verify_cmd),
-                )
+                let (s, e) = scan_tags_streaming(input.events, pats);
+                let v = extract_verification_commands(input.events, pats);
+                (s, e, v)
             },
         );
 
-        if !stack.iter().any(|name| name == "rust")
-            && input.events.iter().take(80).any(failed_rust_tool)
-        {
+        if !stack.iter().any(|name| name == "rust") && input.events.iter().any(failed_rust_tool) {
             stack.push("rust".to_owned());
         }
 
@@ -214,6 +320,7 @@ impl CardDistiller for DeterministicCardDistiller {
             case_id: input.case_id.clone(),
             title: truncate_chars(input.title, 180),
             repo_id: input.repo_id.map(str::to_owned),
+            parent_session_id: input.parent_session_id.map(str::to_owned),
             stack,
             goal,
             outcome: input.outcome.to_owned(),
@@ -226,6 +333,9 @@ impl CardDistiller for DeterministicCardDistiller {
                 tool_calls: u64::try_from(tool_calls).unwrap_or(u64::MAX),
                 duration_sec: calc_duration_sec(input.events),
                 models: input.models.to_vec(),
+                total_tokens: sum_tokens(input.events),
+                canonical_models: Vec::new(),
+                estimated_cost_micros: None,
             },
         }
     }

@@ -1,6 +1,7 @@
 mod analysis;
 mod explorer;
 mod pipeline;
+mod pre_flight;
 mod protection;
 mod remote;
 mod replication;
@@ -107,11 +108,18 @@ fn collect_failure(
     } else {
         "TLS provenance"
     };
-    let event = serde_json::json!({
+    let user_event = serde_json::json!({
         "type":"user", "uuid":"u1", "timestamp":"2026-12-03T10:00:00Z",
-        "message":{"role":"user","content":content}
+        "message":{"role":"user","content":"Check failure"}
     });
-    fs::write(dir.join(format!("{name}.jsonl")), event.to_string())?;
+    let tool_error = serde_json::json!({
+        "type":"user", "uuid":"u2", "timestamp":"2026-12-03T10:00:05Z",
+        "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":content}]}
+    });
+    fs::write(
+        dir.join(format!("{name}.jsonl")),
+        format!("{user_event}\n{tool_error}\n"),
+    )?;
     let result = cli.json(&[
         "collect",
         "--claude-session",

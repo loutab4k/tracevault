@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 use tv_export::{ExportError, ExportFilter, ExportFormat, ExportRequest, VaultTrajectoryExporter};
 use tv_index::SqliteIndex;
-use tv_spec::{ArchivePolicy, CaseId};
+use tv_spec::CaseId;
 
 use super::{CliDataRights, CommandResult, failure, invalid_argument, json_output, open_primary};
 use crate::paths::VaultPaths;
@@ -79,10 +79,10 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
         allowed_rights: args.allow_rights.into_iter().map(Into::into).collect(),
     };
     request.validate().map_err(export_error)?;
-    let policy = paths.load_policy().map_err(invalid_argument)?;
-    let policy_allow_export = policy
+    let validated_policy = paths.load_validated_policy().map_err(invalid_argument)?;
+    let policy_allow_export = validated_policy
         .as_ref()
-        .map_or(args.allow_export, ArchivePolicy::allow_export);
+        .map_or(args.allow_export, |(policy, _)| policy.allow_export());
     if !policy_allow_export {
         return Err(export_error(ExportError::RightsViolation));
     }
@@ -100,8 +100,16 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     };
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
     let (vault, keys) = open_primary(paths)?;
-    let report = VaultTrajectoryExporter::new(index, vault, keys)
-        .with_filter(filter)
+    let mut exporter = VaultTrajectoryExporter::new(index, vault, keys).with_filter(filter);
+    if let Some((policy, rules)) = validated_policy
+        && !policy.repo_rules().is_empty()
+    {
+        let allowed_rights = request.allowed_rights.clone();
+        exporter = exporter.with_repo_export_veto(move |repo_id| {
+            rules.vetoes_repo_export_for_rights(&policy, repo_id, &allowed_rights)
+        });
+    }
+    let report = exporter
         .export_report(&request)
         .await
         .map_err(export_error)?;

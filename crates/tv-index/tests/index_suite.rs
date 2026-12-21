@@ -58,6 +58,7 @@ fn sample_write(
             models: Some(vec!["gpt-5".to_owned()]),
             home_rules_sha: None,
             dotfiles_sha: None,
+            parent_session_id: None,
         },
         signals: CaseSignals {
             outcome: "success".to_owned(),
@@ -75,6 +76,7 @@ fn sample_write(
         case_id: cid,
         title: title.to_owned(),
         repo_id: Some("github.com/acme/demo".to_owned()),
+        parent_session_id: None,
         stack: vec!["rust".to_owned()],
         goal: format!("Goal for {title}"),
         outcome: "success".to_owned(),
@@ -87,6 +89,9 @@ fn sample_write(
             tool_calls: 2,
             duration_sec: 30,
             models: vec!["gpt-5".to_owned()],
+            total_tokens: None,
+            canonical_models: Vec::new(),
+            estimated_cost_micros: None,
         },
     };
 

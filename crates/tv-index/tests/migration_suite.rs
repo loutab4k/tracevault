@@ -320,3 +320,212 @@ fn newer_schema_is_rejected_without_downgrading_it() -> TestResult {
     assert!(!db.table_exists(None, "case_error_tags")?);
     Ok(())
 }
+
+fn create_v1_index(path: &std::path::Path) -> TestResult {
+    let db = Connection::open(path)?;
+    db.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE cases (
+            case_id TEXT PRIMARY KEY,
+            latest_revision INTEGER NOT NULL,
+            latest_verified_revision INTEGER,
+            allow_export INTEGER NOT NULL DEFAULT 1,
+            data_rights TEXT NOT NULL,
+            sensitivity TEXT NOT NULL,
+            link_confidence TEXT NOT NULL,
+            repo_id TEXT,
+            outcome TEXT NOT NULL,
+            title TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            card_json TEXT NOT NULL,
+            error_tags_json TEXT NOT NULL,
+            sanitized_excerpt TEXT NOT NULL
+        );
+        CREATE TABLE revisions (
+            case_id TEXT NOT NULL REFERENCES cases(case_id),
+            revision INTEGER NOT NULL,
+            data_rights TEXT NOT NULL,
+            sensitivity TEXT NOT NULL,
+            link_confidence TEXT NOT NULL,
+            allow_export INTEGER NOT NULL DEFAULT 1,
+            original_data_rights TEXT,
+            original_sensitivity TEXT,
+            state TEXT NOT NULL,
+            snapshot_id TEXT,
+            manifest_sha256 TEXT NOT NULL,
+            verified_at TEXT,
+            sanitized_objects_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (case_id, revision)
+        );
+        CREATE TABLE artifacts (
+            artifact_id TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            storage_kind TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            raw_sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            PRIMARY KEY (artifact_id, case_id, revision)
+        );
+        CREATE TABLE case_error_tags (tag TEXT NOT NULL, case_id TEXT NOT NULL, PRIMARY KEY (tag, case_id)) WITHOUT ROWID;
+        CREATE TABLE case_fts_map (fts_rowid INTEGER PRIMARY KEY, case_id TEXT NOT NULL UNIQUE);
+        CREATE TABLE pending_purges (generation INTEGER PRIMARY KEY AUTOINCREMENT);
+        CREATE VIRTUAL TABLE cases_fts USING fts5(case_id UNINDEXED, title, goal, what_worked, dead_ends, error_tags, sanitized_excerpt);
+        INSERT INTO cases VALUES ('v1-case', 1, 1, 1, 'own_open', 'normal', 'exact', 'repo', 'success', 'V1 Title', '1', '1', '{"title":"V1 Title"}', '[]', 'v1 excerpt');
+        INSERT INTO revisions VALUES ('v1-case', 1, 'own_open', 'normal', 'exact', 1, 'own_open', 'normal', 'restored_verified', NULL, lower(hex(zeroblob(32))), '1', '{}', '1');
+        PRAGMA user_version = 1;
+        "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn v1_to_v2_migration_creates_private_backup_is_idempotent_and_supports_readonly_v1() -> TestResult
+{
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    create_v1_index(&path)?;
+
+    let ro_v1 = SqliteIndex::open_readonly(&path)?;
+    let case_id = CaseId::parse("v1-case")?;
+    let summary = ro_v1.get_case(&case_id)?.ok_or("missing v1-case")?;
+    assert_eq!(summary.title, "V1 Title");
+    assert!(!summary.benchmark_candidate);
+    assert_eq!(summary.parent_session_id, None);
+    drop(ro_v1);
+
+    let index = SqliteIndex::open(&path)?;
+    assert!(index.integrity_check()?);
+    let bak = dir.path().join("index.sqlite.v1.bak");
+    let bak_meta = std::fs::symlink_metadata(&bak)?;
+    assert!(bak_meta.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(bak_meta.nlink(), 1);
+        assert_eq!(bak_meta.permissions().mode() & 0o077, 0);
+    }
+    let bak_conn = Connection::open(&bak)?;
+    let bak_version: i64 = bak_conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(bak_version, 1);
+    let bak_title: String = bak_conn.query_row(
+        "SELECT title FROM cases WHERE case_id = 'v1-case'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(bak_title, "V1 Title");
+    drop(bak_conn);
+
+    let live_conn = Connection::open(&path)?;
+    let live_version: i64 = live_conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(live_version, 2);
+    assert!(live_conn.column_exists(None, "cases", "benchmark_candidate")?);
+    assert!(live_conn.column_exists(None, "cases", "parent_session_id")?);
+    live_conn.execute(
+        "UPDATE cases SET benchmark_candidate = 1, parent_session_id = 't3:root-1' WHERE case_id = 'v1-case'",
+        [],
+    )?;
+    drop(live_conn);
+
+    let benchmarks = index.list_benchmark_cases(10)?;
+    assert_eq!(benchmarks.len(), 1);
+    assert_eq!(benchmarks[0].case_id, case_id);
+    assert!(benchmarks[0].benchmark_candidate);
+    assert_eq!(
+        benchmarks[0].parent_session_id.as_deref(),
+        Some("t3:root-1")
+    );
+
+    index.ratchet_classification(
+        &case_id,
+        Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+    )?;
+    let restricted = index.get_case(&case_id)?.ok_or("missing restricted")?;
+    assert_eq!(restricted.title, "[vault_only]");
+    assert_eq!(restricted.parent_session_id, None);
+
+    let retry_dir = TempDir::new()?;
+    let retry_path = retry_dir.path().join("index.sqlite");
+    create_v1_index(&retry_path)?;
+    let retry_bak = retry_dir.path().join("index.sqlite.v1.bak");
+    std::fs::write(&retry_bak, b"existing-valid-backup")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&retry_bak, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let reopened = SqliteIndex::open(&retry_path)?;
+    assert!(reopened.integrity_check()?);
+    assert_eq!(std::fs::read(&retry_bak)?, b"existing-valid-backup");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let bad_dir = TempDir::new()?;
+        let bad_path = bad_dir.path().join("index.sqlite");
+        create_v1_index(&bad_path)?;
+        let bad_bak = bad_dir.path().join("index.sqlite.v1.bak");
+        symlink(&bad_path, &bad_bak)?;
+        assert!(SqliteIndex::open(&bad_path).is_err());
+
+        std::fs::remove_file(&bad_bak)?;
+        std::fs::write(&bad_bak, b"world-readable")?;
+        std::fs::set_permissions(&bad_bak, std::fs::Permissions::from_mode(0o644))?;
+        assert!(SqliteIndex::open(&bad_path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn transient_busy_reader_retries_checkpoint_purge_and_pinned_reader_returns_promptly() -> TestResult
+{
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let index = SqliteIndex::open(&path)?;
+    let pinned = Connection::open(&path)?;
+    pinned.execute_batch(
+        "INSERT INTO cases (case_id,latest_revision,data_rights,sensitivity,link_confidence,
+            outcome,title,created_at,updated_at,card_json,error_tags_json,sanitized_excerpt)
+         VALUES ('transient',1,'own_open','normal','exact','success','TransientTitle','1','1','{}','[]',''),
+                ('pinned-fast',1,'own_open','normal','exact','success','PinnedTitle','1','1','{}','[]','');
+         INSERT INTO revisions (case_id,revision,data_rights,sensitivity,link_confidence,
+            state,manifest_sha256,created_at)
+         VALUES ('transient',1,'own_open','normal','exact','distilled',lower(hex(zeroblob(32))),'1'),
+                ('pinned-fast',1,'own_open','normal','exact','distilled',lower(hex(zeroblob(32))),'1');
+         PRAGMA wal_checkpoint(TRUNCATE);
+         BEGIN;",
+    )?;
+    let _: String = pinned.query_row("SELECT title FROM cases LIMIT 1", [], |r| r.get(0))?;
+
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let _ = pinned.execute_batch("ROLLBACK");
+    });
+    let id = CaseId::parse("transient")?;
+    let effective = index.ratchet_classification(
+        &id,
+        Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+    )?;
+    let _ = handle.join();
+    assert_eq!(effective.data_rights(), DataRights::ClientNda);
+    assert_eq!(index.get_case(&id)?.ok_or("missing")?.title, "[vault_only]");
+
+    let held = Connection::open(&path)?;
+    held.execute_batch("BEGIN;")?;
+    let _: String = held.query_row("SELECT title FROM cases LIMIT 1", [], |r| r.get(0))?;
+    let started = std::time::Instant::now();
+    let pinned_id = CaseId::parse("pinned-fast")?;
+    let result = index.ratchet_classification(
+        &pinned_id,
+        Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+    );
+    assert!(result.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    held.execute_batch("ROLLBACK")?;
+    Ok(())
+}

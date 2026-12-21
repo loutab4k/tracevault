@@ -7,8 +7,8 @@ use serde_json::json;
 use tv_adapters::hash::sha256_digest;
 use tv_adapters::{
     AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter, PluginAdapter,
-    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, find_heuristic_codex_match, link_sessions,
-    stage_case,
+    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, collect_repo_ids_for_cwd,
+    find_heuristic_codex_match, link_sessions, stage_case,
 };
 use tv_index::{
     DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter, SecureCache,
@@ -20,7 +20,7 @@ use super::{
     CliDataRights, CliSensitivity, CommandResult, SourcePaths, classification_label, failure,
     invalid_argument, staging,
 };
-use crate::paths::{VaultPaths, initialize, load_repo_policy};
+use crate::paths::{VaultPaths, initialize, load_repo_policy, merge_repo_policies};
 use tv_index::directory::{MissingDirectory, checked_directory};
 
 #[cfg(test)]
@@ -170,47 +170,6 @@ pub(super) fn load_linked_case(
     link_sessions(session, linked_sessions, confidence).map_err(|e| e.to_string())
 }
 
-fn merge_repo_policies(policies: &[ArchivePolicy]) -> Result<Option<ArchivePolicy>, String> {
-    if policies.is_empty() {
-        return Ok(None);
-    }
-    let rights = policies
-        .iter()
-        .filter_map(ArchivePolicy::explicit_data_rights)
-        .max();
-    let sensitivity = policies
-        .iter()
-        .filter_map(ArchivePolicy::explicit_sensitivity)
-        .max();
-    let allow = policies
-        .iter()
-        .filter_map(ArchivePolicy::explicit_allow_export)
-        .min();
-    let extra: BTreeSet<_> = policies
-        .iter()
-        .flat_map(ArchivePolicy::redact_extra_patterns)
-        .collect();
-    let exclude: BTreeSet<_> = policies
-        .iter()
-        .flat_map(ArchivePolicy::exclude_paths)
-        .collect();
-    let mut merged = json!({
-        "schema_version":tv_spec::POLICY_SCHEMA_VERSION,
-        "data_rights":rights,
-        "default_sensitivity":sensitivity,
-        "redact_extra_patterns":extra,
-        "exclude_paths":exclude,
-    });
-    let restricted = rights == Some(tv_spec::DataRights::ClientNda)
-        || sensitivity == Some(tv_spec::Sensitivity::Secret);
-    if let Some(grant) = allow.filter(|grant| !*grant || !restricted) {
-        merged["allow_export"] = json!(grant);
-    }
-    serde_json::from_value(merged)
-        .map(Some)
-        .map_err(|e| e.to_string())
-}
-
 fn load_effective_repo_policy(
     linked: &tv_adapters::LinkedCase,
 ) -> Result<Option<ArchivePolicy>, String> {
@@ -232,7 +191,9 @@ pub(super) async fn cmd_collect(
     args: &CollectArgs,
     as_json: bool,
 ) -> Result<String, (u8, String)> {
+    paths.load_validated_policy().map_err(invalid_argument)?;
     let linked = resolve_linked_case(args).map_err(invalid_argument)?;
+    load_effective_repo_policy(&linked).map_err(invalid_argument)?;
     initialize(paths).await?;
     let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
     let (staged, effective) =
@@ -247,8 +208,29 @@ pub(super) fn collect_linked(
     rights: Option<CliDataRights>,
     sensitivity: Option<CliSensitivity>,
 ) -> CommandResult<(tv_adapters::StagedCase, tv_spec::Classification)> {
-    let user_policy = paths.load_policy().map_err(|e| (2, e))?;
-    let repo_policy = load_effective_repo_policy(linked).map_err(|e| (2, e))?;
+    let user_policy = match paths.load_validated_policy().map_err(invalid_argument)? {
+        Some((policy, rules)) => {
+            let mut repo_ids: BTreeSet<String> = BTreeSet::new();
+            let mut cwds: Vec<&std::path::Path> = Vec::new();
+            for sess in &linked.sessions {
+                if let Some(repo) = sess.repo_id.as_deref().filter(|s| !s.is_empty()) {
+                    repo_ids.insert(repo.to_owned());
+                }
+                if let Some(cwd) = sess.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+                    cwds.push(cwd);
+                    repo_ids.extend(collect_repo_ids_for_cwd(cwd));
+                }
+            }
+            let repo_refs: Vec<&str> = repo_ids.iter().map(String::as_str).collect();
+            Some(
+                rules
+                    .resolve_policy(&policy, &repo_refs, &cwds)
+                    .map_err(invalid_argument)?,
+            )
+        }
+        None => None,
+    };
+    let repo_policy = load_effective_repo_policy(linked).map_err(invalid_argument)?;
     let redactor = super::redactor(user_policy.as_ref(), repo_policy.as_ref())?;
     let existing = index
         .get_case(&linked.case_id)
@@ -276,7 +258,10 @@ pub(super) fn collect_linked(
             refuse_existing_stage_dir: true,
         },
     )
-    .map_err(|e| (1, e.to_string()))?;
+    .map_err(|e| match e {
+        AdapterError::InvalidPolicy(msg) => invalid_argument(msg),
+        other => failure(other),
+    })?;
 
     let effective = record_staged(index, linked, &staged).map_err(|original| {
         if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {

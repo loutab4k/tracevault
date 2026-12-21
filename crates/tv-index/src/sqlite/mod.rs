@@ -2,10 +2,12 @@ mod fts;
 mod reader;
 mod writer;
 
-#[cfg(unix)]
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::IndexError;
 use crate::directory::{MissingDirectory, checked_directory};
@@ -103,7 +105,174 @@ impl From<serde_json::Error> for IndexError {
     }
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempBackupGuard(PathBuf);
+
+impl TempBackupGuard {
+    fn remove_now(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl Drop for TempBackupGuard {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+fn check_existing_backup(path: &Path) -> Result<bool, IndexError> {
+    let delays_ms = [10_u64, 10, 10];
+    for attempt in 0..=delays_ms.len() {
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(IndexError::Storage(
+                        "pre-migration backup path must be a regular non-symlink file".into(),
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        return Err(IndexError::Storage(
+                            "pre-migration backup must be a private, single-link file (0600)"
+                                .into(),
+                        ));
+                    }
+                    if meta.nlink() != 1 {
+                        if let Some(&ms) = delays_ms.get(attempt) {
+                            std::thread::sleep(Duration::from_millis(ms));
+                            continue;
+                        }
+                        return Err(IndexError::Storage(
+                            "pre-migration backup must be a private, single-link file (0600)"
+                                .into(),
+                        ));
+                    }
+                }
+                return Ok(true);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(IndexError::Storage(format!(
+                    "stat pre-migration backup: {e}"
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn run_bounded_backup(conn: &Connection, dst: &mut Connection) -> Result<(), IndexError> {
+    let backup = rusqlite::backup::Backup::new(conn, dst)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match backup.step(256) {
+            Ok(rusqlite::backup::StepResult::Done) => return Ok(()),
+            Ok(rusqlite::backup::StepResult::More) => {}
+            Ok(rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked) => {
+                if Instant::now() >= deadline {
+                    return Err(IndexError::Storage(
+                        "pre-migration backup timed out waiting for database lock".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(_) => {
+                return Err(IndexError::Storage(
+                    "unexpected SQLite backup step result".into(),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    from_version: i64,
+) -> Result<(), IndexError> {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = db_path
+        .file_name()
+        .ok_or_else(|| IndexError::Storage("missing index filename".into()))?
+        .to_string_lossy();
+    let bak_path = parent.join(format!("{name}.v{from_version}.bak"));
+    if check_existing_backup(&bak_path)? {
+        return Ok(());
+    }
+
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..32 {
+        let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{name}.v{from_version}.bak.{pid}.{seq}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((file, TempBackupGuard(candidate)));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(IndexError::Storage(format!(
+                    "create pre-migration backup temp file: {e}"
+                )));
+            }
+        }
+    }
+    let (tmp_file, mut guard) = created.ok_or_else(|| {
+        IndexError::Storage("exhausted temporary filenames for pre-migration backup".into())
+    })?;
+
+    let mut dst = Connection::open_with_flags(
+        &guard.0,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    dst.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;")?;
+    run_bounded_backup(conn, &mut dst)?;
+    dst.close().map_err(|(_, err)| IndexError::from(err))?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
+
+    let publish = fs::hard_link(&guard.0, &bak_path);
+    guard.remove_now();
+    match publish {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if !check_existing_backup(&bak_path)? {
+                return Err(IndexError::Storage(
+                    "pre-migration backup target vanished".into(),
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(IndexError::Storage(format!(
+                "publish pre-migration backup: {e}"
+            )));
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
 
 pub fn configure_pragmas(conn: &Connection, read_only: bool) -> Result<(), IndexError> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -148,6 +317,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), IndexError> {
             migrate = true;
         }
     }
+    tx.execute_batch(schema::POST_MIGRATE_INDEXES_SQL)?;
     if migrate {
         tx.execute_batch("INSERT INTO cases_fts(cases_fts, rank) VALUES('secure-delete', 1)")?;
         if existing {
@@ -176,6 +346,38 @@ pub fn init_schema(conn: &Connection) -> Result<(), IndexError> {
     Ok(())
 }
 
+struct BusyTimeoutGuard<'a> {
+    conn: &'a Connection,
+    restore_ms: Option<u64>,
+}
+
+impl<'a> BusyTimeoutGuard<'a> {
+    fn cap(conn: &'a Connection, max_ms: u64) -> Result<Self, IndexError> {
+        let current: i64 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+        let current_u64 = u64::try_from(current).unwrap_or(0);
+        if current_u64 > max_ms {
+            conn.busy_timeout(Duration::from_millis(max_ms))?;
+            Ok(Self {
+                conn,
+                restore_ms: Some(current_u64),
+            })
+        } else {
+            Ok(Self {
+                conn,
+                restore_ms: None,
+            })
+        }
+    }
+}
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ms) = self.restore_ms {
+            let _ = self.conn.busy_timeout(Duration::from_millis(ms));
+        }
+    }
+}
+
 fn checkpoint_purge(conn: &Connection, migrated: bool) -> Result<(), IndexError> {
     let last_before_checkpoint: Option<i64> =
         conn.query_row("SELECT MAX(generation) FROM pending_purges", [], |r| {
@@ -184,20 +386,37 @@ fn checkpoint_purge(conn: &Connection, migrated: bool) -> Result<(), IndexError>
     if last_before_checkpoint.is_none() && !migrated {
         return Ok(());
     }
-    let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    if busy {
-        return Err(IndexError::Storage(
-            "restriction committed, close active readers and reopen the writable index to finish cleanup"
-                .into(),
-        ));
+    let _timeout_guard = BusyTimeoutGuard::cap(conn, 50)?;
+    let delays_ms = [25_u64, 50, 100];
+    for attempt in 0..=delays_ms.len() {
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, bool>(0)
+        }) {
+            Ok(false) => {
+                if let Some(generation) = last_before_checkpoint {
+                    conn.execute(
+                        "DELETE FROM pending_purges WHERE generation <= ?1",
+                        [generation],
+                    )?;
+                }
+                return Ok(());
+            }
+            Ok(true) => {}
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) => {}
+            Err(err) => return Err(err.into()),
+        }
+        if let Some(&ms) = delays_ms.get(attempt) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
-    if let Some(generation) = last_before_checkpoint {
-        conn.execute(
-            "DELETE FROM pending_purges WHERE generation <= ?1",
-            [generation],
-        )?;
-    }
-    Ok(())
+    Err(IndexError::Storage(
+        "restriction committed, close active readers and reopen the writable index to finish cleanup"
+            .into(),
+    ))
 }
 
 fn prepare_legacy_reader(conn: &Connection) -> Result<(), IndexError> {
@@ -208,21 +427,45 @@ fn prepare_legacy_reader(conn: &Connection) -> Result<(), IndexError> {
         || !conn.column_exists(None, "revisions", "original_data_rights")?
         || !conn.column_exists(None, "revisions", "allow_export")?
     {
-        conn.execute_batch(
-            "CREATE TEMP VIEW revisions AS SELECT r.*, r.data_rights AS original_data_rights,
-                r.sensitivity AS original_sensitivity, 1 AS allow_export FROM main.revisions r;",
-        )?;
+        let mut extra = Vec::new();
+        if !conn.column_exists(None, "revisions", "original_data_rights")? {
+            extra.push("r.data_rights AS original_data_rights");
+        }
+        if !conn.column_exists(None, "revisions", "original_sensitivity")? {
+            extra.push("r.sensitivity AS original_sensitivity");
+        }
+        if !conn.column_exists(None, "revisions", "allow_export")? {
+            extra.push("1 AS allow_export");
+        }
+        if !extra.is_empty() {
+            conn.execute_batch(&format!(
+                "CREATE TEMP VIEW revisions AS SELECT r.*, {} FROM main.revisions r;",
+                extra.join(", ")
+            ))?;
+        }
     }
-    if !conn.column_exists(None, "cases", "latest_verified_revision")?
-        || !conn.column_exists(None, "cases", "allow_export")?
-    {
-        conn.execute_batch(
-            "CREATE TEMP VIEW cases AS SELECT c.*, 1 AS allow_export,
-                (SELECT MAX(revision) FROM revisions WHERE case_id = c.case_id
-                 AND state IN ('restored_verified','replicated_secondary','cleanup_eligible',
-                    'quarantined','cleaned')) AS latest_verified_revision
-             FROM main.cases c;",
-        )?;
+    let mut case_extra = Vec::new();
+    if !conn.column_exists(None, "cases", "allow_export")? {
+        case_extra.push("1 AS allow_export");
+    }
+    if !conn.column_exists(None, "cases", "latest_verified_revision")? {
+        case_extra.push(
+            "(SELECT MAX(revision) FROM revisions WHERE case_id = c.case_id \
+              AND state IN ('restored_verified','replicated_secondary','cleanup_eligible',\
+                 'quarantined','cleaned')) AS latest_verified_revision",
+        );
+    }
+    if !conn.column_exists(None, "cases", "benchmark_candidate")? {
+        case_extra.push("0 AS benchmark_candidate");
+    }
+    if !conn.column_exists(None, "cases", "parent_session_id")? {
+        case_extra.push("NULL AS parent_session_id");
+    }
+    if !case_extra.is_empty() {
+        conn.execute_batch(&format!(
+            "CREATE TEMP VIEW cases AS SELECT c.*, {} FROM main.cases c;",
+            case_extra.join(", ")
+        ))?;
     }
     if !conn.table_exists(None, "case_error_tags")? {
         conn.execute_batch(&format!(
@@ -292,6 +535,13 @@ impl SqliteIndex {
         if read_only {
             prepare_legacy_reader(&conn)?;
         } else {
+            let current_version = schema_version(&conn)?;
+            if current_version > 0
+                && current_version < SCHEMA_VERSION
+                && conn.table_exists(None, "cases")?
+            {
+                backup_before_migration(&conn, &path, current_version)?;
+            }
             init_schema(&conn)?;
         }
         Ok(Self {

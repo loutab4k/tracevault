@@ -3,11 +3,13 @@ pub mod claude;
 pub mod codex;
 pub mod distiller;
 pub mod gemini_cli;
+pub mod git_origin;
 pub mod hash;
 pub mod linker;
 pub mod opencode;
 pub mod packager;
 pub mod plugin;
+pub mod policy_rules;
 pub mod sqlite_snapshot;
 pub mod t3;
 pub mod zed;
@@ -23,10 +25,14 @@ pub use claude::ClaudeAdapter;
 pub use codex::{CodexAdapter, CodexThreadSummary, normalize_repo_id};
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
 pub use gemini_cli::GeminiCliAdapter;
+pub use git_origin::{
+    canonicalize_deepest_ancestor, collect_repo_ids_for_cwd, infer_repo_id_from_cwd,
+};
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
 pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patterns};
 pub use plugin::{PluginAdapter, discover_plugin_adapters};
+pub use policy_rules::CompiledPolicyRules;
 pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
 pub use t3::T3Adapter;
 pub use zed::ZedAdapter;
@@ -63,6 +69,7 @@ pub struct DiscoveredSession {
     pub native_id: String,
     pub title: String,
     pub cwd: Option<PathBuf>,
+    pub repo_id: Option<String>,
     pub updated_at: String,
 }
 
@@ -127,6 +134,7 @@ pub struct SourceSession {
     pub updated_at: String,
     pub models: Vec<String>,
     pub linked_native_ids: Vec<(String, String)>,
+    pub parent_session_id: Option<String>,
     pub first_user_text: String,
     pub outcome: String,
     pub raw_artifact: RawArtifactPayload,

@@ -168,6 +168,12 @@
             "string",
             "null"
           ]
+        },
+        "parent_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

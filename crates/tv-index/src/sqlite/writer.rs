@@ -70,7 +70,8 @@ impl Policy {
                 title = CASE WHEN ?5 THEN '[vault_only]' ELSE title END,
                 card_json = CASE WHEN ?5 THEN '{}' ELSE card_json END,
                 error_tags_json = CASE WHEN ?5 THEN '[]' ELSE error_tags_json END,
-                sanitized_excerpt = CASE WHEN ?5 THEN '' ELSE sanitized_excerpt END
+                sanitized_excerpt = CASE WHEN ?5 THEN '' ELSE sanitized_excerpt END,
+                parent_session_id = CASE WHEN ?5 THEN NULL ELSE parent_session_id END
              WHERE case_id = ?4",
             params![
                 rights,
@@ -102,29 +103,34 @@ fn save_latest(
 ) -> Result<(), IndexError> {
     let manifest = &write.manifest;
     let id = manifest.case_id();
-    let (title, card, tags, excerpt) = if policy.class.is_vault_only() {
-        ("[vault_only]", "{}".to_owned(), "[]".to_owned(), "")
+    let (title, card, tags, excerpt, parent_session_id) = if policy.class.is_vault_only() {
+        ("[vault_only]", "{}".to_owned(), "[]".to_owned(), "", None)
     } else {
         (
             write.card.title.as_str(),
             serde_json::to_string(&write.card)?,
             serde_json::to_string(&write.card.error_tags)?,
             write.sanitized_excerpt.as_str(),
+            manifest.provenance().parent_session_id.as_deref(),
         )
     };
     tx.execute(
         "INSERT INTO cases (case_id, latest_revision, data_rights, sensitivity, allow_export,
-            link_confidence, repo_id, outcome, title, created_at, updated_at, card_json,
-            error_tags_json, sanitized_excerpt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            benchmark_candidate, parent_session_id, link_confidence, repo_id, outcome, title,
+            created_at, updated_at, card_json, error_tags_json, sanitized_excerpt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(case_id) DO UPDATE SET
-            latest_revision = excluded.latest_revision, link_confidence = excluded.link_confidence,
+            latest_revision = excluded.latest_revision,
+            benchmark_candidate = excluded.benchmark_candidate,
+            parent_session_id = excluded.parent_session_id,
+            link_confidence = excluded.link_confidence,
             repo_id = excluded.repo_id, outcome = excluded.outcome, title = excluded.title,
             updated_at = excluded.updated_at, card_json = excluded.card_json,
             error_tags_json = excluded.error_tags_json, sanitized_excerpt = excluded.sanitized_excerpt",
         params![
             id.as_str(), manifest.revision().get(), data_rights_to_str(policy.class.data_rights()),
             sensitivity_to_str(policy.class.sensitivity()), policy.allow_export,
+            manifest.signals().benchmark_candidate, parent_session_id,
             link_conf_to_str(manifest.link_confidence()), manifest.project().repo_id,
             write.card.outcome, title, write.created_at, write.updated_at, card, tags, excerpt,
         ],

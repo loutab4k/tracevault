@@ -143,6 +143,7 @@ fn in_memory_source_supports_clustering_drafting_and_evaluation() -> TestResult 
     let filter = ImproveFilter {
         allowed_rights: Some(vec![DataRights::OwnOpen]),
         repo_id: Some(DEMO.into()),
+        include_subagents: false,
     };
     assert_eq!(tv_improve::cluster_failures(source, 3, &filter)?, clusters);
     assert_eq!(tv_improve::draft_proposal(source, cluster, &filter)?, draft);
@@ -179,6 +180,7 @@ fn open_only_rechecks_rights_before_drafting_and_before_the_holdout_split() -> T
     let engine = CardProposalEngine::new(&index).with_filter(ImproveFilter {
         allowed_rights: Some(vec![DataRights::OwnOpen]),
         repo_id: None,
+        include_subagents: false,
     });
     for id in ["abc", "case-02", "foo"] {
         insert(&index, id, Some(DEMO), &["lint"])?;
@@ -297,6 +299,7 @@ fn open_repo_proposal_excludes_private_secret_and_foreign_evidence() -> TestResu
     let engine = CardProposalEngine::new(&index).with_filter(ImproveFilter {
         allowed_rights: Some(vec![DataRights::OwnOpen]),
         repo_id: Some(DEMO.into()),
+        include_subagents: false,
     });
     let clusters = engine.cluster_failures(2)?;
     assert_eq!(clusters.len(), 1);
@@ -327,6 +330,7 @@ fn open_repo_proposal_excludes_private_secret_and_foreign_evidence() -> TestResu
     let private = CardProposalEngine::new(&index).with_filter(ImproveFilter {
         allowed_rights: Some(vec![DataRights::OwnPrivate]),
         repo_id: Some(DEMO.into()),
+        include_subagents: false,
     });
     let clusters = private.cluster_failures(1)?;
     assert_eq!(clusters.len(), 1);
@@ -344,6 +348,7 @@ fn empty_rights_never_fall_back_to_all_searchable_cards() -> TestResult {
     let empty = CardProposalEngine::new(&source).with_filter(ImproveFilter {
         allowed_rights: Some(Vec::new()),
         repo_id: None,
+        include_subagents: false,
     });
     assert_eq!(empty.cluster_failures(1)?, []);
     assert_eq!(
@@ -374,6 +379,7 @@ fn client_nda_is_rejected_before_any_card_read() -> TestResult {
         let engine = CardProposalEngine::new(&source).with_filter(ImproveFilter {
             allowed_rights: Some(rights),
             repo_id: None,
+            include_subagents: false,
         });
         assert!(matches!(
             engine.cluster_failures(1),
@@ -823,5 +829,71 @@ fn holdout_validates_config_and_handles_empty_index() -> TestResult {
             Err(ImproveError::EvalFailed(_))
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn subagent_cards_are_excluded_from_clusters_and_eval_by_default() -> TestResult {
+    let mut parent = sample("parent-1", Some(DEMO), &["lint"])?;
+    parent.card.parent_session_id = None;
+    let mut sub_a = sample("sub-1", Some(DEMO), &["lint", "sub_noise"])?;
+    sub_a.card.parent_session_id = Some("t3:parent-1".into());
+    let mut sub_b = sample("sub-2", Some(DEMO), &["lint", "sub_noise"])?;
+    sub_b.card.parent_session_id = Some("t3:parent-1".into());
+
+    let source = MemoryCards {
+        rows: vec![parent, sub_a, sub_b],
+        ..MemoryCards::default()
+    };
+
+    let default_engine = CardProposalEngine::new(&source);
+    let clusters = default_engine.cluster_failures(1)?;
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].error_tag, "lint");
+    assert_eq!(clusters[0].case_ids, [CaseId::parse("parent-1")?]);
+    let forged_sub = FailureCluster {
+        error_tag: "sub_noise".into(),
+        case_ids: vec![CaseId::parse("sub-1")?],
+        summary: String::new(),
+    };
+    assert!(matches!(
+        default_engine.draft_proposal(&forged_sub),
+        Err(ImproveError::InsufficientEvidence(_))
+    ));
+    let scoped_default = CardProposalEngine::new(&source).with_filter(ImproveFilter {
+        allowed_rights: None,
+        repo_id: Some(DEMO.into()),
+        include_subagents: false,
+    });
+    assert!(matches!(
+        scoped_default.draft_proposal(&forged_sub),
+        Err(ImproveError::InsufficientEvidence(_))
+    ));
+    assert_eq!(
+        default_engine
+            .evaluate_holdout(&HoldoutConfig {
+                holdout_ratio_pct: 50,
+                min_cases_per_cluster: 1,
+            })?
+            .total_searchable_cases,
+        1
+    );
+
+    let with_subagents = CardProposalEngine::new(&source).with_filter(ImproveFilter {
+        allowed_rights: None,
+        repo_id: None,
+        include_subagents: true,
+    });
+    let all_clusters = with_subagents.cluster_failures(2)?;
+    assert!(all_clusters.iter().any(|c| c.error_tag == "sub_noise"));
+    assert_eq!(
+        with_subagents
+            .evaluate_holdout(&HoldoutConfig {
+                holdout_ratio_pct: 50,
+                min_cases_per_cluster: 1,
+            })?
+            .total_searchable_cases,
+        3
+    );
     Ok(())
 }

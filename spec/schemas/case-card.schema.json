@@ -15,6 +15,12 @@
         "null"
       ]
     },
+    "parent_session_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "stack": {
       "type": "array",
       "items": {
@@ -97,6 +103,28 @@
           "items": {
             "type": "string"
           }
+        },
+        "total_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "canonical_models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "estimated_cost_micros": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "required": [

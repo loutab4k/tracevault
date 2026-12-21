@@ -292,6 +292,7 @@ fn discover_file(path: &Path, stem: &str) -> io::Result<DiscoveredSession> {
         native_id: stem.to_owned(),
         title: title.unwrap_or_else(|| stem.to_owned()),
         cwd,
+        repo_id: None,
         updated_at,
     })
 }
@@ -399,6 +400,7 @@ impl SourceAdapter for ClaudeAdapter {
         let mut models = Vec::new();
         let mut cwd = None;
         let mut branch = None;
+        let mut parent_session_id = None;
         let mut created_at = String::new();
         let mut updated_at = String::new();
 
@@ -416,6 +418,16 @@ impl SourceAdapter for ClaudeAdapter {
             {
                 branch = Some(b.to_owned());
             }
+            if parent_session_id.is_none()
+                && let Some(id) = rec
+                    .get("parentSessionId")
+                    .or_else(|| rec.get("parent_session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                parent_session_id = Some(format!("claude:{id}"));
+            }
             let ts = rec.get("timestamp").and_then(Value::as_str).unwrap_or("");
             if !ts.is_empty() {
                 if created_at.is_empty() {
@@ -425,6 +437,8 @@ impl SourceAdapter for ClaudeAdapter {
             }
             push_record(&rec, idx, ts, &mut events, &mut models);
         }
+
+        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
 
         let first_user_text = events
             .iter()
@@ -444,7 +458,7 @@ impl SourceAdapter for ClaudeAdapter {
             native_id: native_id.to_owned(),
             title,
             cwd,
-            repo_id: None,
+            repo_id,
             branch,
             base_commit: None,
             final_commit: None,
@@ -452,6 +466,7 @@ impl SourceAdapter for ClaudeAdapter {
             updated_at,
             models,
             linked_native_ids: Vec::new(),
+            parent_session_id,
             first_user_text,
             outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {

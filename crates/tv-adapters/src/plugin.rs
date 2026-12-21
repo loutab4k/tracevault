@@ -229,6 +229,8 @@ struct PluginDiscoverItem {
     #[serde(default)]
     cwd: Option<PathBuf>,
     #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default)]
     updated_at: String,
 }
 
@@ -277,6 +279,8 @@ struct PluginSessionPayload {
     #[serde(default)]
     outcome: Option<String>,
     #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
     source_path: Option<PathBuf>,
     events: Vec<PluginEventItem>,
 }
@@ -299,6 +303,7 @@ impl SourceAdapter for PluginAdapter {
                 native_id: item.native_id,
                 title: item.title,
                 cwd: item.cwd,
+                repo_id: normalize_repo_id(item.repo_id.as_deref()),
                 updated_at: item.updated_at,
             });
         }
@@ -351,12 +356,23 @@ impl SourceAdapter for PluginAdapter {
             safe_id_part(&payload.native_id)
         ))?;
 
+        let repo_id = normalize_repo_id(payload.repo_id.as_deref()).or_else(|| {
+            payload
+                .cwd
+                .as_deref()
+                .and_then(crate::infer_repo_id_from_cwd)
+        });
+        let parent_session_id = payload
+            .parent_session_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
         Ok(SourceSession {
             source: self.name.clone(),
             native_id: payload.native_id.clone(),
             title: payload.title,
             cwd: payload.cwd,
-            repo_id: normalize_repo_id(payload.repo_id.as_deref()),
+            repo_id,
             branch: payload.branch,
             base_commit: payload.base_commit,
             final_commit: payload.final_commit,
@@ -364,6 +380,7 @@ impl SourceAdapter for PluginAdapter {
             updated_at: payload.updated_at,
             models: payload.models,
             linked_native_ids: Vec::new(),
+            parent_session_id,
             first_user_text,
             outcome: payload.outcome.unwrap_or_else(|| "success".to_owned()),
             raw_artifact: RawArtifactPayload {

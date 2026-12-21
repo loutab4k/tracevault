@@ -33,18 +33,34 @@ pub(super) fn discover(conn: &Connection) -> Result<Vec<DiscoveredSession>, Adap
     let title = threads.optional("t.title");
     let updated = threads.optional("t.updated_at");
     let deleted = threads.optional("t.deleted_at");
+    let payload = threads.optional("t.payload_json");
     let mut stmt = conn.prepare(&format!(
-        "SELECT t.thread_id, {title}, {root}, {updated} FROM {THREADS} t \
+        "SELECT t.thread_id, {title}, {root}, {updated}, {payload} FROM {THREADS} t \
          {project_join} WHERE {deleted} IS NULL ORDER BY {updated} DESC, t.thread_id ASC"
     ))?;
     let sessions = stmt
         .query_map([], |r| {
-            let cwd: Option<String> = r.get(2)?;
+            let workspace_root: Option<String> = r.get(2)?;
+            let payload_raw = text(r, 4)?;
+            let worktree_cwd = serde_json::from_str::<serde_json::Value>(&payload_raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("worktreePath")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                });
+            let workspace_path = workspace_root.filter(|s| !s.is_empty()).map(PathBuf::from);
+            let cwd = worktree_cwd.or_else(|| workspace_path.clone());
+            let repo_id = workspace_path
+                .as_deref()
+                .and_then(crate::infer_repo_id_from_cwd);
             Ok(DiscoveredSession {
                 source: "t3".to_owned(),
                 native_id: r.get(0)?,
                 title: text(r, 1)?,
-                cwd: cwd.filter(|s| !s.is_empty()).map(PathBuf::from),
+                cwd,
+                repo_id,
                 updated_at: text(r, 3)?,
             })
         })?
@@ -66,6 +82,7 @@ fn read_thread(conn: &Connection, thread_id: &str) -> Result<T3ThreadRow, Adapte
         "archived_at",
         "deleted_at",
         "payload_json",
+        "parent_thread_id",
     ]);
     conn.query_row(
         &format!("SELECT thread_id, {fields} FROM {THREADS} WHERE thread_id = ?1"),
@@ -84,6 +101,7 @@ fn read_thread(conn: &Connection, thread_id: &str) -> Result<T3ThreadRow, Adapte
                 archived_at: r.get(9)?,
                 deleted_at: r.get(10)?,
                 payload_json: text(r, 11)?,
+                parent_thread_id: r.get(12)?,
             })
         },
     )

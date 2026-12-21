@@ -14,7 +14,7 @@ pub use ids::{
     Blake3Digest, CaseId, ContentDigest, HexDigest64, RevisionNumber, SafeFilename, SafeRelPath,
     SnapshotId,
 };
-pub use policy::{ArchivePolicy, POLICY_SCHEMA_VERSION};
+pub use policy::{ArchivePolicy, POLICY_SCHEMA_VERSION, PolicyRule};
 pub use state::{
     ArtifactLifecycle, ArtifactState, Cleaned, CleanupEligible, Collected, Discovered, Distilled,
     ExactLinkProof, NativeDeleteProof, Quarantined, ReplicatedSecondary, RestoreProof,

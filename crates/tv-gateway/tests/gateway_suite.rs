@@ -66,6 +66,7 @@ fn build_test_manifest(
             models: Some(vec!["gpt-5".to_owned()]),
             home_rules_sha: None,
             dotfiles_sha: None,
+            parent_session_id: None,
         },
         signals: CaseSignals {
             outcome: "success".to_owned(),
@@ -85,6 +86,7 @@ fn sample_card(case_id: &CaseId) -> CaseCard {
         case_id: case_id.clone(),
         title: format!("Fix TLS provenance {FORGED_FRAME}"),
         repo_id: Some("github.com/acme/demo".to_owned()),
+        parent_session_id: None,
         stack: vec!["rust".to_owned()],
         goal: "Verify TLS 1.3 handshake".to_owned(),
         outcome: "success".to_owned(),
@@ -97,6 +99,9 @@ fn sample_card(case_id: &CaseId) -> CaseCard {
             tool_calls: 0,
             duration_sec: 10,
             models: vec!["gpt-5".to_owned()],
+            total_tokens: None,
+            canonical_models: Vec::new(),
+            estimated_cost_micros: None,
         },
     }
 }

@@ -229,12 +229,9 @@ async fn check_binding(paths: &VaultPaths, ready: bool) -> Result<String, String
 }
 
 fn check_policy(paths: &VaultPaths) -> Result<String, String> {
-    let Some(policy) = paths.load_policy()? else {
+    if paths.load_validated_policy()?.is_none() {
         return Ok("no policy.toml, using defaults".into());
-    };
-    tv_redact::RedactionEngine::new(policy.redact_extra_patterns())
-        .map_err(|_| "invalid custom policy redaction pattern")?;
-    tv_adapters::validate_exclude_patterns(policy.exclude_paths()).map_err(|e| e.to_string())?;
+    }
     Ok("valid policy.toml".into())
 }
 

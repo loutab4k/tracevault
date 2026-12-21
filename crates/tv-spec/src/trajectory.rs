@@ -104,6 +104,12 @@ pub struct CaseMetrics {
     pub tool_calls: u64,
     pub duration_sec: u64,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canonical_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -111,6 +117,8 @@ pub struct CaseCard {
     pub case_id: CaseId,
     pub title: String,
     pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub stack: Vec<String>,
     pub goal: String,
     pub outcome: String,
@@ -136,6 +144,8 @@ pub struct ProvenanceMetadata {
     pub models: Option<Vec<String>>,
     pub home_rules_sha: Option<String>,
     pub dotfiles_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

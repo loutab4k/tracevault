@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use tv_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, DiscoveredSession, GeminiCliAdapter,
-    OpenCodeAdapter, SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
+    AdapterError, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, DiscoveredSession,
+    GeminiCliAdapter, OpenCodeAdapter, SourceAdapter, T3Adapter, ZedAdapter,
+    collect_repo_ids_for_cwd, discover_plugin_adapters,
 };
 use tv_redact::{RedactionEngine, Redactor};
 use tv_spec::{ArchivePolicy, Classification};
@@ -183,11 +184,33 @@ struct DiscoveryPolicy {
 }
 
 impl DiscoveryPolicy {
-    fn for_directory(cwd: Option<&Path>, user: Option<&ArchivePolicy>) -> CommandResult<Self> {
+    fn for_target(
+        cwd: Option<&Path>,
+        repo_ids: &[String],
+        user: Option<&(ArchivePolicy, CompiledPolicyRules)>,
+    ) -> CommandResult<Self> {
         let local = paths::load_repo_policy(cwd).map_err(invalid_argument)?;
-        let classification = Classification::resolve_layers(None, None, local.as_ref(), user, None);
+        let effective_user = match user {
+            Some((policy, rules)) => {
+                let repo_refs: Vec<&str> = repo_ids.iter().map(String::as_str).collect();
+                let cwds: Vec<&Path> = cwd.into_iter().collect();
+                Some(
+                    rules
+                        .resolve_policy(policy, &repo_refs, &cwds)
+                        .map_err(invalid_argument)?,
+                )
+            }
+            None => None,
+        };
+        let classification = Classification::resolve_layers(
+            None,
+            None,
+            local.as_ref(),
+            effective_user.as_ref(),
+            None,
+        );
         Ok(Self {
-            redactor: super::redactor(user, local.as_ref())?,
+            redactor: super::redactor(effective_user.as_ref(), local.as_ref())?,
             restricted: classification.is_vault_only(),
         })
     }
@@ -209,16 +232,29 @@ impl DiscoveryPolicy {
 }
 
 pub(super) fn run(paths: &VaultPaths, args: &DiscoverArgs, as_json: bool) -> CommandResult {
-    let policy = paths.load_policy().map_err(invalid_argument)?;
-    let mut directories = BTreeMap::new();
+    let policy = paths.load_validated_policy().map_err(invalid_argument)?;
+    let mut cache = BTreeMap::new();
     let mut rows = Vec::new();
     for adapter in args.inputs.adapters(args.source) {
         for item in discover(adapter.as_ref())? {
             let cwd = item.cwd.clone().filter(|p| !p.as_os_str().is_empty());
-            let rules = match directories.entry(cwd) {
+            let mut repos = BTreeSet::new();
+            if let Some(repo) = item.repo_id.as_deref().filter(|s| !s.is_empty()) {
+                repos.insert(repo.to_owned());
+            }
+            if let Some(dir) = cwd.as_deref() {
+                repos.extend(collect_repo_ids_for_cwd(dir));
+            }
+            let repo_list: Vec<String> = repos.into_iter().collect();
+            let key = (cwd, repo_list);
+            let rules = match cache.entry(key) {
                 Entry::Vacant(slot) => {
-                    let rules =
-                        DiscoveryPolicy::for_directory(slot.key().as_deref(), policy.as_ref())?;
+                    let (slot_cwd, slot_repos) = slot.key();
+                    let rules = DiscoveryPolicy::for_target(
+                        slot_cwd.as_deref(),
+                        slot_repos,
+                        policy.as_ref(),
+                    )?;
                     slot.insert(rules)
                 }
                 Entry::Occupied(slot) => slot.into_mut(),

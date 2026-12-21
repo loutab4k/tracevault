@@ -290,6 +290,7 @@ fn split_key_manifest(
             models: Some(vec!["gpt-5".to_owned()]),
             home_rules_sha: None,
             dotfiles_sha: None,
+            parent_session_id: None,
         },
         signals: CaseSignals {
             outcome: "success".to_owned(),

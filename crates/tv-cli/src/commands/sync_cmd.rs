@@ -25,6 +25,9 @@ pub struct SyncArgs {
     /// Only sessions updated since a UTC date, RFC 3339 instant or day count such as 7d.
     #[arg(long, value_name = "DATE|Nd")]
     pub since: Option<String>,
+    /// Skip sessions updated less than N minutes ago (0 disables; recommended for background sync).
+    #[arg(long, value_name = "N")]
+    pub min_idle_minutes: Option<u64>,
     /// Upload pending revisions and verify a complete restore.
     #[arg(long)]
     pub upload: bool,
@@ -192,8 +195,33 @@ async fn backup(
     Ok(())
 }
 
+fn idle_cutoff(minutes: Option<u64>) -> CommandResult<Option<DateTime<Utc>>> {
+    let Some(mins) = minutes.filter(|&n| n > 0) else {
+        return Ok(None);
+    };
+    let signed = i64::try_from(mins).map_err(|_| {
+        invalid_argument("invalid --min-idle-minutes: value exceeds supported duration range")
+    })?;
+    let span = Duration::try_minutes(signed).ok_or_else(|| {
+        invalid_argument("invalid --min-idle-minutes: value exceeds supported duration range")
+    })?;
+    Utc::now()
+        .checked_sub_signed(span)
+        .ok_or_else(|| {
+            invalid_argument("invalid --min-idle-minutes: value exceeds supported timestamp range")
+        })
+        .map(Some)
+}
+
+fn strict_rfc3339(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
 pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> CommandResult {
     let cutoff = args.since.as_deref().map(since).transpose()?;
+    let min_idle_cutoff = idle_cutoff(args.min_idle_minutes)?;
     let upload = args.upload || args.secondary.selected();
     if args.purge_staging && !upload {
         return Err(invalid_argument(
@@ -203,6 +231,8 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
     if args.secondary.selected() {
         args.secondary.validate()?;
     }
+    paths.load_validated_policy().map_err(invalid_argument)?;
+    let _sync_lock = paths.acquire_sync_lock()?;
     initialize(paths).await?;
     let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
     let mut known = watermarks(&index)?;
@@ -221,6 +251,12 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
         }
         for session in sessions {
             if cutoff.is_some_and(|start| instant(&session.updated_at).is_none_or(|t| t < start)) {
+                summary.filtered += 1;
+                continue;
+            }
+            if min_idle_cutoff.is_some_and(|idle_before| {
+                strict_rfc3339(&session.updated_at).is_some_and(|t| t > idle_before)
+            }) {
                 summary.filtered += 1;
                 continue;
             }

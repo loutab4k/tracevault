@@ -1,13 +1,17 @@
 mod initialization;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+
 use crate::backend::VaultOptions;
 pub use initialization::ensure_vault_initialized;
-pub(crate) use initialization::initialize;
+pub(crate) use initialization::{ensure_private_dir, initialize};
+use tv_adapters::CompiledPolicyRules;
 use tv_index::directory::{MissingDirectory, checked_directory};
 use tv_spec::ArchivePolicy;
 
@@ -103,6 +107,8 @@ pub(crate) fn toml_diagnostic(label: &str, raw: &str, error: &toml::de::Error) -
         "unsupported schema_version, expected 0.1 or 0.2".into()
     } else if message.contains("vault_only")
         || message.contains("entries must be non-empty")
+        || message.contains("policy rule")
+        || message.contains("path_rules")
         || message.starts_with("missing field")
     {
         message.to_owned()
@@ -168,20 +174,148 @@ impl VaultPaths {
     pub fn load_policy(&self) -> Result<Option<ArchivePolicy>, String> {
         read_regular_policy_file(&self.policy_file, "policy.toml")
     }
+
+    /// Read and fully validate user policy including all `repo_rules`, `path_rules`,
+    /// redaction regexes, and `exclude_paths` globs.
+    pub(crate) fn load_validated_policy(
+        &self,
+    ) -> Result<Option<(ArchivePolicy, CompiledPolicyRules)>, String> {
+        let Some(policy) = self.load_policy()? else {
+            return Ok(None);
+        };
+        let rules = CompiledPolicyRules::compile(&policy).map_err(|e| e.to_string())?;
+        Ok(Some((policy, rules)))
+    }
+
+    /// Acquire a persistent non-blocking exclusive lock at `<vault_home>/sync.lock`.
+    pub(crate) fn acquire_sync_lock(&self) -> Result<fs::File, (u8, String)> {
+        let root = self.checked_root().map_err(|e| (2, e))?;
+        ensure_private_dir(&root).map_err(|e| (1, e))?;
+        let path = root.join("sync.lock");
+        let mut options = fs::File::options();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = match options.create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let meta = path
+                    .symlink_metadata()
+                    .map_err(|err| (1, format!("stat sync.lock failed: {err}")))?;
+                if !meta.is_file() {
+                    return Err((1, "sync.lock must be a regular non-symlink file".into()));
+                }
+                options
+                    .create_new(false)
+                    .open(&path)
+                    .map_err(|err| (1, format!("open sync.lock failed: {err}")))?
+            }
+            Err(e) => return Err((1, format!("create sync.lock failed: {e}"))),
+        };
+        verify_private_lock_file(&path, &file)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err((
+                    1,
+                    "another tracevault sync is already running (lock held: sync.lock)".into(),
+                ));
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err((1, format!("lock sync.lock failed: {e}")));
+            }
+        }
+        verify_private_lock_file(&path, &file)?;
+        Ok(file)
+    }
 }
 
-/// Find the nearest archive policy up to the repository boundary.
-pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, String> {
-    let Some(start) = cwd else {
+fn verify_private_lock_file(path: &Path, file: &fs::File) -> Result<(), (u8, String)> {
+    let current = path
+        .symlink_metadata()
+        .map_err(|e| (1, format!("stat sync.lock failed: {e}")))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| (1, format!("stat opened sync.lock failed: {e}")))?;
+    if !current.is_file() || !opened.is_file() {
+        return Err((1, "sync.lock must be a regular non-symlink file".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (opened.dev(), opened.ino()) != (current.dev(), current.ino())
+            || opened.nlink() != 1
+            || opened.permissions().mode() & 0o077 != 0
+        {
+            return Err((
+                1,
+                "sync.lock must be a private, single-link file (0600)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_repo_policies(
+    policies: &[ArchivePolicy],
+) -> Result<Option<ArchivePolicy>, String> {
+    if policies.is_empty() {
         return Ok(None);
-    };
+    }
+    let rights = policies
+        .iter()
+        .filter_map(ArchivePolicy::explicit_data_rights)
+        .max();
+    let sensitivity = policies
+        .iter()
+        .filter_map(ArchivePolicy::explicit_sensitivity)
+        .max();
+    let allow = policies
+        .iter()
+        .filter_map(ArchivePolicy::explicit_allow_export)
+        .min();
+    let extra: BTreeSet<_> = policies
+        .iter()
+        .flat_map(ArchivePolicy::redact_extra_patterns)
+        .collect();
+    let exclude: BTreeSet<_> = policies
+        .iter()
+        .flat_map(ArchivePolicy::exclude_paths)
+        .collect();
+    let mut merged = json!({
+        "schema_version": tv_spec::POLICY_SCHEMA_VERSION,
+        "data_rights": rights,
+        "default_sensitivity": sensitivity,
+        "redact_extra_patterns": extra,
+        "exclude_paths": exclude,
+    });
+    let restricted = rights == Some(tv_spec::DataRights::ClientNda)
+        || sensitivity == Some(tv_spec::Sensitivity::Secret);
+    if let Some(grant) = allow.filter(|grant| !*grant || !restricted) {
+        merged["allow_export"] = json!(grant);
+    }
+    serde_json::from_value(merged)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn find_repo_policy_from(start: &Path) -> Result<Option<ArchivePolicy>, String> {
     let mut cur = start;
     for _ in 0..16 {
         let candidate = cur.join(".archive-policy.toml");
         if let Some(policy) = read_regular_policy_file(&candidate, ".archive-policy.toml")? {
+            if !policy.repo_rules().is_empty() || !policy.path_rules().is_empty() {
+                return Err(
+                    "invalid .archive-policy.toml: repo_rules and path_rules are only supported in vault policy.toml"
+                        .to_owned(),
+                );
+            }
             return Ok(Some(policy));
         }
-        if cur.join(".git").exists() {
+        if cur.join(".git").symlink_metadata().is_ok() {
             break;
         }
         let Some(parent) = cur.parent() else {
@@ -190,6 +324,24 @@ pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, Str
         cur = parent;
     }
     Ok(None)
+}
+
+/// Find the nearest archive policy up to the repository boundary (checking both lexical and canonical paths).
+pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, String> {
+    let Some(start) = cwd else {
+        return Ok(None);
+    };
+    let mut found = Vec::new();
+    if let Some(policy) = find_repo_policy_from(start)? {
+        found.push(policy);
+    }
+    if let Some(canonical) = tv_adapters::canonicalize_deepest_ancestor(start)
+        && canonical != start
+        && let Some(policy) = find_repo_policy_from(&canonical)?
+    {
+        found.push(policy);
+    }
+    merge_repo_policies(&found)
 }
 
 /// Home directory used for default session and archive locations.

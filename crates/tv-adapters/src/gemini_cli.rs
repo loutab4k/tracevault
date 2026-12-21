@@ -69,6 +69,7 @@ impl Recording {
             native_id,
             title,
             cwd,
+            repo_id: None,
             updated_at,
         };
         Self {
@@ -99,8 +100,9 @@ impl Recording {
             .unwrap_or_default()
             .to_owned();
         let subagent = record.metadata.get("subagentMetadata");
-        let linked_native_ids = subagent
-            .and_then(|m| non_blank(m.get("parentSessionId")?))
+        let parent_raw = subagent.and_then(|m| non_blank(m.get("parentSessionId")?));
+        let parent_session_id = parent_raw.map(|parent| format!("{SOURCE}:{parent}"));
+        let linked_native_ids = parent_raw
             .map(|parent| (SOURCE.to_owned(), parent.to_owned()))
             .into_iter()
             .collect();
@@ -122,12 +124,16 @@ impl Recording {
             raw_sha256: sha256_digest(&raw_bytes)?,
             raw_bytes,
         };
+        let repo_id = summary
+            .cwd
+            .as_deref()
+            .and_then(crate::infer_repo_id_from_cwd);
         Ok(SourceSession {
             source: summary.source,
             native_id: summary.native_id,
             title: summary.title,
             cwd: summary.cwd,
-            repo_id: None,
+            repo_id,
             branch: None,
             base_commit: None,
             final_commit: None,
@@ -135,6 +141,7 @@ impl Recording {
             updated_at: summary.updated_at,
             models,
             linked_native_ids,
+            parent_session_id,
             first_user_text,
             outcome,
             raw_artifact,

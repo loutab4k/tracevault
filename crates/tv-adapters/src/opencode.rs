@@ -47,6 +47,8 @@ struct OcSessionRow {
     model: Option<String>,
     time_created: i64,
     time_updated: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,6 +110,7 @@ fn query_opencode_session(conn: &Connection, session_id: &str) -> Result<LoadedO
         "model",
         "time_created",
         "time_updated",
+        "parent_id",
     ]);
     let session = conn
         .query_row(
@@ -122,6 +125,9 @@ fn query_opencode_session(conn: &Connection, session_id: &str) -> Result<LoadedO
                     model: r.get(4)?,
                     time_created: r.get::<_, Option<i64>>(5)?.unwrap_or_default(),
                     time_updated: r.get::<_, Option<i64>>(6)?.unwrap_or_default(),
+                    parent_id: r
+                        .get::<_, Option<String>>(7)?
+                        .filter(|s| !s.trim().is_empty()),
                 })
             },
         )
@@ -414,6 +420,7 @@ impl SourceAdapter for OpenCodeAdapter {
                         native_id: r.get(0)?,
                         title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                         cwd: dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                        repo_id: None,
                         updated_at: epoch_auto_to_iso(updated),
                     })
                 })?
@@ -457,20 +464,30 @@ impl SourceAdapter for OpenCodeAdapter {
             .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
             .map_or_else(String::new, |e| e.raw_content.clone());
 
+        let cwd =
+            (!loaded.session.directory.is_empty()).then(|| PathBuf::from(loaded.session.directory));
+        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+        let parent_id = loaded.session.parent_id;
+        let parent_session_id = parent_id.as_deref().map(|id| format!("opencode:{id}"));
+        let linked_native_ids = parent_id
+            .into_iter()
+            .map(|id| ("opencode".to_owned(), id))
+            .collect();
+
         Ok(SourceSession {
             source: "opencode".to_owned(),
             native_id: loaded.session.id.clone(),
             title: truncate_chars(&loaded.session.title, 200),
-            cwd: (!loaded.session.directory.is_empty())
-                .then(|| PathBuf::from(loaded.session.directory)),
-            repo_id: None,
+            cwd,
+            repo_id,
             branch: None,
             base_commit: None,
             final_commit: None,
             created_at: epoch_auto_to_iso(loaded.session.time_created),
             updated_at: epoch_auto_to_iso(loaded.session.time_updated),
             models,
-            linked_native_ids: Vec::new(),
+            linked_native_ids,
+            parent_session_id,
             first_user_text,
             outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {

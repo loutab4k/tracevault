@@ -9,6 +9,7 @@ pub(crate) struct Cards<'a> {
     source: &'a dyn SearchableCardSource,
     rights: Option<&'a [DataRights]>,
     repo: Option<&'a str>,
+    include_subagents: bool,
 }
 
 impl ImproveFilter {
@@ -21,6 +22,7 @@ impl ImproveFilter {
             source,
             rights: self.allowed_rights.as_deref(),
             repo: self.repo_id.as_deref(),
+            include_subagents: self.include_subagents,
         })
     }
 }
@@ -60,7 +62,15 @@ impl Cards<'_> {
     }
 
     pub(crate) fn all(&self) -> Result<Vec<CaseCard>, ImproveError> {
-        self.matching(|_| true)
+        let cards = self.matching(|_| true)?;
+        if self.include_subagents {
+            Ok(cards)
+        } else {
+            Ok(cards
+                .into_iter()
+                .filter(|card| card.parent_session_id.is_none())
+                .collect())
+        }
     }
 
     fn get(&self, id: &CaseId) -> Result<CaseCard, ImproveError> {
@@ -70,7 +80,11 @@ impl Cards<'_> {
             .map_err(|_| ImproveError::EvalFailed("cannot read indexed card".into()))?
             .filter(|record| &record.case_id == id)
             .ok_or_else(missing_evidence)?;
-        self.decode(&record)
+        let card = self.decode(&record)?;
+        if !self.include_subagents && card.parent_session_id.is_some() {
+            return Err(missing_evidence());
+        }
+        Ok(card)
     }
 
     pub(crate) fn evidence(&self, case_ids: &[CaseId]) -> Result<Vec<CaseCard>, ImproveError> {
@@ -81,7 +95,10 @@ impl Cards<'_> {
 
         // Only the list query checks the indexed repository and rights in the same snapshot.
         let mut cards = self.matching(|id| ids.remove(id))?;
-        if !ids.is_empty() {
+        if !ids.is_empty()
+            || (!self.include_subagents
+                && cards.iter().any(|card| card.parent_session_id.is_some()))
+        {
             return Err(missing_evidence());
         }
         cards.sort_unstable_by(|a, b| a.case_id.cmp(&b.case_id));

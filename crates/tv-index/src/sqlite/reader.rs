@@ -43,8 +43,10 @@ fn case_summaries(selection: &str) -> String {
     format!(
         "SELECT c.case_id, c.latest_revision, {EFFECTIVE_POLICY},
                     c.link_confidence, c.repo_id, c.outcome, c.title, c.updated_at,
-                    c.latest_verified_revision, r.state
+                    c.latest_verified_revision, r.state, c.benchmark_candidate,
+                    c.parent_session_id
              FROM (SELECT case_id, latest_revision, data_rights, sensitivity, allow_export,
+                          benchmark_candidate, parent_session_id,
                           link_confidence, repo_id, outcome, title, updated_at, latest_verified_revision
                    FROM cases {selection}) c
              JOIN revisions r ON r.case_id = c.case_id AND r.revision = c.latest_revision
@@ -75,6 +77,12 @@ fn case_summary(row: &Row<'_>) -> Result<IndexedCaseSummary, IndexError> {
         latest_verified_revision: row.get(10)?,
         classification: effective,
         allow_export: !effective.is_vault_only() && row.get(4)?,
+        benchmark_candidate: row.get(12)?,
+        parent_session_id: if effective.is_vault_only() {
+            None
+        } else {
+            row.get(13)?
+        },
         state: str_to_state(&row.get::<_, String>(11)?)?,
         link_confidence: str_to_link_conf(&row.get::<_, String>(5)?)?,
         repo_id: row.get(6)?,
@@ -144,6 +152,16 @@ impl SqliteIndex {
 
     pub fn list_cases(&self, limit: u32) -> Result<Vec<IndexedCaseSummary>, IndexError> {
         self.list_cases_paged(limit, 0)
+    }
+
+    pub fn list_benchmark_cases(&self, limit: u32) -> Result<Vec<IndexedCaseSummary>, IndexError> {
+        let conn = self.lock_conn()?;
+        let sql = case_summaries(
+            "WHERE benchmark_candidate = 1 ORDER BY updated_at DESC, case_id ASC LIMIT ?1",
+        );
+        conn.prepare(&sql)?
+            .query_and_then([limit.clamp(1, 500)], case_summary)?
+            .collect()
     }
 
     pub fn list_cases_paged(

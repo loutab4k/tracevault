@@ -262,6 +262,7 @@ impl SourceAdapter for ZedAdapter {
                     source: self.source_name().to_owned(),
                     title: metadata.title(None),
                     cwd: metadata.cwd(),
+                    repo_id: None,
                     native_id: metadata.id,
                     updated_at: metadata.updated_at,
                 })
@@ -287,12 +288,15 @@ impl SourceAdapter for ZedAdapter {
                 .and_then(nonempty)
         });
         let metadata = &row.metadata;
+        let cwd = metadata.cwd();
+        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+        let parent_session_id = parent.map(|id| format!("{}:{id}", self.source_name()));
         Ok(SourceSession {
             source: self.source_name().to_owned(),
             native_id: metadata.id.clone(),
             title: metadata.title(Some(&thread)),
-            cwd: metadata.cwd(),
-            repo_id: None,
+            cwd,
+            repo_id,
             branch: None,
             base_commit: None,
             final_commit: None,
@@ -308,6 +312,7 @@ impl SourceAdapter for ZedAdapter {
                 .map(|id| (self.source_name().to_owned(), id.to_owned()))
                 .into_iter()
                 .collect(),
+            parent_session_id,
             first_user_text,
             outcome: outcome_from_events(&events),
             raw_artifact: self.export(&row, thread)?,

@@ -79,7 +79,12 @@ impl<'a> StageOptions<'a> {
         let repo_export = self
             .repo_policy
             .and_then(ArchivePolicy::explicit_allow_export);
-        let no_veto = repo_export != Some(false) && self.existing_allow_export != Some(false);
+        let user_export = self
+            .user_policy
+            .and_then(ArchivePolicy::explicit_allow_export);
+        let no_veto = repo_export != Some(false)
+            && user_export != Some(false)
+            && self.existing_allow_export != Some(false);
         let allow_export = classification.effective_allow_export(no_veto);
         (classification, allow_export)
     }
@@ -235,7 +240,18 @@ fn build_project_and_provenance(
         .iter()
         .rev()
         .find_map(|s| s.repo_id.as_deref())
-        .map(|r| redactions.text(r));
+        .map(str::to_owned)
+        .or_else(|| {
+            sessions
+                .iter()
+                .rev()
+                .find_map(|s| s.cwd.as_deref().and_then(crate::infer_repo_id_from_cwd))
+        })
+        .map(|r| redactions.text(&r));
+    let parent_session_id = sessions
+        .first()
+        .and_then(|s| s.parent_session_id.as_deref())
+        .map(|p| redactions.text(p));
     let cwd_hash = sessions.iter().find_map(|s| s.cwd.as_ref()).map(|p| {
         let normalized = p.to_string_lossy();
         format!("sha256:{}", sha256_hex_string(normalized.as_bytes()))
@@ -281,6 +297,7 @@ fn build_project_and_provenance(
             models: Some(models),
             home_rules_sha: opts.home_rules_sha.as_deref().map(|s| redactions.text(s)),
             dotfiles_sha: opts.dotfiles_sha.as_deref().map(|s| redactions.text(s)),
+            parent_session_id,
         },
     )
 }
@@ -369,6 +386,7 @@ pub fn stage_case(
         case_id: &linked.case_id,
         title: &redacted_title,
         repo_id: project.repo_id.as_deref(),
+        parent_session_id: provenance.parent_session_id.as_deref(),
         outcome: &outcome,
         models: models_slice,
         events: &events,

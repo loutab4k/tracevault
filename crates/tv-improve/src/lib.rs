@@ -39,6 +39,8 @@ pub struct ImproveFilter {
     pub allowed_rights: Option<Vec<DataRights>>,
     /// Exact repository ID, or `None` for all repositories.
     pub repo_id: Option<String>,
+    /// When `false` (default), subagent cases with a `parent_session_id` are excluded from top-level clusters and evals.
+    pub include_subagents: bool,
 }
 
 impl ImproveFilter {
@@ -108,6 +110,7 @@ impl<'a> CardProposalEngine<'a> {
             filter: ImproveFilter {
                 allowed_rights: None,
                 repo_id: None,
+                include_subagents: false,
             },
         }
     }

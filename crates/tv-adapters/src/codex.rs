@@ -136,14 +136,25 @@ struct CodexPatterns {
     scp_plain: Regex,
 }
 
+fn strip_git_suffix(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
+        &path[..path.len() - 4]
+    } else {
+        path
+    }
+}
+
 fn patterns() -> Option<&'static CodexPatterns> {
     static PATS: OnceLock<Option<CodexPatterns>> = OnceLock::new();
     PATS.get_or_init(|| {
         Some(CodexPatterns {
             url_userinfo: Regex::new(r"(?i)^([a-z][a-z0-9+.-]*://)[^/\s]*@").ok()?,
-            scp_auth: Regex::new(r"^[^\s]+@([A-Za-z0-9.-]+):/?([^/\s@?#][^@\s?#]*?)(?:\.git)?/?$")
-                .ok()?,
-            scp_plain: Regex::new(r"^([A-Za-z0-9.-]+):/?([^/\s@?#][^@\s?#]*?)(?:\.git)?/?$")
+            scp_auth: Regex::new(
+                r"(?i)^[^\s]+@([A-Za-z0-9.-]+):/?([^/\s@?#][^@\s?#]*?)(?:\.git)?/?$",
+            )
+            .ok()?,
+            scp_plain: Regex::new(r"(?i)^([A-Za-z0-9.-]+):/?([^/\s@?#][^@\s?#]*?)(?:\.git)?/?$")
                 .ok()?,
         })
     })
@@ -164,7 +175,7 @@ fn parse_url_repo_id(raw: &str, url_userinfo: &Regex) -> Option<String> {
     }
     let host = parsed.host_str()?;
     let trimmed = parsed.path().trim_matches('/');
-    let clean_path = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let clean_path = strip_git_suffix(trimmed);
     if clean_path.is_empty() {
         Some(host.to_owned())
     } else {
@@ -246,6 +257,7 @@ impl SourceAdapter for CodexAdapter {
                 native_id: s.id,
                 title: s.title,
                 cwd: (!s.cwd.is_empty()).then(|| PathBuf::from(s.cwd)),
+                repo_id: normalize_repo_id(s.git_origin_url.as_deref()),
                 updated_at: epoch_secs_to_iso(Some(s.updated_at)),
             })
             .collect())
@@ -319,14 +331,21 @@ impl SourceAdapter for CodexAdapter {
         let raw_filename = SafeFilename::parse(format!("codex_{base_name}"))?;
         let raw_sha256 = sha256_digest(&raw_bytes)?;
 
+        let resolved_cwd = (!row.cwd.is_empty())
+            .then(|| PathBuf::from(row.cwd))
+            .or(cwd);
+        let repo_id = normalize_repo_id(row.git_origin_url.as_deref()).or_else(|| {
+            resolved_cwd
+                .as_deref()
+                .and_then(crate::infer_repo_id_from_cwd)
+        });
+
         Ok(SourceSession {
             source: "codex".to_owned(),
             native_id: row.id.clone(),
             title: truncate_chars(&row.title, 200),
-            cwd: (!row.cwd.is_empty())
-                .then(|| PathBuf::from(row.cwd))
-                .or(cwd),
-            repo_id: normalize_repo_id(row.git_origin_url.as_deref()),
+            cwd: resolved_cwd,
+            repo_id,
             branch: row.git_branch.filter(|b| !b.is_empty()),
             base_commit: row.git_sha.filter(|s| !s.is_empty()),
             final_commit: None,
@@ -334,6 +353,7 @@ impl SourceAdapter for CodexAdapter {
             updated_at: epoch_secs_to_iso(row.updated_at),
             models,
             linked_native_ids: vec![("codex".to_owned(), row.id.clone())],
+            parent_session_id: None,
             first_user_text,
             outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {

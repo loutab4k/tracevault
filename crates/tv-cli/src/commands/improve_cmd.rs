@@ -22,6 +22,9 @@ pub struct ImproveArgs {
     /// Restrict every analysis step to one repository ID.
     #[arg(long, global = true)]
     pub repo: Option<String>,
+    /// Include subagent sessions in clustering and holdout evaluation.
+    #[arg(long, global = true)]
+    pub include_subagents: bool,
     #[command(subcommand)]
     pub command: ImproveCommand,
 }
@@ -98,6 +101,7 @@ pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> Comm
         allowed_rights: (!args.allow_rights.is_empty())
             .then(|| args.allow_rights.iter().copied().map(Into::into).collect()),
         repo_id: args.repo.clone(),
+        include_subagents: args.include_subagents,
     };
     filter.validate().map_err(invalid_argument)?;
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;

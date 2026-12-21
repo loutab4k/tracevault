@@ -56,6 +56,8 @@ struct T3ThreadRow {
     archived_at: Option<String>,
     deleted_at: Option<String>,
     payload_json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_thread_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -425,12 +427,28 @@ impl SourceAdapter for T3Adapter {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let parent_session_id = loaded
+            .thread
+            .parent_thread_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                thread_payload
+                    .get("parentThreadId")
+                    .or_else(|| thread_payload.get("parent_thread_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(|id| format!("t3:{id}"));
+
+        let repo_id = origin::repo_id_for_session(cwd.as_deref(), loaded.project);
+
         Ok(SourceSession {
             source: "t3".to_owned(),
             native_id: loaded.thread.thread_id.clone(),
             title: loaded.thread.title,
             cwd,
-            repo_id: loaded.project.and_then(origin::repo_id),
+            repo_id,
             branch,
             base_commit: None,
             final_commit: None,
@@ -438,6 +456,7 @@ impl SourceAdapter for T3Adapter {
             updated_at: loaded.thread.updated_at,
             models,
             linked_native_ids,
+            parent_session_id,
             first_user_text,
             outcome,
             raw_artifact: RawArtifactPayload {

@@ -12,7 +12,7 @@ use super::VaultPaths;
 use crate::backend::Backend;
 use crate::commands::{CommandResult, failure, invalid_argument};
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     let path = checked_directory(dir, MissingDirectory::CreatePrivate)
         .map_err(|e| format!("prepare private directory {}: {e}", dir.display()))?;
     #[cfg(unix)]

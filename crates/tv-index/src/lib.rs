@@ -89,6 +89,8 @@ pub struct IndexedCaseSummary {
     pub latest_verified_revision: Option<u32>,
     pub state: ArtifactState,
     pub allow_export: bool,
+    pub benchmark_candidate: bool,
+    pub parent_session_id: Option<String>,
     pub classification: Classification,
     pub link_confidence: LinkConfidence,
     pub repo_id: Option<String>,

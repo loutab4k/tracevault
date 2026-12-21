@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS cases (
     latest_revision INTEGER NOT NULL CHECK (latest_revision >= 1),
     latest_verified_revision INTEGER CHECK (latest_verified_revision BETWEEN 1 AND latest_revision),
     allow_export INTEGER NOT NULL DEFAULT 1 CHECK (allow_export IN (0, 1)),
+    benchmark_candidate INTEGER NOT NULL DEFAULT 0 CHECK (benchmark_candidate IN (0, 1)),
+    parent_session_id TEXT,
     data_rights TEXT NOT NULL CHECK (data_rights IN ('own_open', 'own_private', 'client_nda')),
     sensitivity TEXT NOT NULL CHECK (sensitivity IN ('normal', 'secret')),
     link_confidence TEXT NOT NULL CHECK (link_confidence IN ('exact', 'heuristic')),
@@ -102,6 +104,10 @@ CREATE INDEX IF NOT EXISTS idx_cases_repo ON cases(repo_id);
 CREATE INDEX IF NOT EXISTS idx_revisions_state ON revisions(state);
 ";
 
+pub(crate) const POST_MIGRATE_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_cases_benchmark ON cases(benchmark_candidate) WHERE benchmark_candidate = 1;
+";
+
 pub(crate) const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "cases",
@@ -113,6 +119,12 @@ pub(crate) const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "allow_export",
         "INTEGER NOT NULL DEFAULT 1 CHECK (allow_export IN (0, 1))",
     ),
+    (
+        "cases",
+        "benchmark_candidate",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (benchmark_candidate IN (0, 1))",
+    ),
+    ("cases", "parent_session_id", "TEXT"),
     (
         "revisions",
         "allow_export",
@@ -162,7 +174,7 @@ UPDATE cases AS c SET
 FROM history AS h WHERE c.case_id = h.case_id;
 
 UPDATE cases SET allow_export = 0, title = '[vault_only]', card_json = '{{}}',
-    error_tags_json = '[]', sanitized_excerpt = ''
+    error_tags_json = '[]', sanitized_excerpt = '', parent_session_id = NULL
 WHERE data_rights = 'client_nda' OR sensitivity = 'secret';
 
 UPDATE revisions AS r SET data_rights = c.data_rights, sensitivity = c.sensitivity,

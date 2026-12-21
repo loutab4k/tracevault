@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tempfile::NamedTempFile;
@@ -21,11 +22,14 @@ use crate::{
     BoxFuture, ExportError, ExportFilter, ExportReport, ExportRequest, TrajectoryExporter,
 };
 
+type RepoVetoFn = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
 pub struct VaultTrajectoryExporter<I, V, K> {
     index: I,
     vault: V,
     key_ring: K,
     filter: ExportFilter,
+    repo_veto: Option<RepoVetoFn>,
 }
 
 impl<I, V, K> fmt::Debug for VaultTrajectoryExporter<I, V, K> {
@@ -150,6 +154,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             vault,
             key_ring,
             filter: ExportFilter::default(),
+            repo_veto: None,
         }
     }
 
@@ -157,6 +162,19 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
     pub fn with_filter(mut self, filter: ExportFilter) -> Self {
         self.filter = filter;
         self
+    }
+
+    #[must_use]
+    pub fn with_repo_export_veto(
+        mut self,
+        veto: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.repo_veto = Some(Arc::new(veto));
+        self
+    }
+
+    fn is_repo_vetoed(&self, repo_id: Option<&str>) -> bool {
+        self.repo_veto.as_ref().is_some_and(|check| check(repo_id))
     }
 
     /// Restricts export to candidate IDs and reloads their permissions from the index.
@@ -189,7 +207,9 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         filter: &ExportFilter,
         case: &IndexedCaseSummary,
     ) -> Result<IndexedRevisionRecord, ExportError> {
-        let allowed = filter.policy_allow_export && case.allow_export;
+        let allowed = filter.policy_allow_export
+            && case.allow_export
+            && !self.is_repo_vetoed(case.repo_id.as_deref());
         request.allows_case(case.classification, allowed)?;
         let unverified = || ExportError::UnverifiedRevision(case.case_id.clone());
         let number = RevisionNumber::new(case.latest_verified_revision.ok_or_else(unverified)?)?;
@@ -318,6 +338,13 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                 break;
             }
             let data = self.load(&case).await?;
+            if self.is_repo_vetoed(data.card.repo_id.as_deref()) {
+                if filter.case_ids.is_empty() {
+                    skipped_cases += 1;
+                    continue;
+                }
+                return Err(ExportError::RightsViolation);
+            }
             if !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome) {
                 continue;
             }
