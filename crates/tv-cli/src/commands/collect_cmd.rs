@@ -81,17 +81,19 @@ fn count_selected_sources(args: &CollectArgs) -> usize {
         + usize::from(plugin_any)
 }
 
-fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, String> {
+fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, (u8, String)> {
     const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
                                 --gemini-session, --zed-thread, or --plugin-*";
     let source_count = count_selected_sources(args);
     if source_count == 0 {
-        return Err(format!("specify one source: {SOURCE_FLAGS}"));
+        return Err(invalid_argument(format!(
+            "specify one source: {SOURCE_FLAGS}"
+        )));
     }
     if source_count > 1 {
-        return Err(format!(
+        return Err(invalid_argument(format!(
             "specify only one source flag at a time ({SOURCE_FLAGS})"
-        ));
+        )));
     }
 
     let inputs = &args.inputs;
@@ -111,21 +113,63 @@ fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, St
         (&args.plugin_bin, &args.plugin_name, &args.plugin_session)
     {
         if super::discover_cmd::reserved(name) {
-            return Err("plugin name is reserved for a built-in adapter".into());
+            return Err(invalid_argument(
+                "plugin name is reserved for a built-in adapter",
+            ));
         }
         (
             Box::new(
-                PluginAdapter::new(name, bin.clone()).map_err(|_| "invalid adapter plugin name")?,
+                PluginAdapter::new(name, bin.clone())
+                    .map_err(|_| invalid_argument("invalid adapter plugin name"))?,
             ),
             id,
         )
     } else {
-        return Err(
-            "plugin collection requires --plugin-bin, --plugin-name, and --plugin-session"
-                .to_owned(),
-        );
+        return Err(invalid_argument(
+            "plugin collection requires --plugin-bin, --plugin-name, and --plugin-session",
+        ));
     };
-    load_linked_case(source.as_ref(), id, inputs, args.heuristic_link)
+    load_linked_case(source.as_ref(), id, inputs, args.heuristic_link, false)
+        .map_err(LoadCaseError::into_collect_command)
+}
+
+pub(super) enum LoadCaseError {
+    ExcludedPath,
+    Skippable(&'static str),
+    Fatal(String),
+}
+
+impl LoadCaseError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::ExcludedPath => "collection refused by exclude_paths".to_owned(),
+            Self::Skippable(reason) => reason.to_owned(),
+            Self::Fatal(message) => message,
+        }
+    }
+
+    pub(super) fn into_collect_command(self) -> (u8, String) {
+        match self {
+            Self::ExcludedPath => failure("collection refused by exclude_paths"),
+            other => invalid_argument(other.into_message()),
+        }
+    }
+}
+
+pub(super) enum CollectError {
+    ExcludedPath,
+    Skippable(&'static str),
+    Command(u8, String),
+}
+
+impl CollectError {
+    pub(super) fn into_command(self) -> (u8, String) {
+        match self {
+            Self::ExcludedPath => failure("collection refused by exclude_paths"),
+            Self::Skippable(reason) => failure(reason),
+            Self::Command(code, message) => (code, message),
+        }
+    }
 }
 
 pub(super) fn load_linked_case(
@@ -133,13 +177,17 @@ pub(super) fn load_linked_case(
     id: &str,
     inputs: &SourcePaths,
     heuristic_link: bool,
-) -> Result<tv_adapters::LinkedCase, String> {
-    let session = source
-        .load_session(id)
-        .map_err(super::discover_cmd::adapter_error)?;
+    skip_malformed_linked: bool,
+) -> Result<tv_adapters::LinkedCase, LoadCaseError> {
+    let session = source.load_session(id).map_err(|err| match err {
+        AdapterError::MalformedRecord(_) => LoadCaseError::Skippable("malformed source record"),
+        AdapterError::NotFound(_) => LoadCaseError::Skippable("session not found"),
+        AdapterError::ExcludedPath(_) => LoadCaseError::ExcludedPath,
+        other => LoadCaseError::Fatal(super::discover_cmd::adapter_error(other)),
+    })?;
     if session.source != "t3" {
         return link_sessions(session, Vec::new(), LinkConfidence::Exact)
-            .map_err(|e| e.to_string());
+            .map_err(|e| LoadCaseError::Fatal(e.to_string()));
     }
     let codex = CodexAdapter::new(inputs.codex_dir());
     let mut linked_sessions = Vec::new();
@@ -149,11 +197,12 @@ pub(super) fn load_linked_case(
             match codex.load_session(cid) {
                 Ok(cs) => linked_sessions.push(cs),
                 Err(AdapterError::NotFound(_)) => {}
+                Err(AdapterError::MalformedRecord(_)) if skip_malformed_linked => {}
                 Err(e) => {
-                    return Err(format!(
+                    return Err(LoadCaseError::Fatal(format!(
                         "failed to load linked codex session: {}",
                         super::discover_cmd::adapter_error(e)
-                    ));
+                    )));
                 }
             }
         }
@@ -167,7 +216,8 @@ pub(super) fn load_linked_case(
         linked_sessions.push(cs);
         confidence = LinkConfidence::Heuristic;
     }
-    link_sessions(session, linked_sessions, confidence).map_err(|e| e.to_string())
+    link_sessions(session, linked_sessions, confidence)
+        .map_err(|e| LoadCaseError::Fatal(e.to_string()))
 }
 
 fn load_effective_repo_policy(
@@ -192,12 +242,13 @@ pub(super) async fn cmd_collect(
     as_json: bool,
 ) -> Result<String, (u8, String)> {
     paths.load_validated_policy().map_err(invalid_argument)?;
-    let linked = resolve_linked_case(args).map_err(invalid_argument)?;
+    let linked = resolve_linked_case(args)?;
     load_effective_repo_policy(&linked).map_err(invalid_argument)?;
     initialize(paths).await?;
     let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
     let (staged, effective) =
-        collect_linked(paths, &index, &linked, args.data_rights, args.sensitivity)?;
+        collect_linked(paths, &index, &linked, args.data_rights, args.sensitivity)
+            .map_err(CollectError::into_command)?;
     format_collect_output(&staged, effective, as_json)
 }
 
@@ -207,8 +258,11 @@ pub(super) fn collect_linked(
     linked: &tv_adapters::LinkedCase,
     rights: Option<CliDataRights>,
     sensitivity: Option<CliSensitivity>,
-) -> CommandResult<(tv_adapters::StagedCase, tv_spec::Classification)> {
-    let user_policy = match paths.load_validated_policy().map_err(invalid_argument)? {
+) -> Result<(tv_adapters::StagedCase, tv_spec::Classification), CollectError> {
+    let user_policy = match paths
+        .load_validated_policy()
+        .map_err(|e| CollectError::Command(2, e))?
+    {
         Some((policy, rules)) => {
             let mut repo_ids: BTreeSet<String> = BTreeSet::new();
             let mut cwds: Vec<&std::path::Path> = Vec::new();
@@ -225,20 +279,23 @@ pub(super) fn collect_linked(
             Some(
                 rules
                     .resolve_policy(&policy, &repo_refs, &cwds)
-                    .map_err(invalid_argument)?,
+                    .map_err(|e| CollectError::Command(2, e.to_string()))?,
             )
         }
         None => None,
     };
-    let repo_policy = load_effective_repo_policy(linked).map_err(invalid_argument)?;
-    let redactor = super::redactor(user_policy.as_ref(), repo_policy.as_ref())?;
+    let repo_policy =
+        load_effective_repo_policy(linked).map_err(|e| CollectError::Command(2, e))?;
+    let redactor = super::redactor(user_policy.as_ref(), repo_policy.as_ref())
+        .map_err(|(code, msg)| CollectError::Command(code, msg))?;
     let existing = index
         .get_case(&linked.case_id)
-        .map_err(|e| (1, e.to_string()))?;
+        .map_err(|e| CollectError::Command(1, e.to_string()))?;
     let next_rev_u32 = existing
         .as_ref()
         .map_or(1, |c| c.latest_revision.get().saturating_add(1));
-    let revision = RevisionNumber::new(next_rev_u32).map_err(|e| (1, e.to_string()))?;
+    let revision =
+        RevisionNumber::new(next_rev_u32).map_err(|e| CollectError::Command(1, e.to_string()))?;
 
     let staged = stage_case(
         linked,
@@ -259,24 +316,30 @@ pub(super) fn collect_linked(
         },
     )
     .map_err(|e| match e {
-        AdapterError::InvalidPolicy(msg) => invalid_argument(msg),
-        other => failure(other),
+        AdapterError::InvalidPolicy(msg) => CollectError::Command(2, msg),
+        AdapterError::ExcludedPath(_) => CollectError::ExcludedPath,
+        AdapterError::MalformedRecord(_) => CollectError::Skippable("malformed source record"),
+        other => CollectError::Command(1, other.to_string()),
     })?;
 
-    let effective = record_staged(index, linked, &staged).map_err(|original| {
-        if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
-            failure(format!(
-                "{}; staging rollback failed: {cleanup}",
-                original.1
-            ))
-        } else {
-            original
-        }
-    })?;
+    let effective = record_staged(index, linked, &staged)
+        .map_err(|original| {
+            if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
+                failure(format!(
+                    "{}; staging rollback failed: {cleanup}",
+                    original.1
+                ))
+            } else {
+                original
+            }
+        })
+        .map_err(|(code, msg)| CollectError::Command(code, msg))?;
     if effective.is_vault_only() {
-        let cache =
-            SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES).map_err(failure)?;
-        cache.purge_case(&linked.case_id).map_err(failure)?;
+        let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
+            .map_err(|e| CollectError::Command(1, e.to_string()))?;
+        cache
+            .purge_case(&linked.case_id)
+            .map_err(|e| CollectError::Command(1, e.to_string()))?;
     }
     Ok((staged, effective))
 }

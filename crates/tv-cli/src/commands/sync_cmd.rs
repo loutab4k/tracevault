@@ -8,7 +8,7 @@ use tv_adapters::{DiscoveredSession, LinkedCase, SourceAdapter, hash::sha256_hex
 use tv_index::{IndexReader, SqliteIndex};
 use tv_spec::{ArtifactState, CaseId};
 
-use super::collect_cmd::{collect_linked, load_linked_case};
+use super::collect_cmd::{CollectError, LoadCaseError, collect_linked, load_linked_case};
 use super::discover_cmd::discover;
 use super::replicate_cmd::replicate;
 use super::revision::{indexed_revision, upload};
@@ -28,6 +28,9 @@ pub struct SyncArgs {
     /// Skip sessions updated less than N minutes ago (0 disables; recommended for background sync).
     #[arg(long, value_name = "N")]
     pub min_idle_minutes: Option<u64>,
+    /// Skip individual malformed, oversized, or missing sessions and continue.
+    #[arg(long)]
+    pub skip_errors: bool,
     /// Upload pending revisions and verify a complete restore.
     #[arg(long)]
     pub upload: bool,
@@ -45,9 +48,17 @@ struct Summary {
     filtered: usize,
     collected: usize,
     skipped: usize,
+    errored: usize,
     uploaded: usize,
     replicated: usize,
     purged: usize,
+}
+
+enum CollectOutcome {
+    Collected(CaseId),
+    Skipped(CaseId),
+    Filtered,
+    Errored(&'static str),
 }
 
 fn instant(value: &str) -> Option<DateTime<Utc>> {
@@ -133,7 +144,7 @@ fn collect_session(
     adapter: &dyn SourceAdapter,
     session: &DiscoveredSession,
     known: &mut Watermarks,
-) -> CommandResult<(CaseId, bool)> {
+) -> CommandResult<CollectOutcome> {
     let key = (
         format!("{}:{}", session.source, session.native_id),
         session.updated_at.clone(),
@@ -141,16 +152,36 @@ fn collect_session(
     if !session.updated_at.is_empty()
         && let Some(id) = known.get(&key)
     {
-        return Ok((id.clone(), false));
+        return Ok(CollectOutcome::Skipped(id.clone()));
     }
-    let linked = load_linked_case(adapter, &session.native_id, &args.discovery.inputs, false)
-        .map_err(failure)?;
+    let linked = match load_linked_case(
+        adapter,
+        &session.native_id,
+        &args.discovery.inputs,
+        false,
+        args.skip_errors,
+    ) {
+        Ok(linked) => linked,
+        Err(LoadCaseError::ExcludedPath) => return Ok(CollectOutcome::Filtered),
+        Err(LoadCaseError::Skippable(reason)) if args.skip_errors => {
+            return Ok(CollectOutcome::Errored(reason));
+        }
+        Err(err) => return Err(failure(err.into_message())),
+    };
     if session.updated_at.is_empty() && same_payload(index, &linked)? {
-        return Ok((linked.case_id, false));
+        return Ok(CollectOutcome::Skipped(linked.case_id));
     }
-    collect_linked(paths, index, &linked, None, None)?;
-    known.insert(key, linked.case_id.clone());
-    Ok((linked.case_id, true))
+    match collect_linked(paths, index, &linked, None, None) {
+        Ok(_) => {
+            known.insert(key, linked.case_id.clone());
+            Ok(CollectOutcome::Collected(linked.case_id))
+        }
+        Err(CollectError::ExcludedPath) => Ok(CollectOutcome::Filtered),
+        Err(CollectError::Skippable(reason)) if args.skip_errors => {
+            Ok(CollectOutcome::Errored(reason))
+        }
+        Err(err) => Err(err.into_command()),
+    }
 }
 
 async fn backup(
@@ -260,17 +291,33 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
                 summary.filtered += 1;
                 continue;
             }
-            let (id, collected) =
-                collect_session(paths, &index, args, adapter.as_ref(), &session, &mut known)?;
-            if collected {
-                summary.collected += 1;
-                if !as_json {
-                    let _ = writeln!(io::stderr().lock(), "Collected {id}");
+            match collect_session(paths, &index, args, adapter.as_ref(), &session, &mut known)? {
+                CollectOutcome::Collected(id) => {
+                    summary.collected += 1;
+                    if !as_json {
+                        let _ = writeln!(io::stderr().lock(), "Collected {id}");
+                    }
+                    cases.insert(id);
                 }
-            } else {
-                summary.skipped += 1;
+                CollectOutcome::Skipped(id) => {
+                    summary.skipped += 1;
+                    cases.insert(id);
+                }
+                CollectOutcome::Filtered => {
+                    summary.filtered += 1;
+                }
+                CollectOutcome::Errored(reason) => {
+                    summary.errored += 1;
+                    if !as_json {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "Skipped {} {}: {reason}",
+                            crate::terminal_field(&session.source),
+                            crate::terminal_field(&session.native_id),
+                        );
+                    }
+                }
             }
-            cases.insert(id);
         }
     }
     if upload {
@@ -279,8 +326,13 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
     if as_json {
         json_output(&summary)
     } else {
+        let errored_suffix = if summary.errored > 0 {
+            format!(" · {} errored", summary.errored)
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "Synced {} sessions · {} collected · {} unchanged · {} filtered · {} verified · {} replicated · {} purged",
+            "Synced {} sessions · {} collected · {} unchanged · {} filtered{errored_suffix} · {} verified · {} replicated · {} purged",
             summary.discovered,
             summary.collected,
             summary.skipped,

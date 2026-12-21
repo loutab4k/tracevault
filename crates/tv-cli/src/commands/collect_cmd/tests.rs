@@ -36,7 +36,9 @@ fn omissions_are_neutral_and_explicit_vetoes_win_in_either_order()
 #[tokio::test]
 async fn read_only_index_failure_leaves_the_same_revision_available_for_retry()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::{SourcePaths, T3Adapter, collect_linked, load_linked_case};
+    use super::{
+        CollectError, LoadCaseError, SourcePaths, T3Adapter, collect_linked, load_linked_case,
+    };
     use crate::paths::{VaultPaths, ensure_vault_initialized};
     use tv_index::SqliteIndex;
     let temp = tempfile::TempDir::new()?;
@@ -53,7 +55,9 @@ async fn read_only_index_failure_leaves_the_same_revision_available_for_retry()
             ..SourcePaths::default()
         },
         false,
-    )?;
+        false,
+    )
+    .map_err(LoadCaseError::into_message)?;
     let dir = paths
         .staging_dir
         .join("cases")
@@ -62,6 +66,7 @@ async fn read_only_index_failure_leaves_the_same_revision_available_for_retry()
     let index = SqliteIndex::open_readonly(&paths.index_db)?;
     let (_, reason) = collect_linked(&paths, &index, &linked, None, None)
         .err()
+        .map(CollectError::into_command)
         .ok_or("write unexpectedly succeeded")?;
     assert!(
         reason.contains("readonly") || reason.contains("read-only"),
@@ -71,9 +76,28 @@ async fn read_only_index_failure_leaves_the_same_revision_available_for_retry()
     drop(index);
     let writable = SqliteIndex::open(&paths.index_db)?;
     let (staged, _) =
-        collect_linked(&paths, &writable, &linked, None, None).map_err(|(_, msg)| msg)?;
+        collect_linked(&paths, &writable, &linked, None, None).map_err(|e| e.into_command().1)?;
     assert_eq!(staged.manifest.revision().get(), 1);
     super::staging::rollback(&paths, &writable, &staged).map_err(|(_, msg)| msg)?;
     assert!(dir.join("manifest.json").is_file());
     Ok(())
+}
+
+#[test]
+fn load_and_collect_excluded_path_exit_codes_match() {
+    use super::{CollectError, LoadCaseError};
+    assert_eq!(LoadCaseError::ExcludedPath.into_collect_command().0, 1);
+    assert_eq!(CollectError::ExcludedPath.into_command().0, 1);
+    assert_eq!(
+        LoadCaseError::Skippable("malformed source record")
+            .into_collect_command()
+            .0,
+        2
+    );
+    assert_eq!(
+        CollectError::Skippable("malformed source record")
+            .into_command()
+            .0,
+        1
+    );
 }

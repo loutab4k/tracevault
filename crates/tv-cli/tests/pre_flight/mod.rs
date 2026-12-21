@@ -385,3 +385,218 @@ fn sync_enforces_min_idle_minutes_and_exclusive_sync_lock() -> TestResult {
     }
     Ok(())
 }
+
+fn seed_codex_good_and_bad(cli: &CliFixture) -> TestResult {
+    let codex_dir = cli.path("codex");
+    fs::create_dir_all(&codex_dir)?;
+    fs::write(
+        codex_dir.join("rollout-bad.jsonl"),
+        "secret-bad-payload\n{\"type\":\"event_msg\"}\n",
+    )?;
+    fs::write(
+        codex_dir.join("rollout-good.jsonl"),
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"payload\":{\"cwd\":\"/tmp\"}}\n\
+         {\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:00:01Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"Valid prompt\"}}\n",
+    )?;
+    let codex_db = rusqlite::Connection::open(codex_dir.join("state_5.sqlite"))?;
+    codex_db.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);
+         INSERT INTO threads VALUES ('codex-bad','rollout-bad.jsonl','/tmp','Bad',NULL,1764583200,1764583205,'bad');
+         INSERT INTO threads VALUES ('codex-good','rollout-good.jsonl','/tmp','Good',NULL,1764583200,1764583205,'good');",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn sync_skips_malformed_and_excluded_sessions_while_explicit_collect_still_fails() -> TestResult {
+    let cli = CliFixture::new()?;
+    seed_codex_good_and_bad(&cli)?;
+
+    let strict_err = cli.run(&["sync", "--source", "codex", "--codex-dir", "codex"], 1)?;
+    assert!(
+        strict_err.contains("malformed source record"),
+        "{strict_err}"
+    );
+
+    let codex_out = cli
+        .command()
+        .args([
+            "sync",
+            "--source",
+            "codex",
+            "--codex-dir",
+            "codex",
+            "--skip-errors",
+        ])
+        .output()?;
+    assert_eq!(codex_out.status.code(), Some(0));
+    let codex_stdout = String::from_utf8(codex_out.stdout)?;
+    let codex_stderr = String::from_utf8(codex_out.stderr)?;
+    assert!(
+        codex_stdout.contains(" · 1 errored") && !codex_stdout.contains("secret-bad-payload"),
+        "{codex_stdout}"
+    );
+    assert!(
+        codex_stderr.contains("Skipped codex codex-bad: malformed source record")
+            && !codex_stderr.contains("secret-bad-payload"),
+        "{codex_stderr}"
+    );
+
+    let codex_sync = cli.json(&[
+        "sync",
+        "--source",
+        "codex",
+        "--codex-dir",
+        "codex",
+        "--skip-errors",
+    ])?;
+    assert_eq!(codex_sync["discovered"], 2);
+    assert_eq!(codex_sync["collected"], 0);
+    assert_eq!(codex_sync["skipped"], 1);
+    assert_eq!(codex_sync["errored"], 1);
+
+    cli.run(
+        &[
+            "collect",
+            "--codex-thread",
+            "codex-bad",
+            "--codex-dir",
+            "codex",
+        ],
+        2,
+    )?;
+
+    let t3_db_path = cli.path("t3.sqlite");
+    let t3_db = rusqlite::Connection::open(&t3_db_path)?;
+    t3_db.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT);
+         INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp');
+         INSERT INTO orchestration_v2_projection_threads VALUES ('t3-1', 'p1', 'T3 With Bad Codex', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', NULL, '{}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES ('t3-1', 'codex-bad', 'codex', 'active', 1, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"codex-bad\"}}');",
+    )?;
+    drop(t3_db);
+
+    let t3_strict_err = cli.run(
+        &[
+            "sync",
+            "--source",
+            "t3",
+            "--t3-db",
+            "t3.sqlite",
+            "--codex-dir",
+            "codex",
+        ],
+        1,
+    )?;
+    assert!(
+        t3_strict_err.contains("malformed source record"),
+        "{t3_strict_err}"
+    );
+
+    let t3_sync = cli.json(&[
+        "sync",
+        "--source",
+        "t3",
+        "--t3-db",
+        "t3.sqlite",
+        "--codex-dir",
+        "codex",
+        "--skip-errors",
+    ])?;
+    assert_eq!(t3_sync["discovered"], 1);
+    assert_eq!(t3_sync["collected"], 1);
+    assert_eq!(t3_sync["errored"], 0);
+    Ok(())
+}
+
+#[test]
+fn sync_filters_exclude_paths_while_collect_refuses() -> TestResult {
+    let cli = CliFixture::new()?;
+    let excluded = cli.path("excluded-dir");
+    let allowed = cli.path("allowed-dir");
+    fs::create_dir_all(&excluded)?;
+    fs::create_dir_all(&allowed)?;
+    write_claude_session(&cli, "c-excl", &excluded, "2026-12-01T10:00:00Z", "Skip me")?;
+    write_claude_session(&cli, "c-ok", &allowed, "2026-12-01T10:00:00Z", "Keep me")?;
+    fs::create_dir_all(cli.path("home"))?;
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\nexclude_paths = [\"**/excluded-dir/**\"]\n",
+    )?;
+    let claude_sync = cli.json(&["sync", "--source", "claude", "--claude-dir", "claude"])?;
+    assert_eq!(claude_sync["discovered"], 2);
+    assert_eq!(claude_sync["filtered"], 1);
+    assert_eq!(claude_sync["collected"], 1);
+    assert_eq!(claude_sync["errored"], 0);
+    let excl_collect = cli.run(
+        &[
+            "collect",
+            "--claude-session",
+            "c-excl",
+            "--claude-dir",
+            "claude",
+        ],
+        1,
+    )?;
+    assert!(excl_collect.contains("exclude_paths"), "{excl_collect}");
+    Ok(())
+}
+
+#[test]
+fn sync_skip_errors_skips_staging_malformed_record() -> TestResult {
+    let cli = CliFixture::new()?;
+    let dup_dir = cli.path("codex-dup");
+    fs::create_dir_all(dup_dir.join("a"))?;
+    fs::create_dir_all(dup_dir.join("b"))?;
+    let valid_rollout = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"payload\":{\"cwd\":\"/tmp\"}}\n\
+         {\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:00:01Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"Dup test\"}}\n";
+    fs::write(dup_dir.join("a/dup.jsonl"), valid_rollout)?;
+    fs::write(dup_dir.join("b/dup.jsonl"), valid_rollout)?;
+    let dup_codex_db = rusqlite::Connection::open(dup_dir.join("state_5.sqlite"))?;
+    dup_codex_db.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);
+         INSERT INTO threads VALUES ('c-dup-a','a/dup.jsonl','/tmp','A',NULL,1764583200,1764583205,'a');
+         INSERT INTO threads VALUES ('c-dup-b','b/dup.jsonl','/tmp','B',NULL,1764583200,1764583205,'b');",
+    )?;
+    drop(dup_codex_db);
+    let stage_t3 = rusqlite::Connection::open(cli.path("t3-stage.sqlite"))?;
+    stage_t3.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT);
+         INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp');
+         INSERT INTO orchestration_v2_projection_threads VALUES ('t3-stage-bad', 'p1', 'Stage Malformed', '2026-12-01T10:00:00Z', '2026-12-01T10:02:00Z', NULL, '{}');
+         INSERT INTO orchestration_v2_projection_threads VALUES ('t3-stage-ok', 'p1', 'Stage Ok', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', NULL, '{}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES ('t3-stage-bad', 'c-dup-a', 'codex', 'active', 1, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"c-dup-a\"}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES ('t3-stage-bad', 'c-dup-b', 'codex', 'active', 2, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"c-dup-b\"}}');",
+    )?;
+    drop(stage_t3);
+    cli.run(
+        &[
+            "sync",
+            "--source",
+            "t3",
+            "--t3-db",
+            "t3-stage.sqlite",
+            "--codex-dir",
+            "codex-dup",
+        ],
+        1,
+    )?;
+    let stage_skip = cli.json(&[
+        "sync",
+        "--source",
+        "t3",
+        "--t3-db",
+        "t3-stage.sqlite",
+        "--codex-dir",
+        "codex-dup",
+        "--skip-errors",
+    ])?;
+    assert_eq!(stage_skip["discovered"], 2);
+    assert_eq!(stage_skip["collected"], 1);
+    assert_eq!(stage_skip["errored"], 1);
+    Ok(())
+}

@@ -185,6 +185,22 @@ data_rights = "client_nda"
     let unmatched_rel = compiled.resolve_policy(&policy, &[], &[Path::new("real-bikspliff")])?;
     assert_eq!(unmatched_rel.data_rights(), DataRights::OwnPrivate);
 
+    let case_policy = ArchivePolicy::parse_toml(
+        "[[path_rules]]\npattern = \"/nonexistent-tv-root/client-nda/**\"\ndata_rights = \"client_nda\"\n",
+    )?;
+    let compiled_case = CompiledPolicyRules::compile(&case_policy)?;
+    let mixed_case = compiled_case.resolve_policy(
+        &case_policy,
+        &[],
+        &[Path::new("/nonexistent-tv-root/CLIENT-NDA/sub")],
+    )?;
+    let expected_case_rights = if cfg!(any(target_os = "macos", target_os = "windows")) {
+        DataRights::ClientNda
+    } else {
+        DataRights::OwnPrivate
+    };
+    assert_eq!(mixed_case.data_rights(), expected_case_rights);
+
     let home_wildcard = ArchivePolicy::parse_toml(
         "[[path_rules]]\npattern = \"~/**\"\ndata_rights = \"client_nda\"\n",
     )?;
@@ -342,5 +358,31 @@ fn claude_opencode_and_t3_preserve_worktree_repo_id_and_parent_session_id() -> T
         Some("github.com/Bikspliff/landing")
     );
     assert_eq!(loaded.parent_session_id.as_deref(), Some("t3:t-parent"));
+    Ok(())
+}
+
+#[test]
+fn opencode_large_live_wal_uses_mvcc_without_copy() -> TestResult {
+    let tmp = TempDir::new()?;
+    let wal_oc = tmp.path().join("wal-oc.db");
+    let writer = Connection::open(&wal_oc)?;
+    writer.pragma_update(None, "journal_mode", "WAL")?;
+    writer.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         INSERT INTO session VALUES ('oc-wal','p1','/tmp','Live WAL','gemini-4',1764756000000,1764756060000);
+         INSERT INTO message VALUES ('m1','oc-wal',1764756000000,1764756000000,'{\"role\":\"user\"}');
+         INSERT INTO part VALUES ('pt1','m1','oc-wal',1764756000000,1764756000000,'{\"type\":\"text\",\"text\":\"ok\"}');",
+    )?;
+    let default_adapter = OpenCodeAdapter::new(wal_oc);
+    assert_eq!(
+        default_adapter.backup_max_bytes(),
+        tv_adapters::DEFAULT_BACKUP_MAX_BYTES
+    );
+    let mvcc_adapter = default_adapter.with_backup_max_bytes(1);
+    assert_eq!(mvcc_adapter.discover()?.len(), 1);
+    assert_eq!(mvcc_adapter.load_session("oc-wal")?.title, "Live WAL");
+    drop(writer);
     Ok(())
 }

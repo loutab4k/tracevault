@@ -28,8 +28,19 @@ impl OpenCodeAdapter {
     pub fn new(db_path: PathBuf) -> Self {
         Self {
             db_path,
-            backup_max_bytes: DEFAULT_BACKUP_MAX_BYTES.max(1024 * 1024 * 1024),
+            backup_max_bytes: DEFAULT_BACKUP_MAX_BYTES,
         }
+    }
+
+    #[must_use]
+    pub const fn with_backup_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.backup_max_bytes = max_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn backup_max_bytes(&self) -> u64 {
+        self.backup_max_bytes
     }
 
     #[must_use]

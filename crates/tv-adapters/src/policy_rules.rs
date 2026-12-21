@@ -87,8 +87,7 @@ fn canonicalize_static_prefix(expanded: &str) -> Option<String> {
 
 fn compile_path_glob(pattern: &str, entry_index: usize) -> Result<GlobMatcher, AdapterError> {
     let mut builder = GlobBuilder::new(pattern);
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    builder.case_insensitive(true);
+    builder.case_insensitive(cfg!(any(target_os = "macos", target_os = "windows")));
     builder.build().map(|g| g.compile_matcher()).map_err(|_| {
         AdapterError::InvalidPolicy(format!(
             "invalid glob in user path_rules at entry {}",
