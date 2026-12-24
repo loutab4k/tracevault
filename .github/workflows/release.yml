@@ -167,7 +167,7 @@ jobs:
         working-directory: dist
         run: |
           sha256sum --check SHA256SUMS.txt
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
           if [[ "$commit" != "$GITHUB_SHA" ]]; then
             echo "The tag no longer points to the verified commit" >&2
             exit 1
