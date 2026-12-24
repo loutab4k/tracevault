@@ -2,6 +2,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
+use tv_spec::{has_relative_prefix_or_root, is_allowed_local_disk_path, strip_verbatim_disk};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingDirectory {
     Reject,
@@ -9,12 +11,23 @@ pub enum MissingDirectory {
     CreatePrivate,
 }
 
+fn private_dir_builder() -> fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new()
+    }
+}
+
 pub(crate) fn ensure_directory_component(path: &Path, missing: MissingDirectory) -> io::Result<()> {
     let meta = match path.symlink_metadata() {
         Err(e) if missing == MissingDirectory::CreatePrivate && e.kind() == ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            let builder = private_dir_builder();
             if let Err(e) = builder.create(path)
                 && e.kind() != ErrorKind::AlreadyExists
             {
@@ -31,7 +44,11 @@ pub(crate) fn ensure_directory_component(path: &Path, missing: MissingDirectory)
 }
 
 pub fn checked_directory(path: &Path, missing: MissingDirectory) -> io::Result<PathBuf> {
-    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+    if path.as_os_str().is_empty()
+        || path.components().any(|c| c == Component::ParentDir)
+        || has_relative_prefix_or_root(path)
+        || (path.is_absolute() && !is_allowed_local_disk_path(path))
+    {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "invalid directory path",
@@ -40,7 +57,14 @@ pub fn checked_directory(path: &Path, missing: MissingDirectory) -> io::Result<P
     let mut dir = if path.is_absolute() {
         PathBuf::new()
     } else {
-        std::env::current_dir()?.canonicalize()?
+        let cwd = std::env::current_dir()?;
+        if !is_allowed_local_disk_path(&cwd) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid working directory path",
+            ));
+        }
+        strip_verbatim_disk(cwd.canonicalize()?)
     };
     let mut parts = path.components();
     while let Some(part) = parts.next() {
@@ -60,10 +84,10 @@ pub fn checked_directory(path: &Path, missing: MissingDirectory) -> io::Result<P
                 return Err(e);
             }
             dir.pop();
-            let mut resolved = dir.canonicalize()?.join(part);
+            let mut resolved = strip_verbatim_disk(dir.canonicalize()?).join(part);
             resolved.extend(parts);
             return Ok(resolved);
         }
     }
-    dir.canonicalize()
+    Ok(strip_verbatim_disk(dir.canonicalize()?))
 }

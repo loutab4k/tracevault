@@ -13,22 +13,24 @@ use crate::backend::Backend;
 use crate::commands::{CommandResult, failure, invalid_argument};
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    let path = checked_directory(dir, MissingDirectory::CreatePrivate)
+    let resolved = checked_directory(dir, MissingDirectory::CreatePrivate)
         .map_err(|e| format!("prepare private directory {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        let before = path.symlink_metadata().map_err(|e| e.to_string())?;
-        let directory = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let before = resolved.symlink_metadata().map_err(|e| e.to_string())?;
+        let directory = fs::File::open(&resolved).map_err(|e| e.to_string())?;
         let opened = directory.metadata().map_err(|e| e.to_string())?;
         if !before.is_dir() || (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
             return Err("private directory changed while opening".into());
         }
         directory
             .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod 0700 {} failed: {e}", path.display()))?;
+            .map_err(|e| format!("chmod 0700 {} failed: {e}", resolved.display()))?;
     }
+    #[cfg(not(unix))]
+    let _ = resolved;
     Ok(())
 }
 
@@ -58,6 +60,11 @@ fn open_init_lock(keys: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
     let file = match options.create_new(true).open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -73,7 +80,7 @@ fn open_init_lock(keys: &Path) -> io::Result<fs::File> {
     file.lock()?;
     let current = path.symlink_metadata()?;
     let opened = file.metadata()?;
-    if !current.is_file() || !opened.is_file() {
+    if !current.is_file() || opened.file_type().is_symlink() || !opened.is_file() {
         return Err(io::Error::other("initialization lock changed"));
     }
     #[cfg(unix)]

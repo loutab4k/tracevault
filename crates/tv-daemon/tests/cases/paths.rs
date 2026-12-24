@@ -1,11 +1,19 @@
+#[cfg(unix)]
 use std::fs;
 
 use tempfile::TempDir;
-use tv_daemon::{DaemonConfig, DaemonState, OpaqueCasStore};
-use tv_spec::{CaseId, KeyDomain, RevisionNumber};
+use tv_daemon::OpaqueCasStore;
+#[cfg(unix)]
+use tv_daemon::{DaemonConfig, DaemonState};
+#[cfg(unix)]
+use tv_spec::KeyDomain;
+use tv_spec::{CaseId, RevisionNumber};
+#[cfg(unix)]
 use tv_vault::blake3_of;
 
-use crate::{CASE, Result, TOKEN, config, seed, support::Server};
+use crate::{CASE, Result, config};
+#[cfg(unix)]
+use crate::{TOKEN, seed, support::Server};
 
 #[cfg(unix)]
 #[tokio::test]
@@ -56,7 +64,7 @@ fn secondary_cannot_nest_in_a_new_case_aliased_vault() -> Result {
     let tmp = TempDir::new()?;
     let mut cfg = config(&tmp)?;
     let probe = cfg.vault_home.join("probe");
-    fs::create_dir(&probe)?;
+    std::fs::create_dir(&probe)?;
     let insensitive = cfg.vault_home.join("PROBE").try_exists()?;
     let nested = cfg.vault_home.join("VAULT/nested");
     cfg.secondary_dir = Some(nested.join("sec"));
@@ -252,7 +260,6 @@ async fn existing_vault_paths_become_private_before_streaming() -> Result {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn concurrent_proof_updates_and_reads_never_fail() -> Result {
     use std::sync::{Arc, Barrier};

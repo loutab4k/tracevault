@@ -74,6 +74,7 @@ fn path_arguments_survive_quoting_nesting_and_repeated_json_keys() -> TestResult
         r#"{"filePath":"secrets\\g"}"#,
         r#"{"target": "secrets/h", "unterminated":"#,
         r#"{"path":"file:///work/demo/secrets/i"}"#,
+        r#"{"cmd":"type secrets\\j::$DATA"}"#,
         r#"{"path":"src/current.rs","result":"visible"}"#,
     ]
     .iter()
@@ -87,15 +88,15 @@ fn path_arguments_survive_quoting_nesting_and_repeated_json_keys() -> TestResult
         ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
     };
     let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
-    assert_eq!(staged.events.len(), 9);
-    for event in &staged.events[..8] {
+    assert_eq!(staged.events.len(), 10);
+    for event in &staged.events[..9] {
         assert_eq!(
             event.content, "[REDACTED:EXCLUDED_PATH]",
             "{}",
             event.span_id
         );
     }
-    assert!(staged.events[8].content.contains("visible"));
+    assert!(staged.events[9].content.contains("visible"));
     Ok(())
 }
 

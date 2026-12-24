@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
 
+use tv_spec::{has_relative_prefix_or_root, is_allowed_local_disk_path, strip_verbatim_disk};
+
 use crate::VaultError;
 
 #[cfg(unix)]
@@ -13,13 +15,111 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 pub(crate) type VaultLock = File;
 
 #[cfg(not(unix))]
-pub(crate) struct VaultLock;
+pub(crate) struct VaultLock {
+    _file: Option<File>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct FsRoot {
     path: PathBuf,
     #[cfg(unix)]
     directory: Arc<File>,
+}
+
+fn private_dir_builder() -> fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new()
+    }
+}
+
+pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT prevents following a symlink/junction swapped in at open.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::other("expected regular non-symlink vault file"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn vault_has_entries(root: &Path) -> bool {
+    ["vault.meta.json", "objects", "refs", "proofs"]
+        .iter()
+        .any(|name| root.join(name).symlink_metadata().is_ok())
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(root: &Path, create: bool) -> io::Result<Option<File>> {
+    let path = root.join(".vault.lock");
+    let open_existing = |write: bool| -> io::Result<File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(write);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000);
+        }
+        opts.open(&path)
+    };
+    let file = match open_existing(create) {
+        Ok(file) => file,
+        Err(e) if !create && e.kind() == ErrorKind::NotFound => {
+            if !vault_has_entries(root) {
+                return Ok(None);
+            }
+            let mut seed = fs::OpenOptions::new();
+            seed.read(true).write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                seed.custom_flags(0x0020_0000);
+            }
+            match seed.open(&path) {
+                Ok(created) => {
+                    drop(created);
+                    open_existing(false)?
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => open_existing(false)?,
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(e) if create && e.kind() == ErrorKind::NotFound => {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.custom_flags(0x0020_0000);
+            }
+            match opts.open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => open_existing(true)?,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::other("invalid vault lock file"));
+    }
+    Ok(Some(file))
 }
 
 impl From<io::Error> for VaultError {
@@ -82,9 +182,7 @@ pub(crate) fn file_metadata(path: &Path) -> io::Result<Option<Metadata>> {
 fn directory_metadata(path: &Path, create: bool) -> io::Result<Metadata> {
     let meta = match path.symlink_metadata() {
         Err(e) if create && e.kind() == ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
+            let builder = private_dir_builder();
             match builder.create(path) {
                 Ok(()) => {
                     if let Some(parent) = path.parent() {
@@ -118,10 +216,17 @@ fn private_directory(path: &Path, create: bool) -> io::Result<()> {
 }
 
 fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
-    if root.as_os_str().is_empty() || root.components().any(|c| c == Component::ParentDir) {
+    if root.as_os_str().is_empty()
+        || root.components().any(|c| c == Component::ParentDir)
+        || has_relative_prefix_or_root(root)
+        || (root.is_absolute() && !is_allowed_local_disk_path(root))
+    {
         return Err(io::Error::other("invalid vault root"));
     }
     let path: PathBuf = std::path::absolute(root)?.components().collect();
+    if !is_allowed_local_disk_path(&path) {
+        return Err(io::Error::other("invalid vault root"));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("expected dedicated vault directory"))?;
@@ -130,7 +235,7 @@ fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
             Err(e) if create && e.kind() == ErrorKind::NotFound => continue,
             result => result?,
         };
-        let mut resolved = ancestor.canonicalize()?;
+        let mut resolved = strip_verbatim_disk(ancestor.canonicalize()?);
         if !resolved.is_dir() {
             return Err(io::Error::other("invalid vault ancestor"));
         }
@@ -198,7 +303,11 @@ impl FsRoot {
         #[cfg(not(unix))]
         {
             directory_metadata(&self.path, false)?;
-            Ok(VaultLock)
+            let file = open_lock_file(&self.path, false)?;
+            if let Some(ref handle) = file {
+                handle.lock_shared()?;
+            }
+            Ok(VaultLock { _file: file })
         }
     }
 
@@ -219,7 +328,10 @@ impl FsRoot {
         #[cfg(not(unix))]
         {
             directory_metadata(&self.path, false)?;
-            Ok(VaultLock)
+            let file = open_lock_file(&self.path, true)?
+                .ok_or_else(|| io::Error::other("missing vault lock file"))?;
+            file.lock()?;
+            Ok(VaultLock { _file: Some(file) })
         }
     }
 

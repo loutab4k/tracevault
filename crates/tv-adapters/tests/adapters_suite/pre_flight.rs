@@ -1,15 +1,40 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tv_adapters::{
-    ClaudeAdapter, CompiledPolicyRules, OpenCodeAdapter, PolicySessionTarget, SourceAdapter,
-    T3Adapter, infer_repo_id_from_cwd, normalize_repo_id,
+    ClaudeAdapter, CompiledPolicyRules, OpenCodeAdapter, PluginAdapter, PolicySessionTarget,
+    SourceAdapter, T3Adapter, infer_repo_id_from_cwd, normalize_repo_id,
 };
-use tv_spec::{ArchivePolicy, DataRights, Sensitivity};
+use tv_spec::{ArchivePolicy, DataRights, Sensitivity, strip_verbatim_disk};
 
 use super::TestResult;
+
+fn toml_path(path: &Path) -> String {
+    strip_verbatim_disk(path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn test_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| tv_spec::is_allowed_local_disk_path(p))
+    {
+        return Some(home);
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| tv_spec::is_allowed_local_disk_path(p))
+    {
+        return Some(profile);
+    }
+    None
+}
 
 #[test]
 fn git_origin_resolves_standard_worktree_submodule_and_rejects_symlinks() -> TestResult {
@@ -48,12 +73,25 @@ fn git_origin_resolves_standard_worktree_submodule_and_rejects_symlinks() -> Tes
     fs::write(wt_gitdir.join("commondir"), "../..\n")?;
     fs::write(
         tmp.path().join("worktrees/wt-1/.git"),
-        format!("gitdir: {}\n", wt_gitdir.display()),
+        format!("gitdir: {}\n", toml_path(&wt_gitdir)),
     )?;
     assert_eq!(
         infer_repo_id_from_cwd(&wt_dir).as_deref(),
         Some("github.com/Bikspliff/landing")
     );
+
+    let unc_wt = tmp.path().join("unc-wt");
+    fs::create_dir_all(&unc_wt)?;
+    let double_slash_existing = format!("gitdir: /{}\n", toml_path(&wt_gitdir));
+    for bad_gitdir in [
+        double_slash_existing.as_str(),
+        "gitdir: //attacker.invalid/share/git\n",
+        "gitdir: \\\\attacker.invalid\\share\\git\n",
+    ] {
+        fs::write(unc_wt.join(".git"), bad_gitdir)?;
+        assert_eq!(infer_repo_id_from_cwd(&unc_wt), None);
+        assert!(tv_adapters::inspect_cwd_origins(&unc_wt).rejected);
+    }
 
     let sub_root = tmp.path().join("super/submod");
     let mod_dir = tmp.path().join("super/.git/modules/submod");
@@ -143,8 +181,8 @@ exclude_paths = ["secrets/**"]
 pattern = "{}/*"
 data_rights = "client_nda"
 "#,
-        client_dir.display(),
-        glob_star_dir.display(),
+        toml_path(&client_dir),
+        toml_path(&glob_star_dir),
     );
     let policy = ArchivePolicy::parse_toml(&policy_toml)?;
     let compiled = CompiledPolicyRules::compile(&policy)?;
@@ -214,16 +252,24 @@ data_rights = "client_nda"
     )?;
     assert_eq!(unmatched_rel.data_rights(), DataRights::OwnPrivate);
 
-    let case_policy = ArchivePolicy::parse_toml(
-        "[[path_rules]]\npattern = \"/nonexistent-tv-root/client-nda/**\"\ndata_rights = \"client_nda\"\n",
-    )?;
+    let (case_pat, case_cwd) = if cfg!(windows) {
+        (
+            "C:/nonexistent-tv-root/client-nda/**",
+            "C:/nonexistent-tv-root/CLIENT-NDA/sub",
+        )
+    } else {
+        (
+            "/nonexistent-tv-root/client-nda/**",
+            "/nonexistent-tv-root/CLIENT-NDA/sub",
+        )
+    };
+    let case_policy = ArchivePolicy::parse_toml(&format!(
+        "[[path_rules]]\npattern = \"{case_pat}\"\ndata_rights = \"client_nda\"\n"
+    ))?;
     let compiled_case = CompiledPolicyRules::compile(&case_policy)?;
     let mixed_case = compiled_case.resolve_for_sessions(
         &case_policy,
-        &[PolicySessionTarget::new(
-            None,
-            Some(Path::new("/nonexistent-tv-root/CLIENT-NDA/sub")),
-        )],
+        &[PolicySessionTarget::new(None, Some(Path::new(case_cwd)))],
     )?;
     let expected_case_rights = if cfg!(any(target_os = "macos", target_os = "windows")) {
         DataRights::ClientNda
@@ -232,13 +278,51 @@ data_rights = "client_nda"
     };
     assert_eq!(mixed_case.data_rights(), expected_case_rights);
 
+    for hostile_cwd in [
+        r"\\attacker.invalid\share\nda",
+        "//attacker.invalid/share/nda",
+        r"\\.\C:\Users\alice\nda",
+        "/Users/alice/nda::$INDEX_ALLOCATION",
+    ] {
+        let resolved = compiled_case.resolve_for_sessions(
+            &case_policy,
+            &[PolicySessionTarget::new(None, Some(Path::new(hostile_cwd)))],
+        )?;
+        assert_eq!(
+            resolved.data_rights(),
+            DataRights::ClientNda,
+            "expected fail-closed denylist for hostile cwd: {hostile_cwd}"
+        );
+        assert_eq!(resolved.default_sensitivity(), Sensitivity::Secret);
+        assert!(!resolved.allow_export());
+    }
+
+    #[cfg(windows)]
+    {
+        let allowed_dir = tmp.path().join("allowed-verbatim");
+        fs::create_dir_all(&allowed_dir)?;
+        let verbatim_ok = fs::canonicalize(&allowed_dir)?;
+        assert!(verbatim_ok.to_string_lossy().starts_with(r"\\?\"));
+        for ok_path in [verbatim_ok.clone(), verbatim_ok.join("missing-leaf")] {
+            let resolved_verbatim = compiled_case.resolve_for_sessions(
+                &case_policy,
+                &[PolicySessionTarget::new(None, Some(&ok_path))],
+            )?;
+            assert_eq!(resolved_verbatim.data_rights(), DataRights::OwnPrivate);
+        }
+        let mixed_verbatim = PathBuf::from(format!("{}/mixed", verbatim_ok.display()));
+        let resolved_mixed = compiled_case.resolve_for_sessions(
+            &case_policy,
+            &[PolicySessionTarget::new(None, Some(&mixed_verbatim))],
+        )?;
+        assert_eq!(resolved_mixed.data_rights(), DataRights::ClientNda);
+    }
+
     let home_wildcard = ArchivePolicy::parse_toml(
         "[[path_rules]]\npattern = \"~/**\"\ndata_rights = \"client_nda\"\n",
     )?;
     let compiled_home = CompiledPolicyRules::compile(&home_wildcard)?;
-    if let Some(home_raw) = std::env::var_os("HOME").map(std::path::PathBuf::from)
-        && home_raw.is_absolute()
-    {
+    if let Some(home_raw) = test_home_dir() {
         let at_home = compiled_home.resolve_for_sessions(
             &home_wildcard,
             &[PolicySessionTarget::new(None, Some(home_raw.as_path()))],
@@ -273,7 +357,7 @@ data_rights = "client_nda"
         symlink(&bracket_dir, &bracket_alias)?;
         let bracket_policy = ArchivePolicy::parse_toml(&format!(
             "[[path_rules]]\npattern = \"{}/**\"\ndata_rights = \"client_nda\"\n",
-            bracket_alias.display()
+            toml_path(&bracket_alias)
         ))?;
         let compiled_bracket = CompiledPolicyRules::compile(&bracket_policy)?;
         let matched_bracket = compiled_bracket.resolve_for_sessions(
@@ -512,9 +596,9 @@ allow_paths = ["{}", "{}/*"]
 pattern = "{}/**"
 data_rights = "client_nda"
 "#,
-        own_plain.display(),
-        own_direct.display(),
-        client_worktree.display(),
+        toml_path(&own_plain),
+        toml_path(&own_direct),
+        toml_path(&client_worktree),
     );
     let policy = ArchivePolicy::parse_toml(&policy_toml)?;
     let compiled = CompiledPolicyRules::compile(&policy)?;
@@ -740,7 +824,7 @@ data_rights = "client_nda"
         symlink(&bracket_target, &bracket_link)?;
         let bp = ArchivePolicy::parse_toml(&format!(
             "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"{}\"]\n",
-            bracket_link.display()
+            toml_path(&bracket_link)
         ))?;
         let bcompiled = CompiledPolicyRules::compile(&bp)?;
         assert_eq!(
@@ -881,23 +965,6 @@ data_rights = "client_nda"
         DataRights::ClientNda
     );
 
-    if let Some(home_raw) = std::env::var_os("HOME").map(std::path::PathBuf::from)
-        && home_raw.is_absolute()
-    {
-        for broad in [
-            home_raw.display().to_string(),
-            format!("{}/**", home_raw.display()),
-        ] {
-            let p = ArchivePolicy::parse_toml(&format!(
-                "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"{broad}\"]\n"
-            ))?;
-            assert!(
-                CompiledPolicyRules::compile(&p).is_err(),
-                "expected refusal for literal HOME allow_path: {broad}"
-            );
-        }
-    }
-
     let bad_allow = ArchivePolicy::parse_toml(
         "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/TopSecret/[unclosed\"]\n",
     )?;
@@ -907,5 +974,96 @@ data_rights = "client_nda"
         .to_string();
     assert!(!err.contains("TopSecret"), "{err}");
     assert!(tv_adapters::inspect_cwd_origins(Path::new("relative")).rejected);
+    Ok(())
+}
+
+#[test]
+fn windows_path_allowlist_codex_unc_and_plugin_id_hardening() -> TestResult {
+    let tmp = TempDir::new()?;
+    if let Some(home_raw) = test_home_dir() {
+        let home_str = toml_path(&home_raw);
+        let mut overbroad = vec![
+            home_str.clone(),
+            format!("{home_str}/**"),
+            format!("{home_str}/*"),
+            format!("{home_str}/?*"),
+        ];
+        if let Some(parent) = home_raw.parent() {
+            let parent_str = toml_path(parent);
+            if parent_str != "/" && !tv_spec::is_windows_drive_root(&parent_str) {
+                overbroad.push(parent_str.clone());
+                overbroad.push(format!("{parent_str}/**"));
+                overbroad.push(format!("{parent_str}/*"));
+                overbroad.push(format!("{parent_str}/*/*"));
+                overbroad.push(format!("{parent_str}/*/*/**"));
+                if let Some(user_seg) = home_raw.file_name().and_then(|s| s.to_str())
+                    && user_seg.len() >= 2
+                {
+                    let prefix = &user_seg[..user_seg.len() - 1];
+                    overbroad.push(format!("{parent_str}/{prefix}?/*"));
+                    overbroad.push(format!("{parent_str}/{prefix}?/*/**"));
+                }
+            }
+        }
+        for broad in overbroad {
+            let p = ArchivePolicy::parse_toml(&format!(
+                "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"{broad}\"]\n"
+            ))?;
+            assert!(
+                CompiledPolicyRules::compile(&p).is_err(),
+                "expected refusal for overbroad HOME allow_path: {broad}"
+            );
+        }
+    }
+
+    let codex_unc_dir = tmp.path().join("codex-unc");
+    fs::create_dir_all(codex_unc_dir.join("archived_sessions"))?;
+    fs::write(
+        codex_unc_dir.join("archived_sessions/rollout.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"unc-1\"}}\n",
+    )?;
+    let codex_unc_db = Connection::open(codex_unc_dir.join("state_5.sqlite"))?;
+    codex_unc_db.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);
+         INSERT INTO threads VALUES ('unc-1','\\\\attacker.invalid\\share\\rollout.jsonl',NULL,'UNC',NULL,1764583200,1764583205,'u');
+         INSERT INTO threads VALUES ('unc-2','//attacker.invalid/share/rollout.jsonl',NULL,'UNC2',NULL,1764583200,1764583205,'u2');",
+    )?;
+    drop(codex_unc_db);
+    let codex_unc = tv_adapters::CodexAdapter::new(codex_unc_dir);
+    for id in ["unc-1", "unc-2"] {
+        let err = codex_unc
+            .load_session(id)
+            .err()
+            .ok_or("expected UNC rollout refusal")?;
+        assert!(
+            matches!(err, tv_adapters::AdapterError::SourceIo(_))
+                && err.to_string().contains("refusing non-local"),
+            "expected explicit non-local refusal for {id}, got: {err}"
+        );
+    }
+
+    let dummy_plugin = PluginAdapter::new("safe", tmp.path().join("dummy-bin"))?;
+    for bad_id in [
+        "",
+        "-flag",
+        "/flag",
+        "x\"&whoami&\"",
+        "%TEMP%",
+        "!VAULT_TOKEN!",
+        "a b",
+        "a;id",
+        "a|id",
+        "a\\b",
+    ] {
+        let err = dummy_plugin
+            .load_session(bad_id)
+            .err()
+            .ok_or("expected plugin native_id refusal")?
+            .to_string();
+        assert!(
+            err.contains("invalid plugin native_id"),
+            "expected invalid plugin native_id refusal for {bad_id:?}, got: {err}"
+        );
+    }
     Ok(())
 }

@@ -54,6 +54,49 @@ fn checked_file(path: &Path) -> io::Result<Option<Metadata>> {
     Ok(Some(meta))
 }
 
+fn open_regular_readonly(path: &Path) -> io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::other("not a regular cache file"));
+    }
+    Ok(file)
+}
+
+fn touch_modified(path: &Path, file: File) {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        let _ = file.set_modified(SystemTime::now());
+        drop(file);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000);
+        }
+        if let Ok(writable) = opts.open(path)
+            && writable
+                .metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            let _ = writable.set_modified(SystemTime::now());
+        }
+    }
+}
+
 fn verify_descriptor(file: &File, entry: &Metadata) -> io::Result<u64> {
     let opened = file.metadata()?;
     if !opened.is_file() || !entry.is_file() {
@@ -157,7 +200,7 @@ impl SecureCache {
         let Some(meta) = checked_file(&path)? else {
             return Ok(None);
         };
-        let file = match File::open(&path) {
+        let file = match open_regular_readonly(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -178,7 +221,7 @@ impl SecureCache {
             ));
         }
         verify_digests(&bytes, expected_blake3, expected_sha256)?;
-        let _ = file.set_modified(SystemTime::now());
+        touch_modified(&path, file);
         Ok(Some(Bytes::from(bytes)))
     }
 
@@ -210,47 +253,75 @@ impl SecureCache {
             private_directory(&case_dir)?;
             options.open(&tmp)?
         };
-        let result = file
-            .write_all(bytes)
-            .and_then(|()| self.publish(&file, &tmp, &case_dir, &path, bytes.len() as u64));
-        if let Err(e) = result {
-            if checked_directory(&case_dir, MissingDirectory::Reject).is_ok()
-                && let Ok(Some(meta)) = checked_file(&tmp)
-                && verify_descriptor(&file, &meta).is_ok()
-            {
-                let _ = fs::remove_file(&tmp);
-            }
+        if let Err(e) = file.write_all(bytes) {
+            Self::cleanup_temp(file, &tmp, &case_dir);
             return Err(e.into());
         }
+        self.publish(file, &tmp, &case_dir, &path, bytes.len() as u64)?;
         Ok(path)
+    }
+
+    fn cleanup_temp(file: File, tmp: &Path, case_dir: &Path) {
+        let verified = checked_directory(case_dir, MissingDirectory::Reject).is_ok()
+            && checked_file(tmp)
+                .ok()
+                .flatten()
+                .is_some_and(|meta| verify_descriptor(&file, &meta).is_ok());
+        drop(file);
+        if verified {
+            let _ = fs::remove_file(tmp);
+        }
     }
 
     fn publish(
         &self,
-        file: &File,
+        file: File,
         tmp: &Path,
         case_dir: &Path,
         path: &Path,
         size: u64,
     ) -> io::Result<()> {
         let _guard = self.budget.lock()?;
-        checked_directory(case_dir, MissingDirectory::Reject)?;
-        let mut parent = case_dir.to_path_buf();
-        let subdirs = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing cache parent"))?
-            .strip_prefix(case_dir)
-            .map_err(io::Error::other)?;
-        for part in subdirs.components() {
-            parent.push(part);
-            private_directory(&parent)?;
+        let precheck = (|| -> io::Result<u64> {
+            checked_directory(case_dir, MissingDirectory::Reject)?;
+            let mut parent = case_dir.to_path_buf();
+            let subdirs = path
+                .parent()
+                .ok_or_else(|| io::Error::other("missing cache parent"))?
+                .strip_prefix(case_dir)
+                .map_err(io::Error::other)?;
+            for part in subdirs.components() {
+                parent.push(part);
+                private_directory(&parent)?;
+            }
+            let old_size = checked_file(path)?.map_or(0, |m| m.len());
+            let meta =
+                checked_file(tmp)?.ok_or_else(|| io::Error::other("missing cache temporary"))?;
+            if verify_descriptor(&file, &meta)? != size {
+                return Err(io::Error::other("temporary cache file size changed"));
+            }
+            Ok(old_size)
+        })();
+        let old_size = match precheck {
+            Ok(old) => old,
+            Err(e) => {
+                Self::cleanup_temp(file, tmp, case_dir);
+                return Err(e);
+            }
+        };
+        #[cfg(not(unix))]
+        drop(file);
+        if let Err(e) = fs::rename(tmp, path) {
+            #[cfg(unix)]
+            Self::cleanup_temp(file, tmp, case_dir);
+            #[cfg(not(unix))]
+            if checked_directory(case_dir, MissingDirectory::Reject).is_ok()
+                && checked_file(tmp).ok().flatten().is_some()
+            {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(e);
         }
-        let old_size = checked_file(path)?.map_or(0, |m| m.len());
-        let meta = checked_file(tmp)?.ok_or_else(|| io::Error::other("missing cache temporary"))?;
-        if verify_descriptor(file, &meta)? != size {
-            return Err(io::Error::other("temporary cache file size changed"));
-        }
-        fs::rename(tmp, path)?;
         self.budget.replace(&self.root, old_size, size)
     }
 

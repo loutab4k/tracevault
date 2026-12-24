@@ -42,7 +42,10 @@ fn setup_worktree(
         wt_dir.join(".git"),
         format!(
             "gitdir: {}\n",
-            main_repo.join(".git/worktrees/wt-1").display()
+            main_repo
+                .join(".git/worktrees/wt-1")
+                .to_string_lossy()
+                .replace('\\', "/")
         ),
     )?;
     Ok(wt_dir)
@@ -388,21 +391,37 @@ fn sync_enforces_min_idle_minutes_and_exclusive_sync_lock() -> TestResult {
 
 fn seed_codex_good_and_bad(cli: &CliFixture) -> TestResult {
     let codex_dir = cli.path("codex");
+    let work_dir = cli.path("work");
     fs::create_dir_all(&codex_dir)?;
+    fs::create_dir_all(&work_dir)?;
+    let work_str = work_dir.to_string_lossy().into_owned();
+    let meta_line = serde_json::json!({
+        "type": "session_meta",
+        "timestamp": "2026-12-01T10:00:00Z",
+        "payload": {"cwd": work_str}
+    });
     fs::write(
         codex_dir.join("rollout-bad.jsonl"),
         "secret-bad-payload\n{\"type\":\"event_msg\"}\n",
     )?;
     fs::write(
         codex_dir.join("rollout-good.jsonl"),
-        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"payload\":{\"cwd\":\"/tmp\"}}\n\
-         {\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:00:01Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"Valid prompt\"}}\n",
+        format!(
+            "{meta_line}\n\
+             {{\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:00:01Z\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Valid prompt\"}}}}\n"
+        ),
     )?;
     let codex_db = rusqlite::Connection::open(codex_dir.join("state_5.sqlite"))?;
     codex_db.execute_batch(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);
-         INSERT INTO threads VALUES ('codex-bad','rollout-bad.jsonl','/tmp','Bad',NULL,1764583200,1764583205,'bad');
-         INSERT INTO threads VALUES ('codex-good','rollout-good.jsonl','/tmp','Good',NULL,1764583200,1764583205,'good');",
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);",
+    )?;
+    codex_db.execute(
+        "INSERT INTO threads VALUES ('codex-bad','rollout-bad.jsonl',?1,'Bad',NULL,1764583200,1764583205,'bad')",
+        [work_str.as_str()],
+    )?;
+    codex_db.execute(
+        "INSERT INTO threads VALUES ('codex-good','rollout-good.jsonl',?1,'Good',NULL,1764583200,1764583205,'good')",
+        [work_str.as_str()],
     )?;
     Ok(())
 }
@@ -467,13 +486,19 @@ fn sync_skips_malformed_and_excluded_sessions_while_explicit_collect_still_fails
     )?;
 
     let t3_db_path = cli.path("t3.sqlite");
+    let t3_work = cli.path("work").to_string_lossy().into_owned();
     let t3_db = rusqlite::Connection::open(&t3_db_path)?;
     t3_db.execute_batch(
         "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
          CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT);
-         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT);
-         INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp');
-         INSERT INTO orchestration_v2_projection_threads VALUES ('t3-1', 'p1', 'T3 With Bad Codex', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', NULL, '{}');
+         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT);",
+    )?;
+    t3_db.execute(
+        "INSERT INTO projection_projects VALUES ('p1', 'demo', ?1)",
+        [t3_work.as_str()],
+    )?;
+    t3_db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-1', 'p1', 'T3 With Bad Codex', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', NULL, '{}');
          INSERT INTO orchestration_v2_projection_provider_threads VALUES ('t3-1', 'codex-bad', 'codex', 'active', 1, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"codex-bad\"}}');",
     )?;
     drop(t3_db);
@@ -548,26 +573,47 @@ fn sync_filters_exclude_paths_while_collect_refuses() -> TestResult {
 fn sync_skip_errors_skips_staging_malformed_record() -> TestResult {
     let cli = CliFixture::new()?;
     let dup_dir = cli.path("codex-dup");
+    let dup_work = cli.path("dup-work");
     fs::create_dir_all(dup_dir.join("a"))?;
     fs::create_dir_all(dup_dir.join("b"))?;
-    let valid_rollout = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"payload\":{\"cwd\":\"/tmp\"}}\n\
-         {\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:00:01Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"Dup test\"}}\n";
-    fs::write(dup_dir.join("a/dup.jsonl"), valid_rollout)?;
-    fs::write(dup_dir.join("b/dup.jsonl"), valid_rollout)?;
+    fs::create_dir_all(&dup_work)?;
+    let dup_work_str = dup_work.to_string_lossy().into_owned();
+    let meta_line = serde_json::json!({
+        "type": "session_meta",
+        "timestamp": "2026-12-01T10:00:00Z",
+        "payload": {"cwd": dup_work_str}
+    });
+    let valid_rollout = format!(
+        "{meta_line}\n\
+         {{\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:00:01Z\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Dup test\"}}}}\n"
+    );
+    fs::write(dup_dir.join("a/dup.jsonl"), &valid_rollout)?;
+    fs::write(dup_dir.join("b/dup.jsonl"), &valid_rollout)?;
     let dup_codex_db = rusqlite::Connection::open(dup_dir.join("state_5.sqlite"))?;
     dup_codex_db.execute_batch(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);
-         INSERT INTO threads VALUES ('c-dup-a','a/dup.jsonl','/tmp','A',NULL,1764583200,1764583205,'a');
-         INSERT INTO threads VALUES ('c-dup-b','b/dup.jsonl','/tmp','B',NULL,1764583200,1764583205,'b');",
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, git_origin_url TEXT, created_at INTEGER, updated_at INTEGER, first_user_message TEXT);",
+    )?;
+    dup_codex_db.execute(
+        "INSERT INTO threads VALUES ('c-dup-a','a/dup.jsonl',?1,'A',NULL,1764583200,1764583205,'a')",
+        [dup_work_str.as_str()],
+    )?;
+    dup_codex_db.execute(
+        "INSERT INTO threads VALUES ('c-dup-b','b/dup.jsonl',?1,'B',NULL,1764583200,1764583205,'b')",
+        [dup_work_str.as_str()],
     )?;
     drop(dup_codex_db);
     let stage_t3 = rusqlite::Connection::open(cli.path("t3-stage.sqlite"))?;
     stage_t3.execute_batch(
         "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
          CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT);
-         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT);
-         INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp');
-         INSERT INTO orchestration_v2_projection_threads VALUES ('t3-stage-bad', 'p1', 'Stage Malformed', '2026-12-01T10:00:00Z', '2026-12-01T10:02:00Z', NULL, '{}');
+         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT);",
+    )?;
+    stage_t3.execute(
+        "INSERT INTO projection_projects VALUES ('p1', 'demo', ?1)",
+        [dup_work_str.as_str()],
+    )?;
+    stage_t3.execute_batch(
+        "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-stage-bad', 'p1', 'Stage Malformed', '2026-12-01T10:00:00Z', '2026-12-01T10:02:00Z', NULL, '{}');
          INSERT INTO orchestration_v2_projection_threads VALUES ('t3-stage-ok', 'p1', 'Stage Ok', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', NULL, '{}');
          INSERT INTO orchestration_v2_projection_provider_threads VALUES ('t3-stage-bad', 'c-dup-a', 'codex', 'active', 1, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"c-dup-a\"}}');
          INSERT INTO orchestration_v2_projection_provider_threads VALUES ('t3-stage-bad', 'c-dup-b', 'codex', 'active', 2, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"c-dup-b\"}}');",

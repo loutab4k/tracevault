@@ -1,7 +1,7 @@
-#![cfg(unix)]
-
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)]
 use std::path::Path;
 
 use bytes::Bytes;
@@ -14,14 +14,17 @@ use tv_vault::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(unix)]
 fn mode(path: &Path) -> std::io::Result<u32> {
     Ok(path.symlink_metadata()?.permissions().mode() & 0o7777)
 }
 
+#[cfg(unix)]
 fn make_public(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
+#[cfg(unix)]
 #[test]
 fn legacy_constructors_tighten_existing_roots_without_following_terminal_links() -> TestResult {
     let dir = TempDir::new()?;
@@ -53,6 +56,7 @@ fn meta() -> VaultMeta {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn existing_defers_all_directory_creation_and_checks_each_parent() -> TestResult {
     let dir = TempDir::new()?;
@@ -141,10 +145,19 @@ async fn noclobber_is_idempotent_for_objects_refs_and_structured_meta() -> TestR
     assert_eq!(fs::read(dir.path().join("vault.meta.json"))?, compact);
     vault.put_proof(&id, rev, first).await?;
     vault.put_proof(&id, rev, other.clone()).await?;
-    assert_eq!(fs::read(dir.path().join(proof_rel_path(&id, rev)))?, other);
+    assert_eq!(
+        fs::read(tv_spec::join_rel_components(
+            dir.path(),
+            &proof_rel_path(&id, rev)
+        ))?,
+        other
+    );
+    #[cfg(unix)]
     for rel in [ref_rel_path(&id, rev), proof_rel_path(&id, rev)] {
         assert_eq!(mode(&dir.path().join(rel))?, 0o600);
     }
+    #[cfg(not(unix))]
+    let _ = ref_rel_path(&id, rev);
     let mutable = vault.with_noclobber_writes(false);
     assert!(matches!(
         mutable.put_vault_meta(&conflicting).await,
@@ -158,6 +171,7 @@ async fn noclobber_is_idempotent_for_objects_refs_and_structured_meta() -> TestR
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hardlinks_cannot_be_read_listed_or_overwritten() -> TestResult {
     let dir = TempDir::new()?;
@@ -196,6 +210,7 @@ async fn hardlinks_cannot_be_read_listed_or_overwritten() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn root_normalization_and_active_symlink_checks_keep_writes_inside_the_vault() -> TestResult {
     let dir = TempDir::new()?;
@@ -251,6 +266,7 @@ async fn root_normalization_and_active_symlink_checks_keep_writes_inside_the_vau
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cloned_deferred_writer_revalidates_its_staging_directory() -> TestResult {
     let dir = TempDir::new()?;

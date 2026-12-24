@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::Deserialize;
-use tv_spec::{Actor, EventType, SafeFilename};
+use tv_spec::{Actor, EventType, SafeFilename, is_allowed_local_disk_path};
 
 use crate::codex::normalize_repo_id;
 use crate::hash::{safe_id_part, sha256_digest};
@@ -28,6 +28,15 @@ fn is_valid_plugin_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_plugin_native_id(native_id: &str) -> bool {
+    !native_id.is_empty()
+        && native_id.len() <= 256
+        && !native_id.starts_with(['-', '/'])
+        && native_id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'+' | b'-')
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -165,8 +174,54 @@ fn terminate_plugin(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(windows)]
+    if child.id() > 4 {
+        let taskkill = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|root| is_allowed_local_disk_path(root))
+            .map_or_else(
+                || PathBuf::from(r"C:\Windows\System32\taskkill.exe"),
+                |root| root.join("System32").join("taskkill.exe"),
+            );
+        if let Ok(mut killer) = Command::new(taskkill)
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match killer.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = killer.kill();
+                        let _ = killer.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+fn windows_plugin_candidate(fname: &str) -> Option<(u8, String)> {
+    let lower = fname.to_ascii_lowercase();
+    let rest = lower.strip_prefix(PLUGIN_PREFIX)?;
+    let (priority, stem) = if let Some(s) = rest.strip_suffix(".exe") {
+        (0_u8, s)
+    } else if let Some(s) = rest.strip_suffix(".cmd") {
+        (1_u8, s)
+    } else if let Some(s) = rest.strip_suffix(".bat") {
+        (2_u8, s)
+    } else {
+        return None;
+    };
+    is_valid_plugin_name(stem).then(|| (priority, stem.to_owned()))
 }
 
 #[must_use]
@@ -177,21 +232,36 @@ pub fn discover_plugin_adapters() -> Vec<PluginAdapter> {
     let mut seen = Vec::new();
     let mut adapters = Vec::new();
     for dir in env::split_paths(&path_var) {
+        if !is_allowed_local_disk_path(&dir) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        let mut dir_candidates: Vec<(u8, String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(name) = fname.strip_prefix(PLUGIN_PREFIX).map(str::to_owned) else {
+            #[cfg(windows)]
+            let parsed = windows_plugin_candidate(fname);
+            #[cfg(not(windows))]
+            let parsed = fname
+                .strip_prefix(PLUGIN_PREFIX)
+                .filter(|name| is_valid_plugin_name(name))
+                .map(|name| (0_u8, name.to_owned()));
+            let Some((priority, name)) = parsed else {
                 continue;
             };
-            if !is_valid_plugin_name(&name) || seen.iter().any(|s| s == &name) {
+            if !is_executable_file(&path) {
                 continue;
             }
-            if !is_executable_file(&path) {
+            dir_candidates.push((priority, name, path));
+        }
+        dir_candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (_, name, path) in dir_candidates {
+            if seen.iter().any(|s| s == &name) {
                 continue;
             }
             if let Ok(adapter) = PluginAdapter::new(name.clone(), path) {
@@ -216,7 +286,17 @@ fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("bat")
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
@@ -298,6 +378,11 @@ impl SourceAdapter for PluginAdapter {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let item: PluginDiscoverItem = serde_json::from_str(line)
                 .map_err(|e| AdapterError::PluginProtocol(format!("bad discover line: {e}")))?;
+            if !is_valid_plugin_native_id(&item.native_id) {
+                return Err(AdapterError::PluginProtocol(
+                    "invalid plugin native_id in discover output".to_owned(),
+                ));
+            }
             sessions.push(DiscoveredSession {
                 source: self.name.clone(),
                 native_id: item.native_id,
@@ -311,7 +396,7 @@ impl SourceAdapter for PluginAdapter {
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
-        if native_id.is_empty() || native_id.starts_with('-') || native_id.contains('\0') {
+        if !is_valid_plugin_native_id(native_id) {
             return Err(AdapterError::PluginProtocol(format!(
                 "invalid plugin native_id: {native_id}"
             )));

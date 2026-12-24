@@ -290,6 +290,8 @@ fn concurrent_initialization_binds_a_single_key_pair() -> TestResult {
             Command::new(env!("CARGO_BIN_EXE_tracevault"))
                 .current_dir(cli.0.path())
                 .env("HOME", cli.0.path())
+                .env("USERPROFILE", cli.0.path())
+                .env("LOCALAPPDATA", cli.0.path().join("AppData").join("Local"))
                 .env("TRACEVAULT_HOME", "home")
                 .args(["init", "--json"])
                 .stdout(Stdio::piped())

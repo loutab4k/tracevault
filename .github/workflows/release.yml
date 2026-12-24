@@ -16,11 +16,12 @@ jobs:
     if: github.event.deleted == false
     uses: ./.github/workflows/ci.yml
     with:
-      skip_macos: true
+      skip_platform_checks: true
 
   build:
     needs: verify
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -29,14 +30,17 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: "1.100.1"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Validate the tag for archives and image tags
         run: |
@@ -53,12 +57,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
       - run: |
-          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+          if [[ "$TARGET" == "x86_64-pc-windows-msvc" ]]; then
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component llvm-tools --target "$TARGET" --no-self-update
+          elif [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
             rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target "$TARGET" --no-self-update
           else
             rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
           fi
-      - if: matrix.target == 'aarch64-apple-darwin'
+      - if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: nextest
@@ -74,6 +80,26 @@ jobs:
           cargo nextest run --profile ci --locked --workspace
           cargo test --locked --workspace --doc
           cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+      - name: Run Windows clippy and test suite before packaging
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          INSTA_UPDATE: "no"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:HOME -ErrorAction SilentlyContinue
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --profile ci --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check each dependency tree in isolation
         run: |
           for package in tv-gateway tv-export tv-improve tv-daemon; do
@@ -85,9 +111,23 @@ jobs:
                 END { exit bad || !NR }
               '
           done
-      - run: cargo build --release --locked -p tv-cli --target "$TARGET"
-      - run: cargo build --release --locked -p tv-daemon --target "$TARGET"
-      - name: Verify the CLI control and inspect the unstripped daemon
+      - if: matrix.os != 'windows-latest'
+        run: cargo build --release --locked -p tv-cli --target "$TARGET"
+      - if: matrix.os != 'windows-latest'
+        run: cargo build --release --locked -p tv-daemon --target "$TARGET"
+      - if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "1"
+          RUSTFLAGS: "-C link-arg=/PDBALTPATH:%_PDB%"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p tv-cli --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p tv-daemon --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the CLI control and inspect the unstripped Unix daemon
+        if: matrix.os != 'windows-latest'
         run: |
           export LC_ALL=C
           nm -C "target/$TARGET/release/tracevault" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
@@ -98,7 +138,70 @@ jobs:
             END { exit bad || !found }
           '
           strings "target/$TARGET/release/tracevaultd" | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
-      - name: Strip, smoke-test and package each executable
+      - name: Verify the CLI control and inspect Windows PE/PDB daemon isolation
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c @'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          rel = Path("target") / target / "release"
+          sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+          pdbutil = sysroot / "lib" / "rustlib" / target / "bin" / "llvm-pdbutil.exe"
+          if not pdbutil.is_file():
+              raise SystemExit(f"missing llvm-pdbutil at {pdbutil}")
+
+          def check_files(stem):
+              exe = rel / f"{stem}.exe"
+              pdb = rel / f"{stem}.pdb"
+              for p in (exe, pdb):
+                  if not p.is_file() or p.stat().st_size == 0:
+                      raise SystemExit(f"missing or empty release artifact: {p}")
+              return exe, pdb
+
+          def dump_pdb(pdb):
+              return subprocess.check_output(
+                  [str(pdbutil), "dump", "--publics", "--globals", "--symbols", str(pdb)],
+                  text=True,
+                  errors="replace",
+              )
+
+          def contains_any(blob, needles, ci=False):
+              data = blob.lower() if ci else blob
+              for needle in needles:
+                  n = needle.lower() if ci else needle
+                  if n.encode("utf-8") in data or n.encode("utf-16le") in data:
+                      return True
+              return False
+
+          cli_exe, cli_pdb = check_files("tracevault")
+          daemon_exe, daemon_pdb = check_files("tracevaultd")
+
+          cli_syms = dump_pdb(cli_pdb)
+          cli_bytes = cli_exe.read_bytes()
+          if "RawKeyRing" not in cli_syms:
+              raise SystemExit("CLI control failed: RawKeyRing missing from tracevault.pdb")
+          if not contains_any(cli_bytes, ["raw.agekey"], ci=True):
+              raise SystemExit("CLI control failed: raw.agekey missing from tracevault.exe")
+
+          daemon_syms = dump_pdb(daemon_pdb)
+          daemon_exe_bytes = daemon_exe.read_bytes()
+          daemon_pdb_bytes = daemon_pdb.read_bytes()
+          if "tv_daemon" not in daemon_syms and "tracevaultd" not in daemon_syms:
+              raise SystemExit("Daemon check inconclusive: tv_daemon/tracevaultd missing from tracevaultd.pdb")
+          if "RawKeyRing" in daemon_syms or "raw.agekey" in daemon_syms.lower():
+              raise SystemExit("Isolation violation: raw-custody symbol found in tracevaultd.pdb")
+          for label, blob in (("tracevaultd.exe", daemon_exe_bytes), ("tracevaultd.pdb", daemon_pdb_bytes)):
+              if contains_any(blob, ["RawKeyRing"], ci=False) or contains_any(blob, ["raw.agekey"], ci=True):
+                  raise SystemExit(f"Isolation violation: raw-custody marker found in {label}")
+          print("Windows PE/PDB isolation OK")
+          '@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Strip, smoke-test and package Unix executables
+        if: matrix.os != 'windows-latest'
         run: |
           mkdir "$RUNNER_TEMP/archives"
           for binary in tracevault tracevaultd; do
@@ -108,7 +211,7 @@ jobs:
               codesign --force --sign - "$file"
               codesign --verify "$file"
             fi
-            version=$("$file" --version)
+            version=$("$file" --version | tr -d '\r')
             if [[ "$version" != *" ${GITHUB_REF_NAME#v}" ]]; then
               echo "The $binary version does not match the release tag" >&2
               exit 1
@@ -116,10 +219,47 @@ jobs:
             COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/archives/$binary-$GITHUB_REF_NAME-$TARGET.tar.gz" \
               LICENSE -C "target/$TARGET/release" "$binary"
           done
+      - name: Smoke-test and package Windows executables
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archives = Join-Path $env:RUNNER_TEMP 'archives'
+          [void][System.IO.Directory]::CreateDirectory($archives)
+          $expectedSuffix = " $($env:GITHUB_REF_NAME.Substring(1))"
+          foreach ($binary in @('tracevault', 'tracevaultd')) {
+            $exe = Join-Path "target\$($env:TARGET)\release" "$binary.exe"
+            $ver = (& $exe --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $ver.EndsWith($expectedSuffix, [System.StringComparison]::Ordinal)) {
+              Write-Error "The $binary version '$ver' does not match release tag $($env:GITHUB_REF_NAME)"
+              exit 1
+            }
+          }
+          python -c @'
+          import os, zipfile
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          target = os.environ["TARGET"]
+          archives = Path(os.environ["RUNNER_TEMP"]) / "archives"
+          rel = Path("target") / target / "release"
+          for binary in ("tracevault", "tracevaultd"):
+              exe = rel / f"{binary}.exe"
+              out = archives / f"{binary}-{tag}-{target}.zip"
+              with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  zf.write("LICENSE", arcname="LICENSE")
+                  zf.write(exe, arcname=f"{binary}.exe")
+              with zipfile.ZipFile(out, "r") as zf:
+                  names = sorted(zf.namelist())
+                  if names != sorted(["LICENSE", f"{binary}.exe"]):
+                      raise SystemExit(f"Unexpected zip members in {out.name}: {names}")
+          print("Windows zip packaging OK")
+          '@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: binaries-${{ matrix.target }}
-          path: ${{ runner.temp }}/archives/*.tar.gz
+          path: ${{ runner.temp }}/archives/
           if-no-files-found: error
           compression-level: 0
 
@@ -150,14 +290,20 @@ jobs:
 
           tag = os.environ["GITHUB_REF_NAME"]
           dist = Path("dist")
-          platforms = {
+          homebrew_platforms = {
               "MACOS_ARM64": "aarch64-apple-darwin",
               "LINUX_ARM64": "aarch64-unknown-linux-gnu",
               "LINUX_X86_64": "x86_64-unknown-linux-gnu",
           }
+          tar_targets = [*homebrew_platforms.values(), "x86_64-unknown-linux-musl"]
+          zip_targets = ["x86_64-pc-windows-msvc"]
           archives = {
               f"{binary}-{tag}-{target}.tar.gz"
-              for target in [*platforms.values(), "x86_64-unknown-linux-musl"]
+              for target in tar_targets
+              for binary in ("tracevault", "tracevaultd")
+          } | {
+              f"{binary}-{tag}-{target}.zip"
+              for target in zip_targets
               for binary in ("tracevault", "tracevaultd")
           }
           if {path.name for path in dist.iterdir()} != archives:
@@ -174,7 +320,7 @@ jobs:
           formula = Path("packaging/homebrew/tracevault.rb.tmpl").read_text()
           formula = formula.replace("@@REPOSITORY@@", os.environ["GITHUB_REPOSITORY"])
           formula = formula.replace("@@TAG@@", tag).replace("@@VERSION@@", tag[1:])
-          for platform, target in platforms.items():
+          for platform, target in homebrew_platforms.items():
               checksum = sums[f"tracevault-{tag}-{target}.tar.gz"]
               formula = formula.replace(f"@@SHA256_{platform}@@", checksum)
           if "@@" in formula:
@@ -183,7 +329,9 @@ jobs:
       - run: ruby -c dist/tracevault.rb
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'dist/*.tar.gz'
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
       - name: Publish the verified tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -197,7 +345,7 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
-            ./*.tar.gz SHA256SUMS.txt tracevault.rb
+            ./*.tar.gz ./*.zip SHA256SUMS.txt tracevault.rb
 
   container:
     needs: publish

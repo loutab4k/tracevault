@@ -42,6 +42,7 @@ pub(crate) use discover_cmd::adapter_error;
 #[derive(Debug, Parser)]
 #[command(
     name = "tracevault",
+    bin_name = "tracevault",
     version,
     help_template = "{about}\n{usage-heading} {usage}\nCommands:\n{subcommands}\nOptions:\n{options}\n"
 )]

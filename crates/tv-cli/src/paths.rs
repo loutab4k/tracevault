@@ -13,7 +13,7 @@ pub use initialization::ensure_vault_initialized;
 pub(crate) use initialization::{ensure_private_dir, initialize};
 use tv_adapters::CompiledPolicyRules;
 use tv_index::directory::{MissingDirectory, checked_directory};
-use tv_spec::ArchivePolicy;
+use tv_spec::{ArchivePolicy, is_allowed_local_disk_path, strip_verbatim_disk};
 
 /// Local archive paths and the active primary storage selection.
 #[derive(Debug, Clone)]
@@ -46,11 +46,23 @@ pub(crate) fn read_regular_text(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("stat {label} failed: {e}")),
     };
-    let file = fs::File::open(path).map_err(|e| format!("open {label} failed: {e}"))?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open_opts.custom_flags(0x0020_0000);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|e| format!("open {label} failed: {e}"))?;
     let actual = file
         .metadata()
         .map_err(|e| format!("stat opened {label} failed: {e}"))?;
-    if !actual.is_file() || metadata.file_type() != actual.file_type() {
+    if actual.file_type().is_symlink()
+        || !actual.is_file()
+        || metadata.file_type() != actual.file_type()
+    {
         return Err(format!("{label} changed while opening"));
     }
     #[cfg(unix)]
@@ -144,7 +156,12 @@ impl VaultPaths {
             .map(Path::to_path_buf)
             .or_else(|| env::var_os("TRACEVAULT_HOME").map(PathBuf::from))
             .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
-            .unwrap_or_else(|| default_home_dir().join(".local/share/tracevault"));
+            .unwrap_or_else(|| {
+                default_home_dir()
+                    .join(".local")
+                    .join("share")
+                    .join("tracevault")
+            });
 
         let vault_dir = override_vault_dir.map_or_else(|| root.join("vault"), Path::to_path_buf);
         let keys_dir = root.join("keys");
@@ -202,6 +219,11 @@ impl VaultPaths {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
         let file = match options.create_new(true).open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -243,7 +265,7 @@ fn verify_private_lock_file(path: &Path, file: &fs::File) -> Result<(), (u8, Str
     let opened = file
         .metadata()
         .map_err(|e| (1, format!("stat opened sync.lock failed: {e}")))?;
-    if !current.is_file() || !opened.is_file() {
+    if !current.is_file() || opened.file_type().is_symlink() || !opened.is_file() {
         return Err((1, "sync.lock must be a regular non-symlink file".into()));
     }
     #[cfg(unix)]
@@ -336,15 +358,16 @@ fn find_repo_policy_from(start: &Path) -> Result<Option<ArchivePolicy>, String> 
 
 /// Find the nearest archive policy up to the repository boundary (checking both lexical and canonical paths).
 pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, String> {
-    let Some(start) = cwd.filter(|p| p.is_absolute()) else {
+    let Some(start) = cwd.filter(|p| is_allowed_local_disk_path(p)) else {
         return Ok(None);
     };
+    let start_norm = strip_verbatim_disk(start.to_path_buf());
     let mut found = Vec::new();
-    if let Some(policy) = find_repo_policy_from(start)? {
+    if let Some(policy) = find_repo_policy_from(&start_norm)? {
         found.push(policy);
     }
     if let Some(canonical) = tv_adapters::canonicalize_deepest_ancestor(start)
-        && canonical != start
+        && canonical != start_norm
         && let Some(policy) = find_repo_policy_from(&canonical)?
     {
         found.push(policy);
@@ -355,13 +378,31 @@ pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, Str
 /// Home directory used for default session and archive locations.
 #[must_use]
 pub fn default_home_dir() -> PathBuf {
-    env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+    if let Some(home) = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_allowed_local_disk_path(p))
+    {
+        return home;
+    }
+    #[cfg(windows)]
+    if let Some(profile) = env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_allowed_local_disk_path(p))
+    {
+        return profile;
+    }
+    PathBuf::from(".")
 }
 
 /// Default T3 Code state database.
 #[must_use]
 pub fn default_t3_db() -> PathBuf {
-    default_home_dir().join(".t3/userdata/statev2.sqlite")
+    default_home_dir()
+        .join(".t3")
+        .join("userdata")
+        .join("statev2.sqlite")
 }
 
 /// Default Codex state and rollout directory.
@@ -373,19 +414,23 @@ pub fn default_codex_dir() -> PathBuf {
 /// Default Claude Code project logs.
 #[must_use]
 pub fn default_claude_dir() -> PathBuf {
-    default_home_dir().join(".claude/projects")
+    default_home_dir().join(".claude").join("projects")
 }
 
 /// Default `OpenCode` session database.
 #[must_use]
 pub fn default_opencode_db() -> PathBuf {
-    default_home_dir().join(".local/share/opencode/opencode.db")
+    default_home_dir()
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db")
 }
 
 /// Default Gemini CLI project directory containing chat recordings.
 #[must_use]
 pub fn default_gemini_dir() -> PathBuf {
-    default_home_dir().join(".gemini/tmp")
+    default_home_dir().join(".gemini").join("tmp")
 }
 
 /// Default Zed agent thread database for the current platform.
@@ -393,15 +438,33 @@ pub fn default_gemini_dir() -> PathBuf {
 pub fn default_zed_db() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        default_home_dir().join("Library/Application Support/Zed/threads/threads.db")
+        default_home_dir()
+            .join("Library")
+            .join("Application Support")
+            .join("Zed")
+            .join("threads")
+            .join("threads.db")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| is_allowed_local_disk_path(dir))
+            .unwrap_or_else(|| default_home_dir().join("AppData").join("Local"))
+            .join("Zed")
+            .join("threads")
+            .join("threads.db")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         env::var_os("XDG_DATA_HOME")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .unwrap_or_else(|| default_home_dir().join(".local/share"))
-            .join("zed/threads/threads.db")
+            .filter(|dir| is_allowed_local_disk_path(dir))
+            .unwrap_or_else(|| default_home_dir().join(".local").join("share"))
+            .join("zed")
+            .join("threads")
+            .join("threads.db")
     }
 }

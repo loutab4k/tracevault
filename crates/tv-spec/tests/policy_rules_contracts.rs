@@ -13,6 +13,12 @@ fn policy_rules_enforce_monotonic_ratchet_and_reject_unsafe_patterns() -> TestRe
         "[[path_rules]]\npattern = \"/Users/demo/../secret\"\ndata_rights = \"client_nda\"\n",
         "[[path_rules]]\npattern = \"~/Projects/../secret\"\ndata_rights = \"client_nda\"\n",
         "[[path_rules]]\npattern = \"/Users/demo/client\"\nallow_export = true\n",
+        "[[path_rules]]\npattern = \"C:relative/work\"\ndata_rights = \"client_nda\"\n",
+        "[[path_rules]]\npattern = \"C:\\\\Users\\\\demo\"\ndata_rights = \"client_nda\"\n",
+        "[[path_rules]]\npattern = \"//server/share/nda\"\ndata_rights = \"client_nda\"\n",
+        "[[path_rules]]\npattern = \"C:/Users/demo:stream\"\ndata_rights = \"client_nda\"\n",
+        "[[path_rules]]\npattern = \"~/Projects/own:stream\"\ndata_rights = \"client_nda\"\n",
+        "[[path_rules]]\npattern = \"/Users/demo::$INDEX_ALLOCATION\"\ndata_rights = \"client_nda\"\n",
         "[[repo_rules]]\npattern = \"github.com/org/*\"\nredact_extra_patterns = [\"  \"]\n",
         "[[repo_rules]]\npattern = \"github.com/org/*\"\nexclude_paths = [\"ok\\u0000bad\"]\n",
         "[[repo_rules]]\npattern = \"github.com/org/*\"\nunknown_key = true\n",
@@ -118,6 +124,19 @@ fn unmatched_allowlist_validates_strictly_and_materializes_cleanly() -> TestResu
         "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/Users/demo/./own\"]\n",
         "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/Users/demo/../own\"]\n",
         "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/Users/demo\\\\own\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/*\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/*/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/?*/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/?*\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/[a-z]*/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/{*,a}/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:Projects/own\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"//server/share/own\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"C:/Users/demo:ads\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/Projects/own:ads\"]\n",
     ] {
         assert!(
             matches!(
@@ -127,6 +146,26 @@ fn unmatched_allowlist_validates_strictly_and_materializes_cleanly() -> TestResu
             "expected refusal for:\n{invalid}"
         );
     }
+
+    assert!(tv_spec::looks_like_short_8_3_name("CLIENT~1"));
+    assert!(tv_spec::looks_like_short_8_3_name("CLIENT~1 "));
+    assert!(tv_spec::looks_like_short_8_3_name("CLIENT~1."));
+    assert!(!tv_spec::looks_like_short_8_3_name("normal-dir"));
+
+    let win_valid = ArchivePolicy::parse_toml(
+        r#"
+schema_version = "0.2"
+data_rights = "own_private"
+unmatched_data_rights = "client_nda"
+allow_paths = ["C:/Users/demo/Projects/home", "D:/work/oss/**"]
+
+[[path_rules]]
+pattern = "C:/Users/demo/client/**"
+data_rights = "client_nda"
+"#,
+    )?;
+    assert_eq!(win_valid.allow_paths().len(), 2);
+    assert_eq!(win_valid.path_rules().len(), 1);
 
     let empty_lockdown = ArchivePolicy::parse_toml("unmatched_data_rights = \"client_nda\"\n")?;
     let locked = empty_lockdown.materialize_resolution(&[], false)?;

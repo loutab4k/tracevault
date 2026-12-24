@@ -6,7 +6,9 @@ use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 
-use crate::fs_guard::{FsRoot, check_identity, file_metadata, private_file, sync_directory};
+use crate::fs_guard::{
+    FsRoot, check_identity, file_metadata, open_regular_readonly, private_file, sync_directory,
+};
 use crate::store::{Entry, Store, VAULT_META_PATH, parse_meta};
 use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path, proof_rel_path};
 
@@ -128,7 +130,7 @@ impl LocalFsVault {
     fn open_entry(&self, rel: &str) -> io::Result<(File, Metadata)> {
         let path = self.root.entry(rel, false)?;
         let meta = file_metadata(&path)?.ok_or(ErrorKind::NotFound)?;
-        let file = File::open(&path)?;
+        let file = open_regular_readonly(&path)?;
         check_identity(&meta, &file)?;
         let current = file_metadata(&self.root.entry(rel, false)?)?.ok_or(ErrorKind::NotFound)?;
         check_identity(&current, &file)?;

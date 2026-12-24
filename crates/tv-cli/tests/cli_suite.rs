@@ -44,6 +44,8 @@ impl CliFixture {
         command
             .current_dir(self.0.path())
             .env("HOME", self.0.path())
+            .env("USERPROFILE", self.0.path())
+            .env("LOCALAPPDATA", self.0.path().join("AppData").join("Local"))
             .env_remove("XDG_DATA_HOME")
             .env("PATH", self.0.path())
             .args(["--vault-home", "home"]);

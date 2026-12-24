@@ -50,11 +50,17 @@ fn assert_portable_manifest(staged: &StagedCase, fixture: &std::path::Path) -> T
             Some(&tv_adapters::hash::blake3_digest(&bytes)?)
         );
     }
+    let canonical_fixture = tv_spec::strip_verbatim_disk(fs::canonicalize(fixture)?);
     for artifact in &mut portable.artifacts {
-        artifact.source_path = std::path::Path::new(&artifact.source_path)
-            .strip_prefix(fixture)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let src_path = std::path::Path::new(&artifact.source_path);
+        let normalized_src = fs::canonicalize(src_path).map_or_else(
+            |_| tv_spec::strip_verbatim_disk(src_path.to_path_buf()),
+            tv_spec::strip_verbatim_disk,
+        );
+        let rel = normalized_src
+            .strip_prefix(&canonical_fixture)
+            .or_else(|_| src_path.strip_prefix(fixture))?;
+        artifact.source_path = rel.to_string_lossy().replace('\\', "/");
     }
     "0.1".clone_into(&mut portable.schema_version);
     portable.files_blake3.clear();
@@ -262,14 +268,22 @@ fn claude_opencode_and_plugin_adapters_load_sessions_and_respect_monotonic_class
     assert_eq!(oc_sess.events.len(), 1);
     assert_eq!(oc_sess.events[0].raw_content, "Hello OC");
 
-    let plugin_bin = tmp.path().join("tracevault-adapter-demo");
-    let script = "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then\n  printf '{\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"updated_at\":\"2026-12-03T10:00:00Z\"}\\n'\nelse\n  printf '{\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"created_at\":\"2026-12-03T10:00:00Z\",\"events\":[{\"span_id\":\"demo:1\",\"ts\":\"2026-12-03T10:00:00Z\",\"actor\":\"user\",\"type\":\"message\",\"content\":\"Hi from plugin\"}]}'\nfi\n";
-    fs::write(&plugin_bin, script)?;
     #[cfg(unix)]
-    {
+    let plugin_bin = {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&plugin_bin, fs::Permissions::from_mode(0o700))?;
-    }
+        let bin = tmp.path().join("tracevault-adapter-demo");
+        let script = "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then\n  printf '{\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"updated_at\":\"2026-12-03T10:00:00Z\"}\\n'\nelse\n  printf '{\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"created_at\":\"2026-12-03T10:00:00Z\",\"events\":[{\"span_id\":\"demo:1\",\"ts\":\"2026-12-03T10:00:00Z\",\"actor\":\"user\",\"type\":\"message\",\"content\":\"Hi from plugin\"}]}'\nfi\n";
+        fs::write(&bin, script)?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        bin
+    };
+    #[cfg(windows)]
+    let plugin_bin = {
+        let bin = tmp.path().join("tracevault-adapter-demo.cmd");
+        let script = "@echo off\r\nif \"%~1\"==\"discover\" (\r\n  echo {\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"updated_at\":\"2026-12-03T10:00:00Z\"}\r\n) else (\r\n  echo {\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"created_at\":\"2026-12-03T10:00:00Z\",\"events\":[{\"span_id\":\"demo:1\",\"ts\":\"2026-12-03T10:00:00Z\",\"actor\":\"user\",\"type\":\"message\",\"content\":\"Hi from plugin\"}]}\r\n)\r\n";
+        fs::write(&bin, script)?;
+        bin
+    };
     let plugin = PluginAdapter::new("demo", plugin_bin)?;
     assert_eq!(plugin.discover()?.len(), 1);
     let plugin_sess = plugin.load_session("p1")?;
@@ -355,13 +369,20 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
 
     assert!(PluginAdapter::new("../evil", tmp.path().join("bin")).is_err());
 
-    let hang_bin = tmp.path().join("tracevault-adapter-hang");
-    fs::write(&hang_bin, "#!/bin/sh\n(sleep 5) &\nsleep 5\n")?;
     #[cfg(unix)]
-    {
+    let hang_bin = {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hang_bin, fs::Permissions::from_mode(0o700))?;
-    }
+        let bin = tmp.path().join("tracevault-adapter-hang");
+        fs::write(&bin, "#!/bin/sh\n(sleep 5) &\nsleep 5\n")?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        bin
+    };
+    #[cfg(windows)]
+    let hang_bin = {
+        let bin = tmp.path().join("tracevault-adapter-hang.cmd");
+        fs::write(&bin, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n")?;
+        bin
+    };
     let started = Instant::now();
     let plugin = PluginAdapter::new("hang", hang_bin)?.with_timeout(Duration::from_millis(200));
     assert!(plugin.discover().is_err());

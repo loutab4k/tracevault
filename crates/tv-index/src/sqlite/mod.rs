@@ -123,7 +123,10 @@ impl Drop for TempBackupGuard {
     }
 }
 
+#[cfg(unix)]
 fn check_existing_backup(path: &Path) -> Result<bool, IndexError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     let delays_ms = [10_u64, 10, 10];
     for attempt in 0..=delays_ms.len() {
         match path.symlink_metadata() {
@@ -133,25 +136,19 @@ fn check_existing_backup(path: &Path) -> Result<bool, IndexError> {
                         "pre-migration backup path must be a regular non-symlink file".into(),
                     ));
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if meta.permissions().mode() & 0o077 != 0 {
-                        return Err(IndexError::Storage(
-                            "pre-migration backup must be a private, single-link file (0600)"
-                                .into(),
-                        ));
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(IndexError::Storage(
+                        "pre-migration backup must be a private, single-link file (0600)".into(),
+                    ));
+                }
+                if meta.nlink() != 1 {
+                    if let Some(&ms) = delays_ms.get(attempt) {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
                     }
-                    if meta.nlink() != 1 {
-                        if let Some(&ms) = delays_ms.get(attempt) {
-                            std::thread::sleep(Duration::from_millis(ms));
-                            continue;
-                        }
-                        return Err(IndexError::Storage(
-                            "pre-migration backup must be a private, single-link file (0600)"
-                                .into(),
-                        ));
-                    }
+                    return Err(IndexError::Storage(
+                        "pre-migration backup must be a private, single-link file (0600)".into(),
+                    ));
                 }
                 return Ok(true);
             }
@@ -164,6 +161,24 @@ fn check_existing_backup(path: &Path) -> Result<bool, IndexError> {
         }
     }
     Ok(false)
+}
+
+#[cfg(not(unix))]
+fn check_existing_backup(path: &Path) -> Result<bool, IndexError> {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(IndexError::Storage(
+                    "pre-migration backup path must be a regular non-symlink file".into(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(IndexError::Storage(format!(
+            "stat pre-migration backup: {e}"
+        ))),
+    }
 }
 
 fn run_bounded_backup(conn: &Connection, dst: &mut Connection) -> Result<(), IndexError> {

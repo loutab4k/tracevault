@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -7,10 +7,16 @@ use std::time::{Duration, UNIX_EPOCH};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
+use tv_spec::{
+    has_relative_prefix_or_root, is_allowed_local_disk_path, is_windows_drive_abs,
+    strip_verbatim_disk,
+};
 
 use crate::AdapterError;
 
 pub const DEFAULT_BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(windows)]
+const WINDOWS_LOCK_BYTE_CAP: u64 = 0x4000_0000 - 65_536;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKUP_STEP_PAGES: i32 = 256;
 const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
@@ -18,6 +24,7 @@ const IDLE_COPY_ATTEMPTS: usize = 3;
 // SQLite's wal-index header version (wal.c: WALINDEX_MAX_VERSION = 3007000).
 const SQLITE_WAL_INDEX_VERSION: u32 = 3_007_000;
 const SQLITE_SHM_MIN_BYTES: u64 = 32;
+const SQLITE_HEADER_BYTES: usize = 100;
 
 impl From<rusqlite::Error> for AdapterError {
     fn from(error: rusqlite::Error) -> Self {
@@ -75,6 +82,23 @@ struct FileStamp {
     size: u64,
     mtime_nanos: u128,
     inode: u64,
+    header: [u8; SQLITE_HEADER_BYTES],
+}
+
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::other("refusing invalid SQLite source file"));
+    }
+    Ok(file)
 }
 
 fn inspect_regular_file(path: &Path) -> Result<Option<fs::Metadata>, AdapterError> {
@@ -97,10 +121,16 @@ fn validate_sqlite_files(resolved: &Path) -> Result<fs::Metadata, AdapterError> 
     Ok(meta)
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::symlink_metadata(path).ok()?;
+fn file_stamp(path: &Path) -> Result<Option<FileStamp>, AdapterError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AdapterError::SourceIo(format!("sqlite stat failed: {e}"))),
+    };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
+        return Err(AdapterError::SourceIo(
+            "refusing symlink or non-regular SQLite file".into(),
+        ));
     }
     let mtime_nanos = meta
         .modified()
@@ -114,11 +144,19 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     };
     #[cfg(not(unix))]
     let inode = 0u64;
-    Some(FileStamp {
+    let mut header = [0_u8; SQLITE_HEADER_BYTES];
+    if meta.len() >= SQLITE_HEADER_BYTES as u64 {
+        let mut file = open_regular_file(path)
+            .map_err(|e| AdapterError::SourceIo(format!("open sqlite header failed: {e}")))?;
+        file.read_exact(&mut header)
+            .map_err(|e| AdapterError::SourceIo(format!("read sqlite header failed: {e}")))?;
+    }
+    Ok(Some(FileStamp {
         size: meta.len(),
         mtime_nanos,
         inode,
-    })
+        header,
+    }))
 }
 
 fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
@@ -127,10 +165,45 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn encode_sqlite_uri_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+/// Format a local-disk SQLite path as an immutable `file:` URI (`file:///...`).
+pub(crate) fn sqlite_immutable_uri(path: &Path) -> Result<String, AdapterError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| AdapterError::SourceIo("SQLite database path must be valid UTF-8".into()))?;
+    let stripped = if let Some(after) = raw.strip_prefix(r"\\?\") {
+        let bytes = after.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            after
+        } else {
+            return Err(AdapterError::SourceIo(
+                "refusing non-disk verbatim SQLite path".into(),
+            ));
+        }
+    } else {
+        raw
+    };
+    let forward = stripped.replace('\\', "/");
+    if forward.starts_with("//") {
+        return Err(AdapterError::SourceIo(
+            "refusing UNC or network SQLite path".into(),
+        ));
+    }
+    let uri_path = if is_windows_drive_abs(&forward) {
+        format!("/{forward}")
+    } else if forward.starts_with('/') {
+        forward
+    } else {
+        return Err(AdapterError::SourceIo(
+            "SQLite immutable URI requires an absolute local path".into(),
+        ));
+    };
+    let mut out = String::with_capacity(uri_path.len() + 24);
+    out.push_str("file://");
+    for ch in uri_path.chars() {
         match ch {
             '%' => out.push_str("%25"),
             '?' => out.push_str("%3F"),
@@ -138,7 +211,8 @@ fn encode_sqlite_uri_path(path: &Path) -> String {
             other => out.push(other),
         }
     }
-    out
+    out.push_str("?immutable=1");
+    Ok(out)
 }
 
 fn sidecar_meta(db: &Path, suffix: &str) -> Option<fs::Metadata> {
@@ -163,7 +237,7 @@ fn initialized_shm(db: &Path) -> bool {
         return false;
     }
     let mut header = [0; 4];
-    File::open(&path)
+    open_regular_file(&path)
         .and_then(|mut file| file.read_exact(&mut header))
         .is_ok()
         && header == SQLITE_WAL_INDEX_VERSION.to_ne_bytes()
@@ -178,7 +252,7 @@ fn live_rollback_journal(db: &Path) -> bool {
     // SQLite file format bytes 18 and 19 are both 1 only in rollback mode.
     let mut header = [0; 20];
     nonempty_sidecar(db, "-journal")
-        && File::open(db)
+        && open_regular_file(db)
             .and_then(|mut file| file.read_exact(&mut header))
             .is_ok()
         && header[18..] == [1, 1]
@@ -195,7 +269,7 @@ fn copy_regular_bounded(src: &Path, dst: &Path, max_bytes: u64) -> io::Result<()
     if before.file_type().is_symlink() || !before.is_file() || before.len() > max_bytes {
         return Err(io::Error::other("refusing invalid SQLite source file"));
     }
-    let file = File::open(src)?;
+    let file = open_regular_file(src)?;
     let opened = file.metadata()?;
     if !opened.is_file() || opened.len() > max_bytes {
         return Err(io::Error::other("refusing invalid SQLite source file"));
@@ -221,11 +295,12 @@ fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path, max_bytes: u64) -
     }
 
     let wal_path = sidecar_path(resolved, "-wal");
-    let before_db = file_stamp(resolved);
-    let before_wal = file_stamp(&wal_path);
-    if before_db.is_none() {
+    let Ok(Some(before_db)) = file_stamp(resolved) else {
         return false;
-    }
+    };
+    let Ok(before_wal) = file_stamp(&wal_path) else {
+        return false;
+    };
 
     let snap_wal = sidecar_path(snap_path, "-wal");
     let copied = copy_regular_bounded(resolved, snap_path, max_bytes).is_ok()
@@ -237,8 +312,16 @@ fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path, max_bytes: u64) -
         return false;
     }
 
-    let after_db = file_stamp(resolved);
-    let after_wal = file_stamp(&wal_path);
+    let Ok(Some(after_db)) = file_stamp(resolved) else {
+        let _ = fs::remove_file(snap_path);
+        let _ = fs::remove_file(&snap_wal);
+        return false;
+    };
+    let Ok(after_wal) = file_stamp(&wal_path) else {
+        let _ = fs::remove_file(snap_path);
+        let _ = fs::remove_file(&snap_wal);
+        return false;
+    };
     if validate_sqlite_files(resolved).is_ok()
         && before_db == after_db
         && before_wal == after_wal
@@ -312,8 +395,8 @@ where
         ));
     }
 
-    let before = file_stamp(resolved);
-    let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(resolved));
+    let before = file_stamp(resolved)?;
+    let uri = sqlite_immutable_uri(resolved)?;
     let conn = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -324,7 +407,7 @@ where
     let result = reader(&conn)?;
     drop(conn);
 
-    let after = file_stamp(resolved);
+    let after = file_stamp(resolved)?;
     let sidecars_appeared = sidecar_exists(resolved, "-wal")
         || sidecar_exists(resolved, "-shm")
         || sidecar_exists(resolved, "-journal");
@@ -356,12 +439,29 @@ pub fn with_readonly_sqlite_snapshot<T, F>(
 where
     F: FnOnce(&Connection) -> Result<T, AdapterError>,
 {
-    let resolved = fs::canonicalize(db_path)
+    if has_relative_prefix_or_root(db_path)
+        || (db_path.is_absolute() && !is_allowed_local_disk_path(db_path))
+    {
+        return Err(AdapterError::SourceIo(
+            "refusing invalid or non-local SQLite path".into(),
+        ));
+    }
+    let resolved_raw = fs::canonicalize(db_path)
         .map_err(|e| AdapterError::SourceIo(format!("sqlite path unreadable: {e}")))?;
+    if !is_allowed_local_disk_path(&resolved_raw) {
+        return Err(AdapterError::SourceIo(
+            "refusing non-local SQLite database path".into(),
+        ));
+    }
+    let resolved = strip_verbatim_disk(resolved_raw);
     let meta = validate_sqlite_files(&resolved)?;
     let wal_len = sidecar_meta(&resolved, "-wal").map_or(0, |m| m.len());
     let total_bytes = meta.len().saturating_add(wal_len);
-    if total_bytes > backup_max_bytes {
+    #[cfg(windows)]
+    let effective_backup_max = backup_max_bytes.min(WINDOWS_LOCK_BYTE_CAP);
+    #[cfg(not(windows))]
+    let effective_backup_max = backup_max_bytes;
+    if total_bytes > effective_backup_max {
         return read_large_db(&resolved, reader);
     }
 
@@ -373,7 +473,7 @@ where
     let mut copied = false;
     for _ in 0..IDLE_COPY_ATTEMPTS {
         let _ = validate_sqlite_files(&resolved)?;
-        if try_consistent_idle_copy(&resolved, &snap_path, backup_max_bytes) {
+        if try_consistent_idle_copy(&resolved, &snap_path, effective_backup_max) {
             copied = true;
             break;
         }
@@ -398,4 +498,64 @@ where
     )
     .map_err(|e| sqlite_error("open snapshot readonly failed", &e))?;
     reader(&conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::sqlite_immutable_uri;
+
+    #[test]
+    fn sqlite_immutable_uri_formats_unix_and_windows_paths_and_rejects_unc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            sqlite_immutable_uri(Path::new("/tmp/a b/db#1?v=2%.sqlite"))?,
+            "file:///tmp/a b/db%231%3Fv=2%25.sqlite?immutable=1"
+        );
+        assert_eq!(
+            sqlite_immutable_uri(Path::new(r"\\?\C:\Users\a b\db#1?v=2%.sqlite"))?,
+            "file:///C:/Users/a b/db%231%3Fv=2%25.sqlite?immutable=1"
+        );
+        assert_eq!(
+            sqlite_immutable_uri(Path::new(r"D:\work\state.sqlite"))?,
+            "file:///D:/work/state.sqlite?immutable=1"
+        );
+        for bad in [
+            r"\\server\share\db.sqlite",
+            "//server/share/db.sqlite",
+            r"/\server\share\db.sqlite",
+            r"\/server/share/db.sqlite",
+            r"\\?\UNC\server\share\db.sqlite",
+            r"\\?\Volume{1234}\db.sqlite",
+            "relative/db.sqlite",
+        ] {
+            assert!(
+                sqlite_immutable_uri(Path::new(bad)).is_err(),
+                "expected URI refusal for {bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_copy_refuses_unreadable_wal_instead_of_skipping_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new()?;
+        let db = dir.path().join("src.sqlite");
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute("CREATE TABLE t (x INTEGER)", [])?;
+        drop(conn);
+        let wal = dir.path().join("src.sqlite-wal");
+        std::fs::write(&wal, vec![1_u8; 256])?;
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o000))?;
+        let snap = dir.path().join("snap.sqlite");
+        let ok = super::try_consistent_idle_copy(&db, &snap, 1024 * 1024);
+        let _ = std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600));
+        assert!(!ok, "unreadable -wal must never be silently skipped");
+        Ok(())
+    }
 }

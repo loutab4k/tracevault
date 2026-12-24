@@ -52,3 +52,6 @@ tokio.workspace = true
 pkg-url = "{ repo }/releases/download/v{ version }/tracevaultd-v{ version }-{ target }{ archive-suffix }"
 bin-dir = "tracevaultd{ binary-ext }"
 pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

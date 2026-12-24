@@ -1,9 +1,17 @@
 use std::env;
 use std::fs;
+#[cfg(windows)]
+use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
-use tv_spec::{ArchivePolicy, DataRights, PolicyRule, Sensitivity};
+#[cfg(windows)]
+use tv_spec::looks_like_short_8_3_name;
+use tv_spec::{
+    ArchivePolicy, DataRights, PolicyRule, Sensitivity, has_glob_meta, has_ntfs_ads,
+    has_relative_prefix_or_root, is_allowed_local_disk_path, is_windows_drive_abs,
+    is_windows_drive_root, strip_verbatim_disk, strip_win32_trailing_dots_spaces,
+};
 
 use crate::git_origin::{canonicalize_deepest_ancestor, inspect_cwd_origins};
 use crate::packager::validate_exclude_patterns;
@@ -34,19 +42,177 @@ pub struct CompiledPolicyRules {
     allow_paths: Vec<GlobMatcher>,
 }
 
-fn absolute_home_dir(label: &str) -> Result<PathBuf, AdapterError> {
-    let Some(raw) = env::var_os("HOME").filter(|v| !v.is_empty()) else {
-        return Err(AdapterError::InvalidPolicy(format!(
-            "{label} uses '~/' but HOME is not set"
-        )));
-    };
-    let home = PathBuf::from(raw);
-    if !home.is_absolute() {
-        return Err(AdapterError::InvalidPolicy(format!(
-            "{label} uses '~/' but HOME is not an absolute path"
-        )));
+fn path_eq_platform(a: &str, b: &str) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
-    Ok(home)
+}
+
+fn strip_prefix_platform<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        if text.len() >= prefix.len()
+            && text.is_char_boundary(prefix.len())
+            && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some(&text[prefix.len()..]);
+        }
+        None
+    } else {
+        text.strip_prefix(prefix)
+    }
+}
+
+fn trim_root_trailing_slashes(path: &str) -> &str {
+    if is_windows_drive_abs(path) {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.len() == 2 {
+            return &path[..3];
+        }
+        return trimmed;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_path_for_glob(path: &Path, strip_win_tails: bool) -> Option<String> {
+    if !is_allowed_local_disk_path(path) {
+        return None;
+    }
+    let mut root = String::new();
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        root = format!("{}:/", (drive as char).to_ascii_uppercase());
+                    }
+                    _ => return None,
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = prefix;
+                    return None;
+                }
+            }
+            Component::RootDir => {
+                if root.is_empty() {
+                    root.push('/');
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(seg) => {
+                let raw = if strip_win_tails {
+                    seg.to_string_lossy().into_owned()
+                } else {
+                    seg.to_str()?.to_owned()
+                };
+                let cleaned = if strip_win_tails && cfg!(windows) {
+                    let without_ads = raw.split(':').next().unwrap_or(&raw);
+                    strip_win32_trailing_dots_spaces(without_ads).to_owned()
+                } else {
+                    raw
+                };
+                if !cleaned.is_empty() {
+                    parts.push(cleaned);
+                }
+            }
+        }
+    }
+    if root.is_empty() {
+        return None;
+    }
+    if parts.is_empty() {
+        return Some(root);
+    }
+    let mut out = root;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+fn env_home_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw);
+        if is_allowed_local_disk_path(&p) {
+            dirs.push(p);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(raw) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw);
+        if is_allowed_local_disk_path(&p) && !dirs.iter().any(|existing| existing == &p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn absolute_home_dir(label: &str) -> Result<PathBuf, AdapterError> {
+    if let Some(home) = env_home_candidates().into_iter().next() {
+        return Ok(home);
+    }
+    let has_any = env::var_os("HOME").is_some_and(|v| !v.is_empty())
+        || (cfg!(windows) && env::var_os("USERPROFILE").is_some_and(|v| !v.is_empty()));
+    if has_any {
+        Err(AdapterError::InvalidPolicy(format!(
+            "{label} uses '~/' but HOME is not a valid local absolute path"
+        )))
+    } else {
+        Err(AdapterError::InvalidPolicy(format!(
+            "{label} uses '~/' but HOME is not set"
+        )))
+    }
+}
+
+fn expand_path_patterns_for_deny(
+    pattern: &str,
+    label: &str,
+) -> Result<Vec<(String, Option<String>)>, AdapterError> {
+    if let Some(rest) = pattern.strip_prefix("~/") {
+        let homes = env_home_candidates();
+        if homes.is_empty() {
+            let _ = absolute_home_dir(label)?;
+        }
+        let mut expanded = Vec::with_capacity(homes.len());
+        for home in homes {
+            let Some(base_norm) = normalize_path_for_glob(&home, false) else {
+                continue;
+            };
+            let base = base_norm.trim_end_matches('/').to_owned();
+            let candidate = format!("{base}/{rest}");
+            if !expanded
+                .iter()
+                .any(|(existing, _): &(String, Option<String>)| {
+                    path_eq_platform(existing, &candidate)
+                })
+            {
+                expanded.push((candidate, Some(base)));
+            }
+        }
+        if expanded.is_empty() {
+            return Err(AdapterError::InvalidPolicy(format!(
+                "{label} uses '~/' but HOME is not a valid local absolute path"
+            )));
+        }
+        return Ok(expanded);
+    }
+    Ok(vec![expand_path_pattern(pattern, label)?])
 }
 
 fn expand_path_pattern(
@@ -55,20 +221,26 @@ fn expand_path_pattern(
 ) -> Result<(String, Option<String>), AdapterError> {
     if let Some(rest) = pattern.strip_prefix("~/") {
         let home = absolute_home_dir(label)?;
-        let base = home.to_string_lossy();
-        let base = base.trim_end_matches('/').to_owned();
+        let Some(base_norm) = normalize_path_for_glob(&home, false) else {
+            return Err(AdapterError::InvalidPolicy(format!(
+                "{label} uses '~/' but HOME is not a valid local absolute path"
+            )));
+        };
+        let base = base_norm.trim_end_matches('/').to_owned();
         return Ok((format!("{base}/{rest}"), Some(base)));
     }
-    if pattern.starts_with('/') {
+    if is_windows_drive_abs(pattern) {
+        let mut normalized = String::with_capacity(pattern.len());
+        normalized.push(pattern.as_bytes()[0].to_ascii_uppercase() as char);
+        normalized.push_str(&pattern[1..]);
+        return Ok((normalized, None));
+    }
+    if pattern.starts_with('/') && !pattern.starts_with("//") {
         return Ok((pattern.to_owned(), None));
     }
     Err(AdapterError::InvalidPolicy(format!(
-        "{label} pattern must start with '/' or '~/'"
+        "{label} pattern must start with '/', '~/', or a Windows drive root like 'C:/'"
     )))
-}
-
-fn has_glob_meta(segment: &str) -> bool {
-    segment.contains(['*', '?', '[', ']', '{', '}'])
 }
 
 fn escape_glob_literal(text: &str) -> String {
@@ -86,10 +258,21 @@ fn escape_glob_literal(text: &str) -> String {
 }
 
 fn canonicalize_static_prefix(expanded: &str) -> Option<String> {
-    let mut static_prefix = PathBuf::from("/");
+    let (mut static_prefix, tail_str) = if is_windows_drive_abs(expanded) {
+        let drive = expanded.as_bytes()[0].to_ascii_uppercase() as char;
+        let root = if cfg!(windows) {
+            PathBuf::from(format!("{drive}:\\"))
+        } else {
+            PathBuf::from(format!("{drive}:/"))
+        };
+        (root, &expanded[3..])
+    } else {
+        let rest = expanded.strip_prefix('/')?;
+        (PathBuf::from("/"), rest)
+    };
     let mut dynamic_tail = Vec::new();
     let mut seen_glob = false;
-    for part in expanded.split('/').filter(|s| !s.is_empty()) {
+    for part in tail_str.split('/').filter(|s| !s.is_empty()) {
         if !seen_glob && !has_glob_meta(part) {
             static_prefix.push(part);
         } else {
@@ -98,14 +281,15 @@ fn canonicalize_static_prefix(expanded: &str) -> Option<String> {
         }
     }
     let resolved = canonicalize_deepest_ancestor(&static_prefix)?;
-    let mut out = escape_glob_literal(&resolved.to_string_lossy());
+    let resolved_norm = normalize_path_for_glob(&resolved, false)?;
+    let mut out = escape_glob_literal(&resolved_norm);
     for part in dynamic_tail {
         if !out.ends_with('/') {
             out.push('/');
         }
         out.push_str(part);
     }
-    (out != expanded).then_some(out)
+    (!path_eq_platform(&out, expanded)).then_some(out)
 }
 
 fn compile_repo_glob(
@@ -148,18 +332,40 @@ fn compile_path_glob(
         })
 }
 
+fn push_excluded_root(excluded_roots: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" || is_windows_drive_root(trimmed) {
+        return;
+    }
+    let escaped = escape_glob_literal(trimmed);
+    for candidate in [trimmed.to_owned(), escaped] {
+        if !excluded_roots
+            .iter()
+            .any(|existing| path_eq_platform(existing, &candidate))
+        {
+            excluded_roots.push(candidate);
+        }
+    }
+}
+
 fn excluded_home_roots(home_base: Option<&str>) -> Vec<String> {
     let mut excluded_roots = Vec::new();
+    let mut raw_homes: Vec<PathBuf> = env_home_candidates();
     if let Some(home) = home_base {
-        excluded_roots.push(home.to_owned());
-        excluded_roots.push(escape_glob_literal(home));
-        if let Some(canonical_home) = canonicalize_deepest_ancestor(Path::new(home)) {
-            let trimmed = canonical_home
-                .to_string_lossy()
-                .trim_end_matches('/')
-                .to_owned();
-            excluded_roots.push(escape_glob_literal(&trimmed));
-            excluded_roots.push(trimmed);
+        push_excluded_root(&mut excluded_roots, home);
+        let p = PathBuf::from(home);
+        if is_allowed_local_disk_path(&p) && !raw_homes.iter().any(|h| h == &p) {
+            raw_homes.push(p);
+        }
+    }
+    for home in raw_homes {
+        if let Some(norm) = normalize_path_for_glob(&home, false) {
+            push_excluded_root(&mut excluded_roots, &norm);
+        }
+        if let Some(canonical_home) = canonicalize_deepest_ancestor(&home)
+            && let Some(norm) = normalize_path_for_glob(&canonical_home, false)
+        {
+            push_excluded_root(&mut excluded_roots, &norm);
         }
     }
     excluded_roots
@@ -173,7 +379,11 @@ fn push_root_variant(
     entry_index: usize,
     literal_separator: bool,
 ) -> Result<(), AdapterError> {
-    if !root.is_empty() && root != "/" && !excluded_roots.iter().any(|h| h == root) {
+    if !root.is_empty()
+        && root != "/"
+        && !is_windows_drive_root(root)
+        && !excluded_roots.iter().any(|h| path_eq_platform(h, root))
+    {
         variants.push(compile_path_glob(
             root,
             label,
@@ -196,10 +406,26 @@ fn compile_path_variants(
     }
     let excluded_roots = excluded_home_roots(home_base);
     for base in raw_patterns {
-        let trimmed = base.trim_end_matches('/');
-        if trimmed.is_empty() {
+        let trimmed = trim_root_trailing_slashes(&base);
+        if trimmed == "/" {
             variants.push(compile_path_glob("/", "path_rules", entry_index, false)?);
             variants.push(compile_path_glob("/**", "path_rules", entry_index, false)?);
+            continue;
+        }
+        if is_windows_drive_root(trimmed) {
+            let prefix = trimmed.trim_end_matches('/');
+            variants.push(compile_path_glob(
+                &format!("{prefix}/"),
+                "path_rules",
+                entry_index,
+                false,
+            )?);
+            variants.push(compile_path_glob(
+                &format!("{prefix}/**"),
+                "path_rules",
+                entry_index,
+                false,
+            )?);
             continue;
         }
         variants.push(compile_path_glob(
@@ -244,34 +470,60 @@ fn compile_path_variants(
     Ok(variants)
 }
 
-fn env_home_base() -> Option<String> {
-    let raw = env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let home = PathBuf::from(raw);
-    home.is_absolute()
-        .then(|| home.to_string_lossy().trim_end_matches('/').to_owned())
+fn path_body_after_root(trimmed: &str) -> &str {
+    if is_windows_drive_abs(trimmed) {
+        &trimmed[3..]
+    } else if let Some(rest) = trimmed.strip_prefix('/') {
+        rest
+    } else {
+        trimmed
+    }
 }
 
 fn is_overbroad_allow_path(trimmed: &str, excluded_roots: &[String]) -> bool {
-    if trimmed.is_empty() || trimmed == "/" {
+    if trimmed.is_empty() || trimmed == "/" || is_windows_drive_root(trimmed) {
         return true;
     }
-    if excluded_roots.iter().any(|h| {
-        h == trimmed
-            || trimmed
-                .strip_prefix(h.as_str())
+    let body = path_body_after_root(trimmed);
+    let segments: Vec<&str> = body.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() || !segments.iter().any(|s| !has_glob_meta(s)) {
+        return true;
+    }
+    excluded_roots.iter().any(|h| {
+        path_eq_platform(h, trimmed)
+            || strip_prefix_platform(trimmed, h)
                 .and_then(|rest| rest.strip_prefix('/'))
                 .is_some_and(|tail| {
-                    tail.split('/')
+                    !tail
+                        .split('/')
                         .filter(|s| !s.is_empty())
-                        .all(|s| s == "*" || s == "**")
+                        .any(|s| !has_glob_meta(s))
                 })
-    }) {
+    })
+}
+
+fn matcher_covers_protected_root(
+    matcher: &GlobMatcher,
+    trimmed: &str,
+    excluded_roots: &[String],
+) -> bool {
+    if matcher.is_match("/") {
         return true;
     }
-    trimmed
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .all(|s| s == "*" || s == "**")
+    if is_windows_drive_abs(trimmed) {
+        let drive_root = format!("{}:/", trimmed.as_bytes()[0].to_ascii_uppercase() as char);
+        if matcher.is_match(&drive_root) {
+            return true;
+        }
+    }
+    excluded_roots.iter().any(|root| {
+        matcher.is_match(root)
+            || ["__tracevault_probe__", "a", "0"].iter().any(|child| {
+                let probe = format!("{root}/{child}");
+                let nested = format!("{probe}/sub");
+                matcher.is_match(&probe) || matcher.is_match(&nested)
+            })
+    })
 }
 
 fn compile_allow_path_variants(
@@ -279,32 +531,30 @@ fn compile_allow_path_variants(
     home_base: Option<&str>,
     entry_index: usize,
 ) -> Result<Vec<GlobMatcher>, AdapterError> {
-    let env_home = env_home_base();
-    let effective_home = home_base.or(env_home.as_deref());
-    let excluded_roots = excluded_home_roots(effective_home);
-    let is_literal_dir = !expanded.split('/').any(has_glob_meta);
+    let excluded_roots = excluded_home_roots(home_base);
+    let is_literal_dir = !path_body_after_root(expanded).split('/').any(has_glob_meta);
     let mut variants = Vec::new();
     let mut raw_patterns = vec![expanded.to_owned()];
     if let Some(canonical) = canonicalize_static_prefix(expanded) {
         raw_patterns.push(canonical);
     }
     for base in raw_patterns {
-        let trimmed = base.trim_end_matches('/');
+        let trimmed = trim_root_trailing_slashes(&base);
         if is_overbroad_allow_path(trimmed, &excluded_roots) {
             return Err(AdapterError::InvalidPolicy(format!(
                 "allow_paths entry {} must be narrower than root or home directory",
                 entry_index + 1
             )));
         }
-        variants.push(compile_path_glob(
+        let mut base_variants = vec![compile_path_glob(
             trimmed,
             "allow_paths",
             entry_index,
             true,
-        )?);
+        )?];
         if let Some(root) = trimmed.strip_suffix("/**") {
             push_root_variant(
-                &mut variants,
+                &mut base_variants,
                 root,
                 &excluded_roots,
                 "allow_paths",
@@ -312,13 +562,23 @@ fn compile_allow_path_variants(
                 true,
             )?;
         } else if is_literal_dir {
-            variants.push(compile_path_glob(
+            base_variants.push(compile_path_glob(
                 &format!("{trimmed}/**"),
                 "allow_paths",
                 entry_index,
                 true,
             )?);
         }
+        if base_variants
+            .iter()
+            .any(|m| matcher_covers_protected_root(m, trimmed, &excluded_roots))
+        {
+            return Err(AdapterError::InvalidPolicy(format!(
+                "allow_paths entry {} must not cover root or home directory",
+                entry_index + 1
+            )));
+        }
+        variants.extend(base_variants);
     }
     Ok(variants)
 }
@@ -347,43 +607,100 @@ fn validate_rule_lists(
     Ok(())
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir if out.file_name().is_some() => {
-                out.pop();
-            }
-            Component::ParentDir if out.has_root() => {}
-            other => out.push(other),
+#[cfg(windows)]
+fn has_uncanonicalized_short_8_3(cwd: &Path, allowed_local: bool) -> bool {
+    if !allowed_local || fs::canonicalize(cwd).is_ok() {
+        return false;
+    }
+    let comps: Vec<Component<'_>> = cwd.components().collect();
+    let mut existing_prefix_len = 0usize;
+    for split in (1..=comps.len()).rev() {
+        let mut prefix = PathBuf::new();
+        for comp in &comps[..split] {
+            prefix.push(comp);
+        }
+        if is_allowed_local_disk_path(&prefix) && fs::canonicalize(&prefix).is_ok() {
+            existing_prefix_len = split;
+            break;
         }
     }
-    out
+    comps[existing_prefix_len..].iter().any(|comp| {
+        matches!(
+            comp,
+            Component::Normal(seg) if seg.to_str().is_none_or(looks_like_short_8_3_name)
+        )
+    })
 }
 
-fn deny_cwd_candidates(cwd: &Path) -> Vec<PathBuf> {
-    if !cwd.is_absolute() {
+#[cfg(not(windows))]
+const fn has_uncanonicalized_short_8_3(_cwd: &Path, _allowed_local: bool) -> bool {
+    false
+}
+
+fn is_hostile_cwd_for_denylist(cwd: &Path) -> bool {
+    let raw = cwd.to_string_lossy();
+    let allowed_local = is_allowed_local_disk_path(cwd);
+    if allowed_local {
+        if let Some(after_verbatim) = raw.strip_prefix(r"\\?\")
+            && (after_verbatim.contains('/')
+                || cwd
+                    .components()
+                    .any(|c| matches!(c, Component::Normal(s) if s == "." || s == "..")))
+        {
+            return true;
+        }
+    } else if raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || has_relative_prefix_or_root(cwd)
+        || cwd.is_absolute()
+    {
+        return true;
+    }
+    (cfg!(windows) && has_ntfs_ads(&raw))
+        || raw.contains("::$")
+        || has_uncanonicalized_short_8_3(cwd, allowed_local)
+}
+
+fn deny_cwd_candidates(cwd: &Path) -> Vec<String> {
+    if !is_allowed_local_disk_path(cwd) {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(2);
-    let lexical = normalize_lexical(cwd);
+    let lexical = normalize_path_for_glob(cwd, true);
     if let Some(canonical) = canonicalize_deepest_ancestor(cwd)
-        && canonical != lexical
+        && let Some(canon_str) = normalize_path_for_glob(&canonical, true)
+        && lexical
+            .as_deref()
+            .is_none_or(|lex| !path_eq_platform(&canon_str, lex))
     {
-        out.push(canonical);
+        out.push(canon_str);
     }
-    out.push(lexical);
+    if let Some(lex) = lexical {
+        out.push(lex);
+    }
     out
 }
 
-fn allow_cwd_canonical(cwd: &Path) -> Option<PathBuf> {
-    if !cwd.is_absolute() || cwd.components().any(|c| matches!(c, Component::ParentDir)) {
+fn allow_cwd_canonical(cwd: &Path) -> Option<(PathBuf, String)> {
+    if !is_allowed_local_disk_path(cwd)
+        || cwd.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return None;
     }
-    let canonical = fs::canonicalize(cwd).ok()?;
-    let meta = fs::metadata(&canonical).ok()?;
-    meta.is_dir().then_some(canonical)
+    if cfg!(windows) && cwd.to_str().is_none_or(has_ntfs_ads) {
+        return None;
+    }
+    let canonical_raw = fs::canonicalize(cwd).ok()?;
+    if !is_allowed_local_disk_path(&canonical_raw) {
+        return None;
+    }
+    let meta = fs::metadata(&canonical_raw).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let canonical = strip_verbatim_disk(canonical_raw);
+    let normalized = normalize_path_for_glob(&canonical, false)?;
+    Some((canonical, normalized))
 }
 
 fn is_safe_repo_id(repo_id: &str) -> bool {
@@ -417,11 +734,13 @@ impl CompiledPolicyRules {
         let mut path_rules = Vec::with_capacity(policy.path_rules().len());
         for (idx, rule) in policy.path_rules().iter().enumerate() {
             validate_rule_lists(rule, "path_rules", idx)?;
-            let (expanded, home_base) = expand_path_pattern(rule.pattern(), "path_rules")?;
-            path_rules.push((
-                idx,
-                compile_path_variants(&expanded, home_base.as_deref(), idx)?,
-            ));
+            let mut variants = Vec::new();
+            for (expanded, home_base) in
+                expand_path_patterns_for_deny(rule.pattern(), "path_rules")?
+            {
+                variants.extend(compile_path_variants(&expanded, home_base.as_deref(), idx)?);
+            }
+            path_rules.push((idx, variants));
         }
 
         let mut allow_repos = Vec::with_capacity(policy.allow_repos().len());
@@ -455,7 +774,7 @@ impl CompiledPolicyRules {
         let Some(cwd) = session.cwd.filter(|p| !p.as_os_str().is_empty()) else {
             return false;
         };
-        let Some(canonical) = allow_cwd_canonical(cwd) else {
+        let Some((canonical, canonical_norm)) = allow_cwd_canonical(cwd) else {
             return false;
         };
         if let Some(native) = session.native_repo_id.filter(|s| !s.is_empty())
@@ -485,7 +804,7 @@ impl CompiledPolicyRules {
         if self.allow_paths.is_empty() {
             return false;
         }
-        self.allow_paths.iter().any(|m| m.is_match(&canonical))
+        self.allow_paths.iter().any(|m| m.is_match(&canonical_norm))
     }
 
     /// Materialize all matching `repo_rules`, `path_rules`, and optional default-deny allowlist
@@ -498,12 +817,16 @@ impl CompiledPolicyRules {
     ) -> Result<ArchivePolicy, AdapterError> {
         let mut matched: Vec<&PolicyRule> = Vec::new();
         let mut all_repos: Vec<String> = Vec::new();
-        let mut all_candidates: Vec<PathBuf> = Vec::new();
+        let mut all_candidates: Vec<String> = Vec::new();
+        let mut hostile_denylist_cwd = false;
         for sess in sessions {
             if let Some(repo) = sess.native_repo_id.filter(|s| !s.is_empty()) {
                 all_repos.push(repo.to_owned());
             }
             if let Some(cwd) = sess.cwd.filter(|p| !p.as_os_str().is_empty()) {
+                if !self.path_rules.is_empty() && is_hostile_cwd_for_denylist(cwd) {
+                    hostile_denylist_cwd = true;
+                }
                 all_repos.extend(inspect_cwd_origins(cwd).repo_ids);
                 all_candidates.extend(deny_cwd_candidates(cwd));
             }
@@ -529,9 +852,11 @@ impl CompiledPolicyRules {
                 && sessions
                     .iter()
                     .all(|sess| self.session_passes_allowlist(sess)));
-        policy
-            .materialize_resolution(&matched, allowlist_passed)
-            .map_err(Into::into)
+        let materialized = policy.materialize_resolution(&matched, allowlist_passed)?;
+        if hostile_denylist_cwd {
+            return materialized.escalate_client_nda().map_err(Into::into);
+        }
+        Ok(materialized)
     }
 
     fn unmatched_vetoes_rights(

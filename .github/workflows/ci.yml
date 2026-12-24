@@ -6,7 +6,7 @@ name: CI
   pull_request:
   workflow_call:
     inputs:
-      skip_macos:
+      skip_platform_checks:
         type: boolean
         default: false
 
@@ -76,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(format('{0}', inputs.skip_macos) == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-15"]') }}
+        os: ${{ fromJSON(format('{0}', inputs.skip_platform_checks) == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-26", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -94,12 +94,26 @@ jobs:
       - run: cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
       - if: matrix.os == 'ubuntu-latest'
         run: cargo run --locked -p tv-spec --bin emit-schemas -- --check
-      - env:
+      - if: matrix.os != 'windows-latest'
+        env:
           INSTA_UPDATE: "no"
         run: |
           cargo nextest run --profile ci --locked --workspace
           cargo test --locked --workspace --doc
           cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+      - if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          INSTA_UPDATE: "no"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:HOME -ErrorAction SilentlyContinue
+          cargo nextest run --profile ci --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   msrv:
     needs: changes
@@ -191,6 +205,22 @@ jobs:
           sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].each { |f| YAML.load_file(f) }'
           zizmor --min-severity medium .github/workflows/
+      - name: Check Windows installer PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path -LiteralPath 'install.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            foreach ($err in $errors) {
+              Write-Error $err.ToString()
+            }
+            exit 1
+          }
       - name: Check tracked Markdown links and anchors
         shell: python
         run: |
