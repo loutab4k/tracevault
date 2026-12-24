@@ -112,10 +112,6 @@ detect_target() {
 		[ "$libc" != "musl" ] || fail "musl is not supported on macOS"
 		printf 'aarch64-apple-darwin'
 		;;
-	Darwin:x86_64)
-		[ "$libc" != "musl" ] || fail "musl is not supported on macOS"
-		printf 'x86_64-apple-darwin'
-		;;
 	Linux:aarch64 | Linux:arm64)
 		[ "$libc" != "musl" ] || fail "musl builds are published for Linux x86_64 only"
 		printf 'aarch64-unknown-linux-gnu'

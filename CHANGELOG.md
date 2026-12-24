@@ -4,6 +4,10 @@ All notable changes to TraceVault are documented here following [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- **Release targets:** Dropped Intel macOS (`x86_64-apple-darwin`) from future release builds, Homebrew formula templates, and `install.sh` (Apple Silicon `aarch64-apple-darwin` plus Linux `x86_64-gnu`, `aarch64-gnu`, and `x86_64-musl` remain).
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

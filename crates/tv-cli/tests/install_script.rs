@@ -60,11 +60,7 @@ fn build_tar_gz(dir: &Path, archive_path: &Path, members: &[&str]) -> TestResult
 
 fn fake_target() -> &'static str {
     if cfg!(target_os = "macos") {
-        if cfg!(target_arch = "aarch64") {
-            "aarch64-apple-darwin"
-        } else {
-            "x86_64-apple-darwin"
-        }
+        "aarch64-apple-darwin"
     } else if cfg!(target_arch = "aarch64") {
         "aarch64-unknown-linux-gnu"
     } else {
@@ -385,6 +381,11 @@ fn install_script_rejects_bad_archives_and_platforms() -> TestResult {
             .status
             .success()
     );
+    write_exec(
+        &uname_env.bin.join("uname"),
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Darwin; else echo x86_64; fi\n",
+    )?;
+    assert!(!uname_env.run(&[])?.status.success());
     write_exec(
         &uname_env.bin.join("uname"),
         "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo FreeBSD; else echo amd64; fi\n",

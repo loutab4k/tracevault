@@ -29,8 +29,6 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -131,7 +129,6 @@ jobs:
           dist = Path("dist")
           platforms = {
               "MACOS_ARM64": "aarch64-apple-darwin",
-              "MACOS_X86_64": "x86_64-apple-darwin",
               "LINUX_ARM64": "aarch64-unknown-linux-gnu",
               "LINUX_X86_64": "x86_64-unknown-linux-gnu",
           }
