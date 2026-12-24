@@ -249,7 +249,7 @@ jobs:
                   raise SystemExit(f"{path}: exceeds 1000 lines")
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: actionlint, zizmor
+          tool: zizmor
       - name: Check installer shell, Homebrew formula and workflow security
         run: |
           sh -n install.sh
@@ -258,7 +258,9 @@ jobs:
           sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c
           ruby -ryaml -e 'Dir[".github/{workflows,actions/*}/*.yml", ".dive-ci"].each { |f| YAML.load_file(f) }'
           python3 -c 'import tomllib; tomllib.load(open("osv-scanner.toml", "rb"))'
-          actionlint .github/workflows/*.yml
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            .github/workflows/*.yml
           zizmor --min-severity medium .github/
       - name: Check Windows installer PowerShell syntax
         shell: pwsh
