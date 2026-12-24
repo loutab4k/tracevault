@@ -4322,7 +4322,7 @@ dependencies = [
 
 [[package]]
 name = "tv-adapters"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "tv-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -4372,7 +4372,7 @@ dependencies = [
 
 [[package]]
 name = "tv-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "blake3",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "tv-export"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4419,7 +4419,7 @@ dependencies = [
 
 [[package]]
 name = "tv-gateway"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "rmcp",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "tv-improve"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "insta",
@@ -4451,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "tv-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -4467,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "tv-redact"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "proptest",
@@ -4478,7 +4478,7 @@ dependencies = [
 
 [[package]]
 name = "tv-spec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "schemars",
@@ -4490,7 +4490,7 @@ dependencies = [
 
 [[package]]
 name = "tv-vault"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "age",
  "blake3",

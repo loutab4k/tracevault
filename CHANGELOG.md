@@ -4,9 +4,15 @@ All notable changes to TraceVault are documented here following [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
 ### Changed
 
-- **Release targets:** Dropped Intel macOS (`x86_64-apple-darwin`) from future release builds, Homebrew formula templates, and `install.sh` (Apple Silicon `aarch64-apple-darwin` plus Linux `x86_64-gnu`, `aarch64-gnu`, and `x86_64-musl` remain).
+- **Release targets:** Dropped Intel macOS (`x86_64-apple-darwin`) from release builds, Homebrew formula templates, and `install.sh` (Apple Silicon `aarch64-apple-darwin` plus Linux `x86_64-gnu`, `aarch64-gnu`, and `x86_64-musl` remain).
+
+### Fixed
+
+- **Release workflow:** Fixed tag-to-commit verification in `.github/workflows/release.yml` to query `commits/refs/tags/<tag>` on the GitHub API.
 
 ## [0.2.0] - 2026-12-24
 
