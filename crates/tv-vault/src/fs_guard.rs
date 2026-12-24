@@ -132,11 +132,9 @@ impl From<io::Error> for VaultError {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
     File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -154,13 +152,11 @@ pub(crate) fn check_identity(expected: &Metadata, opened: &File) -> io::Result<(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn private_file(file: &File) -> io::Result<()> {
-    #[cfg(unix)]
     if file.metadata()?.mode() & 0o7777 != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
-    let _ = file;
     Ok(())
 }
 
@@ -184,7 +180,9 @@ fn directory_metadata(path: &Path, create: bool) -> io::Result<Metadata> {
         Err(e) if create && e.kind() == ErrorKind::NotFound => {
             let builder = private_dir_builder();
             match builder.create(path) {
-                Ok(()) => {
+                Ok(()) =>
+                {
+                    #[cfg(unix)]
                     if let Some(parent) = path.parent() {
                         sync_directory(parent)?;
                     }

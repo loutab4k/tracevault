@@ -6,9 +6,9 @@ use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 
-use crate::fs_guard::{
-    FsRoot, check_identity, file_metadata, open_regular_readonly, private_file, sync_directory,
-};
+use crate::fs_guard::{FsRoot, check_identity, file_metadata, open_regular_readonly};
+#[cfg(unix)]
+use crate::fs_guard::{private_file, sync_directory};
 use crate::store::{Entry, Store, VAULT_META_PATH, parse_meta};
 use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path, proof_rel_path};
 
@@ -94,6 +94,7 @@ impl LocalFsVault {
         let tmp = self.root.directory(Path::new(".tmp"), true)?;
         let mut staged = NamedTempFile::new_in(&tmp)?;
         self.root.directory(Path::new(".tmp"), false)?;
+        #[cfg(unix)]
         private_file(staged.as_file())?;
         staged.write_all(data)?;
         staged.as_file().sync_all()?;
@@ -134,6 +135,7 @@ impl LocalFsVault {
         check_identity(&meta, &file)?;
         let current = file_metadata(&self.root.entry(rel, false)?)?.ok_or(ErrorKind::NotFound)?;
         check_identity(&current, &file)?;
+        #[cfg(unix)]
         private_file(&file)?;
         Ok((file, current))
     }
@@ -143,7 +145,10 @@ impl LocalFsVault {
         let parent = path
             .parent()
             .ok_or_else(|| VaultError::Backend("missing vault parent".into()))?;
+        #[cfg(unix)]
         sync_directory(parent)?;
+        #[cfg(not(unix))]
+        let _ = parent;
         Ok(())
     }
 
@@ -225,6 +230,7 @@ impl LocalFsVault {
         }
         let mut staged = NamedTempFile::new_in(&tmp)?;
         self.root.directory(Path::new(".tmp"), false)?;
+        #[cfg(unix)]
         private_file(staged.as_file())?;
         staged.write_all(data)?;
         staged.as_file().sync_all()?;
