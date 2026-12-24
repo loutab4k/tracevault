@@ -109,7 +109,9 @@ fn create_zip_fixture(
            $ls.Dispose()\n\
            {extra_ps}\n\
          }} finally {{ $z.Dispose() }}\n\
-         (Get-FileHash -LiteralPath '{}' -Algorithm SHA256).Hash.ToLowerInvariant()\n",
+         $sha = [System.Security.Cryptography.SHA256]::Create()\n\
+         $fs = [System.IO.File]::OpenRead('{}')\n\
+         try {{ [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant() }} finally {{ $fs.Dispose(); $sha.Dispose() }}\n",
         zip_path.display().to_string().replace('\'', "''"),
         bin_path.display().to_string().replace('\'', "''"),
         zip_path.display().to_string().replace('\'', "''"),

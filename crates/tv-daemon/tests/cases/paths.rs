@@ -87,9 +87,14 @@ fn rejected_secondary_configuration_creates_no_directories() -> Result {
         (other.join("sec"), "   "),
         (other.join("../sec"), "backup"),
     ] {
-        cfg.secondary_dir = Some(dir);
+        cfg.secondary_dir = Some(dir.clone());
         cfg.secondary_backend_id = id.into();
-        assert!(DaemonState::from_config(&cfg).is_err());
+        let res = DaemonState::from_config(&cfg);
+        assert!(
+            res.is_err(),
+            "expected err for dir={dir:?} id={id:?} vault_dir={:?}",
+            cfg.vault_dir
+        );
         assert!(!nested.try_exists()?);
         assert!(!other.try_exists()?);
     }

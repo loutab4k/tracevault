@@ -12,6 +12,48 @@ use crate::fs_guard::{private_file, sync_directory};
 use crate::store::{Entry, Store, VAULT_META_PATH, parse_meta};
 use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path, proof_rel_path};
 
+#[cfg(windows)]
+fn persist_file(
+    mut staged: NamedTempFile,
+    path: &Path,
+    noclobber: bool,
+) -> Result<File, tempfile::PersistError> {
+    const MAX_ATTEMPTS: u32 = 12;
+    let mut attempt = 0_u32;
+    loop {
+        let res = if noclobber {
+            staged.persist_noclobber(path)
+        } else {
+            staged.persist(path)
+        };
+        match res {
+            Ok(file) => return Ok(file),
+            Err(err)
+                if attempt + 1 < MAX_ATTEMPTS
+                    && matches!(err.error.raw_os_error(), Some(5 | 32)) =>
+            {
+                attempt += 1;
+                staged = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn persist_file(
+    staged: NamedTempFile,
+    path: &Path,
+    noclobber: bool,
+) -> Result<File, tempfile::PersistError> {
+    if noclobber {
+        staged.persist_noclobber(path)
+    } else {
+        staged.persist(path)
+    }
+}
+
 /// A dedicated filesystem CAS. Its futures perform blocking filesystem I/O when polled.
 #[derive(Debug, Clone)]
 pub struct LocalFsVault {
@@ -112,11 +154,7 @@ impl LocalFsVault {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(VaultError::from(e)),
             }
-            if if_absent {
-                staged.persist_noclobber(&path)
-            } else {
-                staged.persist(&path)
-            }
+            persist_file(staged, &path, if_absent)
         };
         match installed {
             Ok(_) => {
@@ -243,11 +281,7 @@ impl LocalFsVault {
             check_identity(&temp_meta, staged.as_file())?;
             self.root.entry(&rel, false)?;
             file_metadata(&path)?;
-            if matches!(entry, Entry::Meta) || immutable {
-                staged.persist_noclobber(&path)
-            } else {
-                staged.persist(&path)
-            }
+            persist_file(staged, &path, matches!(entry, Entry::Meta) || immutable)
         };
         match installed {
             Ok(_) => self.sync_parent(&rel),

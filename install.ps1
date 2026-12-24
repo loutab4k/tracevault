@@ -288,6 +288,19 @@ function Invoke-StrictHttps {
     Fail 'too many HTTPS redirects'
 }
 
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant())
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Get-ExpectedSha256 {
     param(
         [Parameter(Mandatory = $true)][string]$SumsPath,
@@ -377,7 +390,7 @@ try {
     }
 
     $expectedSha = Get-ExpectedSha256 -SumsPath $sumsPath -ArchiveName $archive
-    $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualSha = Get-Sha256Hex -LiteralPath $archivePath
     if ($actualSha -cne $expectedSha) {
         Fail "SHA-256 checksum mismatch for $archive"
     }
