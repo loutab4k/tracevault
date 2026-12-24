@@ -4,6 +4,12 @@ All notable changes to TraceVault are documented here following [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
+### Fixed
+
+- **Windows release PE/PDB isolation lookup:** Locate `llvm-pdbutil.exe` from `PATH`, preinstalled `C:\Program Files\LLVM\bin`, or Visual Studio LLVM tools (instead of Rust's `llvm-tools` sysroot, which does not bundle `llvm-pdbutil`), and verify `llvm-pdbutil` availability inside `checks (windows-latest)`.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added
