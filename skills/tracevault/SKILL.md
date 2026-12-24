@@ -5,7 +5,7 @@ license: Apache-2.0
 compatibility: Requires the tracevault CLI or a configured TraceVault read-only MCP server (stdio or HTTP).
 metadata:
   author: loutab4k
-  version: "0.2.2"
+  version: "0.2.3"
 ---
 
 # TraceVault

@@ -55,7 +55,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
       - run: |
           if [[ "$TARGET" == "x86_64-pc-windows-msvc" ]]; then
-            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component llvm-tools --target "$TARGET" --no-self-update
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target "$TARGET" --no-self-update
           else
             rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
           fi
@@ -132,15 +132,21 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python -c @'
-          import os, subprocess, sys
+          import glob, os, shutil, subprocess, sys
           from pathlib import Path
 
           target = os.environ["TARGET"]
           rel = Path("target") / target / "release"
           sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
-          pdbutil = sysroot / "lib" / "rustlib" / target / "bin" / "llvm-pdbutil.exe"
-          if not pdbutil.is_file():
-              raise SystemExit(f"missing llvm-pdbutil at {pdbutil}")
+          candidates = [
+              shutil.which("llvm-pdbutil"),
+              r"C:\Program Files\LLVM\bin\llvm-pdbutil.exe",
+              *sorted(glob.glob(r"C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\llvm-pdbutil.exe")),
+              str(sysroot / "lib" / "rustlib" / target / "bin" / "llvm-pdbutil.exe"),
+          ]
+          pdbutil = next((Path(c) for c in candidates if c and Path(c).is_file()), None)
+          if pdbutil is None:
+              raise SystemExit(f"missing llvm-pdbutil; searched: {candidates}")
 
           def check_files(stem):
               exe = rel / f"{stem}.exe"
