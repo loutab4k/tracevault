@@ -1,0 +1,102 @@
+name: Nightly Assurance
+
+"on":
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos-nightly:
+    name: nightly (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-macos
+        with:
+          cache-key: macos-26
+
+  macos-nightly-fallback:
+    name: nightly (macos-15 fallback)
+    needs: macos-nightly
+    if: >-
+      always()
+      && needs.macos-nightly.result == 'cancelled'
+      && needs.macos-nightly.outputs.started != 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-macos
+        with:
+          cache-key: macos-15
+
+  mutants:
+    name: mutation testing (security spec)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-mutants
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold, nextest, cargo-mutants
+      - run: |
+          cargo mutants --cargo-arg --locked --test-tool nextest --timeout 60 \
+            -p tv-spec -f crates/tv-spec/src/local_path.rs -f crates/tv-spec/src/policy.rs
+
+  coverage:
+    name: coverage summary
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-coverage
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: nextest, cargo-llvm-cov
+      - run: |
+          cargo llvm-cov nextest --profile ci --locked --workspace --summary-only | tee "$RUNNER_TEMP/cov.txt"
+          {
+            echo "## Workspace Coverage"
+            echo '```text'
+            tail -n 30 "$RUNNER_TEMP/cov.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

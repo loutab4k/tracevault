@@ -43,7 +43,10 @@ async fn opaque_replication_binds_proof_to_verified_ciphertexts() -> Result {
     let rev = RevisionNumber::new(1)?;
     let encrypted = store.get_ref(&id, rev)?;
     assert_eq!(
-        fs::read(secondary.join(tv_vault::ref_rel_path(&id, rev)))?,
+        fs::read(tv_spec::join_rel_components(
+            &secondary,
+            &tv_vault::ref_rel_path(&id, rev)
+        ))?,
         encrypted
     );
     let decoded: CaseManifest = serde_json::from_slice(&keys.decrypt_sanitized(&encrypted)?)?;
@@ -51,8 +54,8 @@ async fn opaque_replication_binds_proof_to_verified_ciphertexts() -> Result {
         let domain = tv_vault::domain_for_staged_path(rel)?;
         let file = tv_vault::object_rel_path(domain, digest);
         assert_eq!(
-            fs::read(secondary.join(&file))?,
-            fs::read(cfg.vault_dir.join(&file))?
+            fs::read(tv_spec::join_rel_components(&secondary, &file))?,
+            fs::read(tv_spec::join_rel_components(&cfg.vault_dir, &file))?
         );
     }
     let primary = LocalFsVault::open_existing(&cfg.vault_dir)?;

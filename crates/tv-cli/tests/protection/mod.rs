@@ -50,11 +50,17 @@ async fn cli_enforces_repo_policy_exclusive_flags_corrupt_cas_recovery_and_tampe
 
     let claude_proj = tmp.path().join("claude/client-proj");
     fs::create_dir_all(&claude_proj)?;
-    let claude_jsonl = format!(
-        "{{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"{}\",\"timestamp\":\"2026-12-03T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"NDA workflow check\"}}}}\n",
-        repo_dir.display()
-    );
-    fs::write(claude_proj.join("sess-nda.jsonl"), claude_jsonl)?;
+    let claude_event = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "cwd": repo_dir.to_string_lossy(),
+        "timestamp": "2026-12-03T10:00:00Z",
+        "message": {"role": "user", "content": "NDA workflow check"}
+    });
+    fs::write(
+        claude_proj.join("sess-nda.jsonl"),
+        format!("{claude_event}\n"),
+    )?;
 
     let both_sources = run_from_args([
         "tracevault",

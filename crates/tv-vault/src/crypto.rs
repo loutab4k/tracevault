@@ -9,7 +9,9 @@ use bytes::Bytes;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::cas::{compress_into, decompress_bounded};
-use crate::fs_guard::{check_identity, file_metadata, private_file, sync_directory};
+use crate::fs_guard::{check_identity, file_metadata};
+#[cfg(unix)]
+use crate::fs_guard::{private_file, sync_directory};
 use crate::{SanitizedKeyRing, VaultError};
 
 #[cfg(feature = "raw-custody")]
@@ -151,6 +153,7 @@ fn save_identity_file_0600(identity: &Identity, path: &Path) -> Result<(), Vault
     }
 
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
     private_file(staged.as_file())?;
     writeln!(staged, "# public key: {}", identity.to_public())?;
     writeln!(staged, "{}", identity.to_string().expose_secret())?;
@@ -163,6 +166,7 @@ fn save_identity_file_0600(identity: &Identity, path: &Path) -> Result<(), Vault
     staged
         .persist(path)
         .map_err(|e| VaultError::from(e.error))?;
+    #[cfg(unix)]
     sync_directory(parent)?;
     Ok(())
 }

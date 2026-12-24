@@ -4,13 +4,25 @@ use tv_index::directory::{MissingDirectory, checked_directory};
 
 use super::{CommandResult, failure, invalid_argument};
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let a_norm = a.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let b_norm = b.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let a_path = Path::new(&a_norm);
+        let b_path = Path::new(&b_norm);
+        a_path.starts_with(b_path) || b_path.starts_with(a_path)
+    } else {
+        a.starts_with(b) || b.starts_with(a)
+    }
+}
+
 pub(super) fn separate_destination(primary: &Path, secondary: &Path) -> CommandResult<PathBuf> {
     let dest = checked_directory(secondary, MissingDirectory::Allow).map_err(invalid_argument)?;
-    let source = primary.canonicalize().map_err(failure)?;
+    let source = tv_spec::strip_verbatim_disk(primary.canonicalize().map_err(failure)?);
     if primary.to_str().is_none() || dest.to_str().is_none() {
         return Err(invalid_argument("vault directories must use UTF-8 paths"));
     }
-    if source.starts_with(&dest) || dest.starts_with(&source) {
+    if paths_overlap(&source, &dest) {
         return Err(invalid_argument(
             "primary and secondary vault directories must not overlap",
         ));

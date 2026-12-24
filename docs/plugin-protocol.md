@@ -16,7 +16,7 @@ The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process
 
 ## Discovery and selection
 
-Name the executable `tracevault-adapter-<name>`, where `<name>` matches `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli`, and `zed` for built-in adapters. On Unix, the target must be a regular file with at least one execute bit set. File metadata follows symlinks.
+Name the executable `tracevault-adapter-<name>` (on Windows, `tracevault-adapter-<name>.exe`, `.cmd`, or `.bat`; `.exe` is recommended and takes priority over `.cmd`/`.bat`), where `<name>` matches `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli`, and `zed` for built-in adapters. On Unix, the target must be a regular file with at least one execute bit set; on Windows, only `.exe`/`.cmd`/`.bat` files in absolute local-disk `PATH` entries are discovered. File metadata follows symlinks.
 
 - **PATH auto-discovery:** [`discover_plugin_adapters`](../crates/tv-adapters/src/plugin.rs) scans directories in `PATH` order, skipping unreadable entries and non-UTF-8 filenames, keeping the first valid executable per name, and sorting results by name.
 - **Health check (`tracevault doctor`):** [Doctor](../crates/tv-cli/src/doctor.rs) skips reserved names and lists other plugins as `plugin:<name>` without executing them or enumerating their sessions.
@@ -53,14 +53,14 @@ Write UTF-8 newline-delimited JSON (NDJSON) to stdout, one object per nonblank l
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `native_id` | `string` | Yes | Session identifier. `discover` does not apply `load`'s ID checks—emit only IDs that `load` can accept. |
+| `native_id` | `string` | Yes | Session identifier (`1–256` bytes from `[A-Za-z0-9._:@+-]`, not starting with `-` or `/`). Enforced in both `discover` and `load`. |
 | `title` | `string` | Yes | Session title. |
 | `cwd` | `string \| null` | No | Working directory path string or `null`. |
 | `updated_at` | `string` | No | Defaults to `""` when omitted; must be a string (not `null`) when supplied. |
 
 ## `load <native_id>`
 
-The adapter passes `<native_id>` as a single argument and rejects an empty ID, a leading hyphen (`-`), or a NUL byte (`\0`) before spawning the executable.
+The adapter passes `<native_id>` as a single argument and enforces the strict `[A-Za-z0-9._:@+-]` allowlist (`1–256` bytes, no leading `-` or `/`) before spawning the executable.
 
 Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exactly equals that argument:
 
@@ -162,7 +162,7 @@ The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a re
 | --- | --- | --- |
 | **stdout** | `32 MiB` per invocation | Hard cap across the entire response. Exceeding it terminates the plugin and fails the call, including for multi-line `discover` output. |
 | **stderr** | `64 KiB` captured | Capture stops at `64 KiB`. A nonzero exit fails the call; the CLI replaces raw plugin error text with a generic diagnostic so stderr cannot leak sensitive input. Keep diagnostics concise and free of private information. |
-| **Timeout & process groups** | `30 seconds` (default) | On Unix, each plugin runs in its own process group (`process_group(0)`). Stdout and stderr are received over channels with `recv_timeout` against a single overall deadline, so even a fast-exiting child whose background descendant keeps pipes open cannot hang the adapter. On timeout or error, the adapter sends `SIGKILL` to the entire Unix process group (`kill -KILL -- -<pid>`), kills the direct child, and reaps it. Rust callers can override the deadline via `PluginAdapter::with_timeout`; there is no CLI override. |
+| **Timeout & process groups** | `30 seconds` (default) | On Unix, each plugin runs in its own process group (`process_group(0)`). Stdout and stderr are received over channels with `recv_timeout` against a single overall deadline, so even a fast-exiting child whose background descendant keeps pipes open cannot hang the adapter. On timeout or error, the adapter sends `SIGKILL` to the entire Unix process group (`kill -KILL -- -<pid>`), or on Windows invokes `taskkill.exe /T /F /PID <pid>` from `SystemRoot\System32`, then kills and reaps the direct child. Rust callers can override the deadline via `PluginAdapter::with_timeout`; there is no CLI override. |
 
 > [!NOTE]
 > Even with process-group cleanup on timeout, well-behaved plugins should still close inherited pipes or avoid leaving detached background descendants so `discover` and `load` finish promptly without waiting for the 30-second deadline.

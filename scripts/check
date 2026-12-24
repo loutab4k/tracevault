@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+MODE="fast"
+for arg in "$@"; do
+  case "$arg" in
+    --fast|--pre-push) MODE="fast" ;;
+    --deep) MODE="deep" ;;
+    -h|--help)
+      echo "Usage: scripts/check [--fast|--pre-push|--deep]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${RUSTC_WRAPPER:-}" ]] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER=sccache
+fi
+export INSTA_UPDATE="no"
+
+step() {
+  printf '\n==> %s\n' "$1"
+}
+
+warn_skip() {
+  printf 'SKIP: %s not installed\n' "$1" >&2
+}
+
+step "Rust formatting, clippy, and schema sync"
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
+cargo run --locked -p tv-spec --bin emit-schemas -- --check
+
+step "Workspace test suite (nextest + doctests + raw-custody)"
+if command -v cargo-nextest >/dev/null 2>&1; then
+  cargo nextest run --profile ci --locked --workspace
+  cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+else
+  cargo test --locked --workspace
+  cargo test --locked -p tv-vault --features raw-custody
+fi
+cargo test --locked --workspace --doc
+
+step "Static hygiene, shell, workflows, and Markdown links"
+python3 - <<'PY'
+import re, subprocess, tomllib
+from pathlib import Path
+from urllib.parse import unquote
+
+root = Path(".").resolve()
+forbidden = re.compile(
+    rb"\bunsafe\b|#\s*!?\s*\[\s*(?:cfg_attr\b[^\]]*,\s*)?(?:r#)?(?:allow|expect)\b"
+    rb"|(?:\[|,|\*/|\n)[^\S\r\n]*(?:r#)?(?:allow|expect)\s*(?:\(|/\*|//)"
+)
+secret = re.compile(
+    rb"AIzaSy|xox[baprs]-|sk-proj-[A-Za-z0-9]|sk-ant-[A-Za-z0-9]"
+    rb"|gh[pousr]_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9]"
+    rb"|AGE-SECRET-KEY-[0-9A-Z]"
+)
+for path in sorted((root / "crates").rglob("*")):
+    if path.is_symlink():
+        raise SystemExit(f"{path}: refusing to scan symlink")
+    if not path.is_file():
+        continue
+    source = path.read_bytes()
+    if m := secret.search(source):
+        line = source.count(b"\n", 0, m.start()) + 1
+        raise SystemExit(f"{path}:{line}: literal provider secret prefix")
+    if path.suffix != ".rs":
+        continue
+    if m := forbidden.search(source):
+        line = source.count(b"\n", 0, m.start()) + 1
+        raise SystemExit(f"{path}:{line}: unsafe or lint suppression")
+    if path.parts[len(root.parts) + 2 : len(root.parts) + 3] == ("src",) and len(source.splitlines()) > 1000:
+        raise SystemExit(f"{path}: exceeds 1000 lines")
+
+tomllib.load(open(root / "osv-scanner.toml", "rb"))
+
+docs = sorted(root / p for p in subprocess.check_output(["git", "ls-files", "*.md"], text=True).splitlines() if p)
+link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
+heading_re = re.compile(r'^#{1,6}\s+(.+?)\s*$', re.MULTILINE)
+fence_re = re.compile(r'(?:```.*?```|~~~.*?~~~)', re.DOTALL)
+code_re = re.compile(r'`[^`\n]*`')
+
+def strip_code(text: str) -> str:
+    return code_re.sub('', fence_re.sub('', text))
+
+def slugify(h: str) -> str:
+    h = re.sub(r'`([^`]*)`', r'\1', h)
+    h = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', h)
+    h = h.strip().lower()
+    h = re.sub(r'[^\w\s-]', '', h)
+    return re.sub(r'\s+', '-', h)
+
+cache = {}
+def anchors(path: Path):
+    if path not in cache:
+        text = fence_re.sub('', path.read_text(encoding='utf-8'))
+        counts, out = {}, set()
+        for m in heading_re.finditer(text):
+            base = slugify(m.group(1))
+            n = counts.get(base, 0)
+            counts[base] = n + 1
+            out.add(base if n == 0 else f"{base}-{n}")
+        cache[path] = out
+    return cache[path]
+
+errors = []
+for md in docs:
+    text = strip_code(md.read_text(encoding='utf-8'))
+    for m in link_re.finditer(text):
+        parts = m.group(1).strip().split()
+        if not parts:
+            errors.append(f"{md.relative_to(root)}: empty link target")
+            continue
+        raw = parts[0]
+        if raw.startswith(('http://', 'https://', 'mailto:')):
+            continue
+        target_part, _, frag = raw.partition('#')
+        target = md if not target_part else (md.parent / unquote(target_part)).resolve()
+        if not target.is_relative_to(root):
+            errors.append(f"{md.relative_to(root)}: link escapes repository -> {raw}")
+        elif not target.exists():
+            errors.append(f"{md.relative_to(root)}: broken link -> {raw}")
+        elif frag and target.is_file() and target.suffix == '.md' and frag not in anchors(target):
+            errors.append(f"{md.relative_to(root)}: missing anchor #{frag} in {target.relative_to(root)}")
+if errors:
+    raise SystemExit("\n".join(errors))
+print("Hygiene and Markdown links OK")
+PY
+
+sh -n install.sh
+bash -n scripts/check scripts/setup-hooks .githooks/pre-push
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck install.sh scripts/check scripts/setup-hooks .githooks/pre-push
+else
+  warn_skip shellcheck
+fi
+sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c >/dev/null
+ruby -ryaml -e 'Dir[".github/{workflows,actions/*}/*.yml", ".dive-ci"].each { |f| YAML.load_file(f) }'
+if command -v actionlint >/dev/null 2>&1; then
+  actionlint .github/workflows/*.yml
+else
+  warn_skip actionlint
+fi
+if command -v zizmor >/dev/null 2>&1; then
+  zizmor --min-severity medium .github/
+else
+  warn_skip zizmor
+fi
+
+step "Dependency and vulnerability audits"
+if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny --locked --all-features check advisories bans licenses sources
+else
+  warn_skip cargo-deny
+fi
+if command -v osv-scanner >/dev/null 2>&1; then
+  osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock
+else
+  warn_skip osv-scanner
+fi
+
+if command -v duckdb >/dev/null 2>&1; then
+  step "Independent DuckDB Parquet export verification"
+  cargo build --locked -p tv-cli --bin tracevault
+  python3 - <<'PY'
+import json, os, subprocess, tempfile
+from pathlib import Path
+
+root = Path(".").resolve()
+cli = root / "target" / "debug" / "tracevault"
+inputs = root / "fixtures" / "t3-codex-basic" / "inputs"
+
+with tempfile.TemporaryDirectory(prefix="tv-duckdb-") as td:
+    tmp = Path(td)
+    env = {
+        **os.environ,
+        "HOME": str(tmp),
+        "XDG_DATA_HOME": str(tmp / "xdg"),
+    }
+    def run_json(*args):
+        out = subprocess.check_output(
+            [str(cli), "--vault-home", str(tmp / "home"), "--json", *args],
+            env=env,
+            text=True,
+        )
+        return json.loads(out)
+
+    collected = run_json(
+        "collect",
+        "--t3-thread", "t3:fixture-0001",
+        "--t3-db", str(inputs / "t3" / "statev2.sqlite"),
+        "--codex-dir", str(inputs / "codex"),
+        "--data-rights", "own-open",
+    )
+    case_id = collected["case_id"]
+    run_json("upload-and-verify", case_id)
+    pq = tmp / "export.parquet"
+    run_json(
+        "export",
+        "--format", "parquet",
+        "--output", str(pq),
+        "--allow-rights", "own-open",
+        "--allow-export",
+        "--case-id", case_id,
+    )
+    query = (
+        f"SELECT count(*) AS rows, count(DISTINCT case_id) AS cases, "
+        f"min(case_id) AS first_case FROM read_parquet('{pq.as_posix()}');"
+    )
+    res = subprocess.check_output(["duckdb", "-json", "-c", query], text=True)
+    rows = json.loads(res)
+    if len(rows) != 1 or rows[0]["rows"] != 7 or rows[0]["cases"] != 1 or rows[0]["first_case"] != case_id:
+        raise SystemExit(f"Unexpected DuckDB Parquet query result: {rows}")
+    print(f"DuckDB Parquet check OK ({rows[0]['rows']} events, case {case_id})")
+PY
+else
+  warn_skip duckdb
+fi
+
+if [[ "$MODE" == "deep" ]]; then
+  step "Deep assurance: release isolation"
+  for package in tv-gateway tv-export tv-improve tv-daemon; do
+    cargo tree --locked -p "$package" -e features -f '{p} {f}' |
+      awk -v package="$package" '
+        /raw-custody/ { print; bad = 1 }
+        package == "tv-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+        END { exit bad || !NR }
+      '
+  done
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p tv-cli
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p tv-daemon
+  LC_ALL=C nm -C target/release/tracevault | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
+  LC_ALL=C strings target/release/tracevault | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+  LC_ALL=C nm -C target/release/tracevaultd | awk '/tv_daemon|tracevaultd/ { found = 1 } /RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !found }'
+  LC_ALL=C strings target/release/tracevaultd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+
+  if command -v cargo-llvm-cov >/dev/null 2>&1; then
+    step "Deep assurance: workspace coverage summary"
+    cargo llvm-cov nextest --profile ci --locked --workspace --summary-only
+  else
+    warn_skip cargo-llvm-cov
+  fi
+  if command -v cargo-mutants >/dev/null 2>&1; then
+    step "Deep assurance: security mutation testing"
+    cargo mutants --cargo-arg --locked --test-tool nextest --timeout 60 \
+      -p tv-spec -f crates/tv-spec/src/local_path.rs -f crates/tv-spec/src/policy.rs
+  else
+    warn_skip cargo-mutants
+  fi
+  if command -v semgrep >/dev/null 2>&1; then
+    step "Deep assurance: Semgrep security scan"
+    semgrep scan --config p/rust --error crates/
+  else
+    warn_skip semgrep
+  fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -v dive >/dev/null 2>&1; then
+    step "Deep assurance: tracevaultd container efficiency (dive)"
+    docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
+    docker run --rm tracevaultd:ci --version
+    dive --ci --ci-config .dive-ci tracevaultd:ci
+  else
+    warn_skip "docker/dive"
+  fi
+fi
+
+printf '\nALL TRACEVAULT CHECKS PASSED (%s)\n' "$MODE"

@@ -57,7 +57,7 @@ fn concurrent_cache_writers_can_publish_the_same_first_entry() -> TestResult {
     })?;
     let read = cache.read_verified(&id, revision, &rel, Some(&digest), None)?;
     assert_eq!(read.as_deref(), Some(data.as_slice()));
-    let output = cache.root().join("concurrent/rev-1/distilled");
+    let output = tv_spec::join_rel_components(cache.root(), "concurrent/rev-1/distilled");
     assert_eq!(std::fs::read_dir(output)?.count(), 1);
     assert_eq!(
         std::fs::read_dir(cache.root().join("concurrent"))?.count(),
@@ -161,10 +161,16 @@ fn verified_hits_refresh_lru_and_eviction_cleans_only_orphans() -> TestResult {
     let hot = write(first)?;
     let cold = write(other)?;
     let old = now - Duration::from_secs(7200);
-    File::open(&hot)?.set_modified(old)?;
-    File::open(&cold)?.set_modified(now - Duration::from_secs(600))?;
-    let orphan = cache.root().join("lru/.tmp-cache-orphan");
-    let active = cache.root().join("lru/.tmp-cache-active");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&hot)?
+        .set_modified(old)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cold)?
+        .set_modified(now - Duration::from_secs(600))?;
+    let orphan = tv_spec::join_rel_components(cache.root(), "lru/.tmp-cache-orphan");
+    let active = tv_spec::join_rel_components(cache.root(), "lru/.tmp-cache-active");
     File::create(&orphan)?.set_modified(old)?;
     File::create(&active)?;
     let wrong = Blake3Digest::parse("0".repeat(64))?;
@@ -183,7 +189,7 @@ fn verified_hits_refresh_lru_and_eviction_cleans_only_orphans() -> TestResult {
     let fresh = write(RevisionNumber::new(3)?)?;
     assert!(hot.exists() && fresh.exists());
     assert!(!cold.exists());
-    assert!(!cache.root().join("lru/rev-2").exists());
+    assert!(!tv_spec::join_rel_components(cache.root(), "lru/rev-2").exists());
     assert!(!orphan.exists());
     assert!(active.exists());
     Ok(())
@@ -204,13 +210,16 @@ fn cache_budget_survives_reopen_replacement_purge_and_clone() -> TestResult {
     let old = write(&SecureCache::new(root.clone(), 10)?, &id, b"old")?;
     let cache = SecureCache::new(root, 6)?;
     let cloned = cache.clone();
-    let stale = cache.root().join("cache-a/.tmp-cache-unused");
+    let stale = tv_spec::join_rel_components(cache.root(), "cache-a/.tmp-cache-unused");
     let past = SystemTime::now() - Duration::from_secs(7200);
     File::create(&stale)?.set_modified(past)?;
     let new = write(&cloned, &second, b"abc")?;
     write(&cache, &second, b"def")?;
     assert!(stale.exists() && old.exists() && new.exists());
-    File::open(&old)?.set_modified(past)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&old)?
+        .set_modified(past)?;
     write(&cloned, &second, b"abcd")?;
     assert!(!old.exists() && !stale.exists() && new.exists());
     assert!(!cache.root().join("cache-a").exists());
@@ -275,7 +284,10 @@ fn sha_and_blake_are_both_required_when_supplied_and_replacement_is_atomic() -> 
     let invalid = HexDigest64::parse("sha256", "0".repeat(64))?;
     let path = cache.write_verified_atomic(&id, rev, &rel, data, None, Some(&sha))?;
     let past = SystemTime::now() - Duration::from_secs(300);
-    File::open(&path)?.set_modified(past)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(past)?;
     let before = path.metadata()?.modified()?;
     assert!(
         cache

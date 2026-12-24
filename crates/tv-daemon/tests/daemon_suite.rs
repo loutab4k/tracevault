@@ -226,7 +226,10 @@ async fn proofs_are_bounded_json_independent_of_the_object_limit() -> Result {
         assert_eq!(server.request("PUT", &path, invalid).await?.status, 400);
     }
     let file = tv_vault::proof_rel_path(&CaseId::parse(CASE)?, RevisionNumber::new(1)?);
-    assert_eq!(fs::read(cfg.vault_dir.join(file))?.len(), 64 * 1024);
+    assert_eq!(
+        fs::read(tv_spec::join_rel_components(&cfg.vault_dir, &file))?.len(),
+        64 * 1024
+    );
     assert_eq!(server.request("PUT", &path, b"{}").await?.status, 204);
     Ok(())
 }

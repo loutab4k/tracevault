@@ -62,7 +62,7 @@ A missing symbol table, failed tool, or missing positive control makes the check
 
 ## Release attestation verification
 
-The [release workflow](.github/workflows/release.yml) generates Sigstore-backed build-provenance attestations via `actions/attest-build-provenance` for every release archive (`*.tar.gz`) and for the published `tracevaultd` GHCR container image, alongside `SHA256SUMS.txt`.
+The [release workflow](.github/workflows/release.yml) generates Sigstore-backed build-provenance attestations via `actions/attest-build-provenance` for every release archive (`*.tar.gz` and Windows `*.zip`) and for the published `tracevaultd` GHCR container image, alongside `SHA256SUMS.txt`. On Windows release builds (`x86_64-pc-windows-msvc`), isolation is verified with `llvm-pdbutil` MSF PDB symbol dumps plus UTF-8 and UTF-16LE scans across both `.exe` and `.pdb` before packaging root-only `.zip` archives without `.pdb` files.
 
 Verify a downloaded release archive before extracting or installing it:
 

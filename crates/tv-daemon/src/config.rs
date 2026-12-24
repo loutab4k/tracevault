@@ -42,7 +42,7 @@ impl DaemonConfig {
             vault_dir: vault_home.join("vault"),
             index_db: vault_home.join("index.sqlite"),
             cache_dir: vault_home.join("cache"),
-            sanitized_key: vault_home.join("keys/sanitized.agekey"),
+            sanitized_key: vault_home.join("keys").join("sanitized.agekey"),
             vault_home,
             secondary_dir: None,
             secondary_backend_id: DEFAULT_SECONDARY_ID.to_owned(),
@@ -133,7 +133,7 @@ impl DaemonArgs {
             .vault_home
             .or_else(|| env::var_os("TRACEVAULT_HOME").map(PathBuf::from))
             .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
-            .or_else(|| env::home_dir().map(|p| p.join(".local/share/tracevault")))
+            .or_else(|| env::home_dir().map(|p| p.join(".local").join("share").join("tracevault")))
             .ok_or(DaemonError::Path)?;
         let mut cfg = DaemonConfig::new(home, legacy);
         cfg.write_token = write;

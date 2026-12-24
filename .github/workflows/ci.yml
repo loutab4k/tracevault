@@ -4,9 +4,10 @@ name: CI
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   workflow_call:
     inputs:
-      skip_macos:
+      skip_platform_checks:
         type: boolean
         default: false
 
@@ -18,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  RUSTUP_TOOLCHAIN: "1.100.1"
+  RUSTUP_TOOLCHAIN: "1.101.0"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
 
@@ -64,7 +65,7 @@ jobs:
           else
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^deploy/|^Cargo\.(toml|lock)$|^crates/tv-(daemon|spec|index|vault|gateway)/|^\.github/workflows/ci\.yml$' <<<"$changed"; then
+          if grep -Eq '^deploy/|^\.dive-ci$|^Cargo\.(toml|lock)$|^crates/tv-(daemon|spec|index|vault|gateway)/|^\.github/workflows/ci\.yml$' <<<"$changed"; then
             echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "deploy_changed=false" >> "$GITHUB_OUTPUT"
@@ -76,16 +77,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(format('{0}', inputs.skip_macos) == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-15"]') }}
+        os: ${{ fromJSON(format('{0}', inputs.skip_platform_checks) == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - if: matrix.os == 'ubuntu-latest'
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: nextest, mold
+      - if: matrix.os != 'ubuntu-latest'
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: nextest
       - if: matrix.os == 'ubuntu-latest'
@@ -94,12 +103,68 @@ jobs:
       - run: cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
       - if: matrix.os == 'ubuntu-latest'
         run: cargo run --locked -p tv-spec --bin emit-schemas -- --check
-      - env:
+      - if: matrix.os != 'windows-latest'
+        env:
           INSTA_UPDATE: "no"
         run: |
           cargo nextest run --profile ci --locked --workspace
           cargo test --locked --workspace --doc
           cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+      - if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          INSTA_UPDATE: "no"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:HOME -ErrorAction SilentlyContinue
+          cargo nextest run --profile ci --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  checks-macos:
+    name: checks (macos-26)
+    needs: changes
+    if: >-
+      needs.changes.outputs.code_changed == 'true'
+      && format('{0}', inputs.skip_platform_checks) != 'true'
+      && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-macos'))
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-macos
+        with:
+          cache-key: macos-26
+
+  checks-macos-fallback:
+    name: checks (macos-15 fallback)
+    needs: [changes, checks-macos]
+    if: >-
+      always()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.code_changed == 'true'
+      && format('{0}', inputs.skip_platform_checks) != 'true'
+      && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-macos'))
+      && needs.checks-macos.result == 'cancelled'
+      && needs.checks-macos.outputs.started != 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-macos
+        with:
+          cache-key: macos-15
 
   msrv:
     needs: changes
@@ -136,8 +201,9 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-deny
+          tool: cargo-deny, osv-scanner
       - run: cargo deny --locked --all-features check advisories bans licenses sources
+      - run: osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock
 
   hygiene:
     runs-on: ubuntu-latest
@@ -187,10 +253,31 @@ jobs:
       - name: Check installer shell, Homebrew formula and workflow security
         run: |
           sh -n install.sh
-          shellcheck install.sh
+          bash -n scripts/check scripts/setup-hooks .githooks/pre-push
+          shellcheck install.sh scripts/check scripts/setup-hooks .githooks/pre-push
           sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c
-          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].each { |f| YAML.load_file(f) }'
-          zizmor --min-severity medium .github/workflows/
+          ruby -ryaml -e 'Dir[".github/{workflows,actions/*}/*.yml", ".dive-ci"].each { |f| YAML.load_file(f) }'
+          python3 -c 'import tomllib; tomllib.load(open("osv-scanner.toml", "rb"))'
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            .github/workflows/*.yml
+          zizmor --min-severity medium .github/
+      - name: Check Windows installer PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path -LiteralPath 'install.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            foreach ($err in $errors) {
+              Write-Error $err.ToString()
+            }
+            exit 1
+          }
       - name: Check tracked Markdown links and anchors
         shell: python
         run: |
@@ -258,12 +345,17 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold
       - name: Check each dependency tree in isolation
         run: |
           for package in tv-gateway tv-export tv-improve tv-daemon; do
@@ -298,13 +390,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build and smoke-test tracevaultd container
+      - name: Build, smoke-test and inspect tracevaultd container
         run: |
           docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
           docker run --rm tracevaultd:ci --version
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.dive-ci:/ci/.dive-ci:ro" \
+            wagoodman/dive@sha256:f1886e6c32c094fc41a623c1989f5cb3e48aa766da5f0be233f911fc1d85ce10 \
+            --ci --ci-config /ci/.dive-ci tracevaultd:ci
 
   ci-gate:
-    needs: [changes, hygiene, checks, msrv, cargo-deny, release-isolation, container-check]
+    needs: [changes, hygiene, checks, checks-macos, checks-macos-fallback, msrv, cargo-deny, release-isolation, container-check]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -312,11 +409,15 @@ jobs:
       - name: Verify all required CI jobs passed
         env:
           REF_TYPE: ${{ github.ref_type }}
+          MACOS_EXPECTED: ${{ needs.changes.outputs.code_changed == 'true' && format('{0}', inputs.skip_platform_checks) != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-macos')) }}
           CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
           DEPLOY_CHANGED: ${{ needs.changes.outputs.deploy_changed }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           HYGIENE_RESULT: ${{ needs.hygiene.result }}
           CHECKS_RESULT: ${{ needs.checks.result }}
+          CHECKS_MACOS_RESULT: ${{ needs.checks-macos.result }}
+          CHECKS_MACOS_STARTED: ${{ needs.checks-macos.outputs.started }}
+          CHECKS_MACOS_FALLBACK_RESULT: ${{ needs.checks-macos-fallback.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
           DENY_RESULT: ${{ needs.cargo-deny.result }}
           ISO_RESULT: ${{ needs.release-isolation.result }}
@@ -340,6 +441,7 @@ jobs:
           expect hygiene "$HYGIENE_RESULT" success
           expect_bool code_changed "$CODE_CHANGED"
           expect_bool deploy_changed "$DEPLOY_CHANGED"
+          expect_bool macos_expected "$MACOS_EXPECTED"
           code_expected=$([[ "$CODE_CHANGED" == "true" ]] && echo success || echo skipped)
           expect checks "$CHECKS_RESULT" "$code_expected"
           expect msrv "$MSRV_RESULT" "$code_expected"
@@ -348,3 +450,16 @@ jobs:
           expect release-isolation "$ISO_RESULT" "$iso_expected"
           ctr_expected=$([[ "$REF_TYPE" != "tag" && "$DEPLOY_CHANGED" == "true" ]] && echo success || echo skipped)
           expect container-check "$CONTAINER_RESULT" "$ctr_expected"
+          if [[ "$MACOS_EXPECTED" == "true" ]]; then
+            if [[ "$CHECKS_MACOS_RESULT" == "success" && "$CHECKS_MACOS_FALLBACK_RESULT" == "skipped" ]]; then
+              exit 0
+            fi
+            if [[ "$CHECKS_MACOS_RESULT" == "cancelled" && "$CHECKS_MACOS_STARTED" != "true" && "$CHECKS_MACOS_FALLBACK_RESULT" == "success" ]]; then
+              exit 0
+            fi
+            echo "CI gate failed: checks-macos='$CHECKS_MACOS_RESULT' (started='$CHECKS_MACOS_STARTED'), checks-macos-fallback='$CHECKS_MACOS_FALLBACK_RESULT'" >&2
+            exit 1
+          else
+            expect checks-macos "$CHECKS_MACOS_RESULT" skipped
+            expect checks-macos-fallback "$CHECKS_MACOS_FALLBACK_RESULT" skipped
+          fi

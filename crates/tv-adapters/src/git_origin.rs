@@ -1,6 +1,10 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
+#[cfg(windows)]
+use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
+
+use tv_spec::{is_allowed_local_disk_path, strip_verbatim_disk};
 
 use crate::normalize_repo_id;
 
@@ -9,13 +13,23 @@ const POINTER_LIMIT: u64 = 16 * 1024;
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 
 fn read_regular_bounded(path: &Path, limit: u64) -> Option<String> {
+    if !is_allowed_local_disk_path(path) {
+        return None;
+    }
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path).ok()?;
     let actual = file.metadata().ok()?;
-    if !actual.is_file() {
+    if actual.file_type().is_symlink() || !actual.is_file() {
         return None;
     }
     #[cfg(unix)]
@@ -52,16 +66,30 @@ fn check_dir_component(cur: &mut PathBuf, part: Component<'_>) -> Option<()> {
             let meta = fs::symlink_metadata(&*cur).ok()?;
             meta.is_dir().then_some(())
         }
-        Component::RootDir | Component::Prefix(_) => {
-            cur.push(part);
+        Component::Prefix(prefix) => {
+            #[cfg(windows)]
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+                return None;
+            }
+            cur.push(Component::Prefix(prefix));
+            Some(())
+        }
+        Component::RootDir => {
+            cur.push(Component::RootDir);
             Some(())
         }
     }
 }
 
 fn resolve_dir_from(base: &Path, target: &str) -> Option<PathBuf> {
+    if !is_allowed_local_disk_path(base) || target.starts_with("//") || target.starts_with(r"\\") {
+        return None;
+    }
     let target_path = Path::new(target);
     let mut cur = if target_path.is_absolute() {
+        if !is_allowed_local_disk_path(target_path) {
+            return None;
+        }
         PathBuf::new()
     } else {
         base.to_path_buf()
@@ -71,6 +99,9 @@ fn resolve_dir_from(base: &Path, target: &str) -> Option<PathBuf> {
             return None;
         }
         check_dir_component(&mut cur, comp)?;
+    }
+    if !is_allowed_local_disk_path(&cur) {
+        return None;
     }
     fs::symlink_metadata(&cur)
         .ok()
@@ -378,7 +409,7 @@ pub(crate) enum OriginLookup {
 }
 
 fn walk_for_origin(start: &Path) -> OriginLookup {
-    if !start.is_absolute() {
+    if !is_allowed_local_disk_path(start) {
         return OriginLookup::Absent;
     }
     let mut cur = start;
@@ -423,7 +454,7 @@ fn has_worktree_config(paths: &[PathBuf]) -> bool {
 }
 
 fn walk_all_origins(start: &Path) -> CwdOriginScan {
-    if !start.is_absolute() {
+    if !is_allowed_local_disk_path(start) {
         return CwdOriginScan {
             rejected: true,
             ..CwdOriginScan::default()
@@ -477,10 +508,10 @@ fn walk_all_origins(start: &Path) -> CwdOriginScan {
     scan
 }
 
-/// Canonicalize the deepest existing ancestor of an absolute path and re-append any remaining tail.
+/// Canonicalize the deepest existing ancestor of an allowed local-disk path and re-append any tail.
 #[must_use]
 pub fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
+    if !is_allowed_local_disk_path(path) {
         return None;
     }
     let comps: Vec<Component<'_>> = path.components().collect();
@@ -492,7 +523,14 @@ pub fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
         for comp in &comps[..split] {
             prefix.push(comp);
         }
-        if let Ok(mut resolved) = fs::canonicalize(&prefix) {
+        if !is_allowed_local_disk_path(&prefix) {
+            continue;
+        }
+        if let Ok(resolved_raw) = fs::canonicalize(&prefix) {
+            if !is_allowed_local_disk_path(&resolved_raw) {
+                return None;
+            }
+            let mut resolved = strip_verbatim_disk(resolved_raw);
             for comp in &comps[split..] {
                 match comp {
                     Component::CurDir => {}
@@ -510,17 +548,20 @@ pub fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn lookup_repo_id_from_cwd(cwd: &Path) -> OriginLookup {
-    if !cwd.is_absolute() {
+    if !is_allowed_local_disk_path(cwd) {
         return OriginLookup::Absent;
     }
+    let cwd_norm = strip_verbatim_disk(cwd.to_path_buf());
     if let Some(canonical) = fs::canonicalize(cwd)
         .ok()
+        .filter(|p| is_allowed_local_disk_path(p))
+        .map(strip_verbatim_disk)
         .or_else(|| canonicalize_deepest_ancestor(cwd))
-        && canonical != cwd
+        && canonical != cwd_norm
     {
         return walk_for_origin(&canonical);
     }
-    walk_for_origin(cwd)
+    walk_for_origin(&cwd_norm)
 }
 
 /// Infer a normalized `repo_id` from the nearest `.git` directory or worktree pointer.
@@ -534,21 +575,24 @@ pub fn infer_repo_id_from_cwd(cwd: &Path) -> Option<String> {
 }
 
 /// Inspect all git remotes reachable from `cwd` (both canonical and lexical paths).
-/// Sets `rejected = true` on relative paths, depth exhaustion, symlinks, worktree overrides,
-/// includes, URL rewrites, or malformed configs/URLs.
+/// Sets `rejected = true` on relative paths, UNC/device paths, depth exhaustion, symlinks,
+/// worktree overrides, includes, URL rewrites, or malformed configs/URLs.
 #[must_use]
 pub fn inspect_cwd_origins(cwd: &Path) -> CwdOriginScan {
-    if !cwd.is_absolute() {
+    if !is_allowed_local_disk_path(cwd) {
         return CwdOriginScan {
             rejected: true,
             ..CwdOriginScan::default()
         };
     }
-    let mut merged = walk_all_origins(cwd);
+    let cwd_norm = strip_verbatim_disk(cwd.to_path_buf());
+    let mut merged = walk_all_origins(&cwd_norm);
     if let Some(canonical) = fs::canonicalize(cwd)
         .ok()
+        .filter(|p| is_allowed_local_disk_path(p))
+        .map(strip_verbatim_disk)
         .or_else(|| canonicalize_deepest_ancestor(cwd))
-        && canonical != cwd
+        && canonical != cwd_norm
     {
         let other = walk_all_origins(&canonical);
         merged.rejected |= other.rejected;

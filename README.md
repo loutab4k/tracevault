@@ -69,7 +69,7 @@ Use DeltaDB to collaborate live on in-progress work, and TraceVault to preserve,
 | **Zed** | `--zed-thread <ID>` | Read-only SQLite snapshot of agent threads, stored as JSON or zstd-compressed JSON (override the database with `--zed-db`) |
 | **External plugin** | `--plugin-bin`, `--plugin-name`, `--plugin-session` | Executable implementing `discover` and `load <native_id>` ([spec](docs/plugin-protocol.md), [sample](examples/plugins/tracevault-adapter-sample)) |
 
-TraceVault looks for Zed threads in `~/Library/Application Support/Zed/threads/threads.db` on macOS and `$XDG_DATA_HOME/zed/threads/threads.db` on Linux. If `XDG_DATA_HOME` is unset or empty on Linux, it uses `~/.local/share/zed/threads/threads.db`. By default, `tracevault doctor` only checks whether the Zed database exists. Pass `--zed-db <PATH>` to check thread discovery.
+TraceVault looks for Zed threads in `~/Library/Application Support/Zed/threads/threads.db` on macOS, `%LOCALAPPDATA%\Zed\threads\threads.db` on Windows (falling back to `%USERPROFILE%\AppData\Local\Zed\threads\threads.db`), and `$XDG_DATA_HOME/zed/threads/threads.db` on Linux (falling back to `~/.local/share/zed/threads/threads.db`). By default, `tracevault doctor` only checks whether the Zed database exists. Pass `--zed-db <PATH>` to check thread discovery.
 
 To find a session, run the discovery command for its source.
 
@@ -88,19 +88,20 @@ Use a native ID from the output with `tracevault collect --gemini-session <ID>` 
 
 ## Install or build from source
 
-### Install script (`curl`), Homebrew, `mise`, and `cargo-binstall`
+### Install scripts (`install.sh` / `install.ps1`), Homebrew, `mise`, and `cargo-binstall`
 
-Tagged releases publish platform archives (`tracevault-<tag>-<target>.tar.gz` and `tracevaultd-<tag>-<target>.tar.gz`), `SHA256SUMS.txt`, a generated Homebrew formula (`tracevault.rb`), signed build-provenance attestations (`actions/attest-build-provenance`), and container images (`ghcr.io/loutab4k/tracevaultd`).
+Tagged releases publish prebuilt binaries for **Linux** (`x86_64-gnu`, `aarch64-gnu`, `x86_64-musl`), **macOS Apple Silicon** (`aarch64-apple-darwin`), and **Windows** (`x86_64-pc-windows-msvc` `.zip`), alongside `SHA256SUMS.txt`, a generated Homebrew formula (`tracevault.rb`), signed build-provenance attestations (`actions/attest-build-provenance`), and container images (`ghcr.io/loutab4k/tracevaultd`).
 
 | Channel | Command | Verification |
 | :--- | :--- | :--- |
-| **`curl` (POSIX `install.sh`)** | `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/loutab4k/tracevault/main/install.sh \| sh` | Verifies `SHA256SUMS.txt`, tar entries, and exact `--version` (set `TRACEVAULT_VERIFY_ATTESTATION=1` with `gh` for provenance verification; `TRACEVAULT_VERSION=vX.Y.Z` pins a release) |
+| **macOS (Apple Silicon) & Linux (`install.sh`)** | `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/loutab4k/tracevault/main/install.sh \| sh` | Verifies `SHA256SUMS.txt`, tar entries, and exact `--version` (set `TRACEVAULT_VERIFY_ATTESTATION=1` with `gh` for provenance verification; `TRACEVAULT_VERSION=vX.Y.Z` pins a release) |
+| **Windows PowerShell (`install.ps1`)** | `irm https://raw.githubusercontent.com/loutab4k/tracevault/main/install.ps1 \| iex` | Verifies TLS 1.2+ redirects, `SHA256SUMS.txt`, root-only zip members, and exact `--version` (set `$env:TRACEVAULT_VERIFY_ATTESTATION='1'` with `gh`; `$env:TRACEVAULT_VERSION='vX.Y.Z'` pins a release) |
 | **`mise`** | `mise use -g github:loutab4k/tracevault` | Pin a release tag and `checksum = "sha256:..."` in `mise` config |
 | **Homebrew** | Download `tracevault.rb` from a release and run `brew install --formula ./tracevault.rb` | Formula embeds platform SHA-256 digests (`ruby -c` checked in CI) |
 | **`cargo-binstall`** | `cargo binstall tv-cli` (or `tv-daemon`) once published to crates.io | Uses `[package.metadata.binstall]` in [`crates/tv-cli/Cargo.toml`](crates/tv-cli/Cargo.toml) and [`crates/tv-daemon/Cargo.toml`](crates/tv-daemon/Cargo.toml) |
 | **Docker / GHCR (`tracevaultd`)** | `docker pull ghcr.io/loutab4k/tracevaultd:<tag>` | Signed with `actions/attest-build-provenance` (no `raw-custody`) |
 
-Before installing a downloaded release tarball manually, verify both its GitHub build-provenance attestation and SHA-256 checksum (see [Release attestation verification](SECURITY.md#release-attestation-verification) for full steps, including container images):
+Before installing a downloaded release archive manually, verify both its GitHub build-provenance attestation and SHA-256 checksum (see [Release attestation verification](SECURITY.md#release-attestation-verification) for full steps, including container images):
 
 ```sh
 gh attestation verify tracevault-<tag>-<target>.tar.gz --repo loutab4k/tracevault
@@ -109,7 +110,7 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 ### Build from source
 
-Requires **Rust 1.95 or newer** (Edition 2024) on Unix. Run from the repository root:
+Requires **Rust 1.95 or newer** (Edition 2024) on Linux, macOS (Apple Silicon), or Windows. Run from the repository root:
 
 > [!IMPORTANT]
 > **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** Only `tv-cli` enables `tv-vault/raw-custody`. Running a single workspace release build or passing both `-p tv-cli -p tv-daemon` triggers Cargo feature unification and can link raw-key code into `tracevaultd`. See [Release isolation](SECURITY.md#release-isolation) before distributing binaries.

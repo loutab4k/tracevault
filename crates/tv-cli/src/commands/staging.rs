@@ -7,7 +7,9 @@ use serde_json::json;
 use tv_adapters::hash::sha256_digest;
 use tv_index::directory::{MissingDirectory, checked_directory};
 use tv_index::{IndexReader, IndexedRevisionRecord, SqliteIndex};
-use tv_spec::{ArtifactState, CaseId, CaseManifest, RevisionNumber, SafeRelPath};
+use tv_spec::{
+    ArtifactState, CaseId, CaseManifest, RevisionNumber, SafeRelPath, join_rel_components,
+};
 use tv_vault::DEFAULT_MAX_DECOMPRESSED_BYTES;
 
 use super::{CommandResult, failure, invalid_argument, json_output};
@@ -61,7 +63,7 @@ fn regular_entry(path: &Path) -> CommandResult<fs::Metadata> {
 }
 
 pub(super) fn read_file(base: &Path, rel: &SafeRelPath) -> CommandResult<Vec<u8>> {
-    let path = base.join(rel.as_str());
+    let path = join_rel_components(base, rel.as_str());
     let parent = path
         .parent()
         .ok_or_else(|| failure("invalid staged path"))?;
@@ -69,7 +71,14 @@ pub(super) fn read_file(base: &Path, rel: &SafeRelPath) -> CommandResult<Vec<u8>
         return Err(failure("staging directory changed"));
     }
     let before = regular_entry(&path)?;
-    let file = fs::File::open(&path).map_err(failure)?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open_opts.custom_flags(0x0020_0000);
+    }
+    let file = open_opts.open(&path).map_err(failure)?;
     let opened = file.metadata().map_err(failure)?;
     #[cfg(unix)]
     {
@@ -78,7 +87,10 @@ pub(super) fn read_file(base: &Path, rel: &SafeRelPath) -> CommandResult<Vec<u8>
             return Err(failure("staged file changed while opening"));
         }
     }
-    if !opened.is_file() || before.len().max(opened.len()) > DEFAULT_MAX_DECOMPRESSED_BYTES {
+    if opened.file_type().is_symlink()
+        || !opened.is_file()
+        || before.len().max(opened.len()) > DEFAULT_MAX_DECOMPRESSED_BYTES
+    {
         return Err(failure("invalid or oversized staged file"));
     }
     let mut bytes = Vec::new();
@@ -111,7 +123,7 @@ pub(super) fn validate_tree(dir: &Path, manifest: &CaseManifest) -> CommandResul
     let files: BTreeSet<_> = manifest
         .files_blake3()
         .keys()
-        .map(|rel| dir.join(rel.as_str()))
+        .map(|rel| join_rel_components(dir, rel.as_str()))
         .chain(std::iter::once(dir.join("manifest.json")))
         .collect();
     let mut pending = vec![dir.to_owned()];
@@ -145,7 +157,7 @@ fn remove_bundle(dir: &Path, manifest: &CaseManifest) -> CommandResult<()> {
         .map(SafeRelPath::as_str)
         .chain(["manifest.json"])
     {
-        let path = dir.join(rel);
+        let path = join_rel_components(dir, rel);
         let parent = path
             .parent()
             .ok_or_else(|| failure("invalid staged path"))?;

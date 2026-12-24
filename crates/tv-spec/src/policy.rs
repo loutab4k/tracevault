@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::classification::{Classification, DataRights, Sensitivity};
 use crate::error::SpecError;
+use crate::local_path::{has_glob_meta, has_ntfs_ads, is_windows_drive_abs};
 
 pub const POLICY_SCHEMA_VERSION: &str = "0.2";
 
@@ -81,33 +82,57 @@ fn validate_path_pattern(
             "{label} entries must be non-empty and free of control characters"
         )));
     }
-    let valid_root = pattern.starts_with('/') || pattern.starts_with("~/");
-    if !valid_root {
+    if pattern.contains('\\') {
         return Err(SpecError::InvalidPolicy(format!(
-            "{label} pattern must start with '/' or '~/'"
+            "{label} pattern must use forward slashes '/' (for example ~/... or C:/...)"
         )));
     }
-    if pattern.split(['/', '\\']).any(|segment| segment == "..") {
+    if pattern.starts_with("//") {
+        return Err(SpecError::InvalidPolicy(format!(
+            "{label} pattern must not use UNC or network share prefixes"
+        )));
+    }
+    let valid_root =
+        pattern.starts_with('/') || pattern.starts_with("~/") || is_windows_drive_abs(pattern);
+    if !valid_root {
+        return Err(SpecError::InvalidPolicy(format!(
+            "{label} pattern must start with '/', '~/', or a Windows drive root like 'C:/'"
+        )));
+    }
+    if ((is_windows_drive_abs(pattern) || pattern.starts_with("~/")) && has_ntfs_ads(pattern))
+        || pattern.contains("::$")
+    {
+        return Err(SpecError::InvalidPolicy(format!(
+            "{label} pattern must not contain NTFS alternate data streams"
+        )));
+    }
+    if pattern.split('/').any(|segment| segment == "..") {
         return Err(SpecError::InvalidPolicy(format!(
             "{label} pattern must not contain '..' path segments"
         )));
     }
     if allowlist_mode {
-        if pattern.contains('\\') || pattern.split('/').any(|segment| segment == ".") {
+        if pattern.split('/').any(|segment| segment == ".") {
             return Err(SpecError::InvalidPolicy(format!(
-                "{label} pattern must not contain '.' segments or backslashes"
+                "{label} pattern must not contain '.' segments"
             )));
         }
         let trimmed = pattern.trim_end_matches('/');
-        let body = trimmed.strip_prefix("~/").unwrap_or(trimmed);
+        let body = if let Some(rest) = trimmed.strip_prefix("~/") {
+            rest
+        } else if is_windows_drive_abs(pattern) {
+            trimmed.get(3..).unwrap_or("")
+        } else {
+            trimmed
+        };
         let segments: Vec<&str> = body.split('/').filter(|s| !s.is_empty()).collect();
         if trimmed.is_empty()
             || trimmed == "~"
             || segments.is_empty()
-            || segments.iter().all(|s| *s == "*" || *s == "**")
+            || !segments.iter().any(|s| !has_glob_meta(s))
         {
             return Err(SpecError::InvalidPolicy(format!(
-                "{label} pattern must be narrower than root or home directory"
+                "{label} pattern must include a literal directory narrower than root or home directory"
             )));
         }
     }
@@ -532,6 +557,21 @@ impl ArchivePolicy {
         };
         merged.validate()?;
         Ok(merged)
+    }
+
+    /// Escalate this policy monotonically to `client_nda` / `secret` with `allow_export = false`.
+    pub fn escalate_client_nda(&self) -> Result<Self, SpecError> {
+        let mut escalated = self.clone();
+        escalated.data_rights = Some(DataRights::ClientNda);
+        escalated.default_sensitivity = Some(Sensitivity::Secret);
+        escalated.explicit_allow_export = Some(false);
+        escalated.repo_rules.clear();
+        escalated.path_rules.clear();
+        escalated.unmatched_data_rights = None;
+        escalated.allow_repos.clear();
+        escalated.allow_paths.clear();
+        escalated.validate()?;
+        Ok(escalated)
     }
 
     #[must_use]

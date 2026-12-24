@@ -1,11 +1,19 @@
+#[cfg(unix)]
 use std::fs;
 
 use tempfile::TempDir;
-use tv_daemon::{DaemonConfig, DaemonState, OpaqueCasStore};
-use tv_spec::{CaseId, KeyDomain, RevisionNumber};
+#[cfg(unix)]
+use tv_daemon::DaemonConfig;
+use tv_daemon::{DaemonState, OpaqueCasStore};
+#[cfg(unix)]
+use tv_spec::KeyDomain;
+use tv_spec::{CaseId, RevisionNumber};
+#[cfg(unix)]
 use tv_vault::blake3_of;
 
-use crate::{CASE, Result, TOKEN, config, seed, support::Server};
+use crate::{CASE, Result, config};
+#[cfg(unix)]
+use crate::{TOKEN, seed, support::Server};
 
 #[cfg(unix)]
 #[tokio::test]
@@ -56,7 +64,7 @@ fn secondary_cannot_nest_in_a_new_case_aliased_vault() -> Result {
     let tmp = TempDir::new()?;
     let mut cfg = config(&tmp)?;
     let probe = cfg.vault_home.join("probe");
-    fs::create_dir(&probe)?;
+    std::fs::create_dir(&probe)?;
     let insensitive = cfg.vault_home.join("PROBE").try_exists()?;
     let nested = cfg.vault_home.join("VAULT/nested");
     cfg.secondary_dir = Some(nested.join("sec"));
@@ -72,16 +80,26 @@ fn rejected_secondary_configuration_creates_no_directories() -> Result {
     let mut cfg = config(&tmp)?;
     let nested = cfg.vault_dir.join("nested");
     let other = cfg.vault_home.join("other");
+    let mut traversal = other.as_os_str().to_os_string();
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("..");
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("sec");
     for (dir, id) in [
         (nested.join("sec"), "backup"),
         (other.join("sec"), "primary"),
         (other.join("sec"), " primary "),
         (other.join("sec"), "   "),
-        (other.join("../sec"), "backup"),
+        (std::path::PathBuf::from(traversal), "backup"),
     ] {
-        cfg.secondary_dir = Some(dir);
+        cfg.secondary_dir = Some(dir.clone());
         cfg.secondary_backend_id = id.into();
-        assert!(DaemonState::from_config(&cfg).is_err());
+        let res = DaemonState::from_config(&cfg);
+        assert!(
+            res.is_err(),
+            "expected err for dir={dir:?} id={id:?} vault_dir={:?}",
+            cfg.vault_dir
+        );
         assert!(!nested.try_exists()?);
         assert!(!other.try_exists()?);
     }
@@ -252,7 +270,6 @@ async fn existing_vault_paths_become_private_before_streaming() -> Result {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn concurrent_proof_updates_and_reads_never_fail() -> Result {
     use std::sync::{Arc, Barrier};

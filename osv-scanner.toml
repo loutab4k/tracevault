@@ -1,0 +1,9 @@
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+effectiveUntil = 2027-06-30
+reason = "basic-toml 0.1.10 is a compile-time proc-macro dependency pulled via age 0.13 (i18n-embed-fl -> i18n-config); informational unmaintained advisory with zero runtime code shipped"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-06-30
+reason = "chrono 0.4.46 is pulled transitively by arrow-array 60, parquet 60, rmcp 3.16, and schemars 1.2; informational unmaintained advisory aligned with deny.toml"

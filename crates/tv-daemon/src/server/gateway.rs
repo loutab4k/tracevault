@@ -59,12 +59,14 @@ impl FileStamp {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct Snapshot {
     stamp: FileStamp,
     index: SqliteIndex,
 }
 
+#[cfg(unix)]
 impl Snapshot {
     fn open(path: &Path, stamp: FileStamp) -> Result<Self, IndexError> {
         let index = SqliteIndex::open_readonly(path)?;
@@ -76,37 +78,70 @@ impl Snapshot {
 #[derive(Debug)]
 struct ReloadingIndex {
     path: PathBuf,
+    #[cfg(unix)]
     snapshot: Mutex<Snapshot>,
+    #[cfg(not(unix))]
+    guard: Mutex<()>,
 }
 
 impl ReloadingIndex {
     fn new(path: &Path) -> Result<Self, IndexError> {
-        let snapshot = Snapshot::open(path, FileStamp::read(path)?)?;
-        Ok(Self {
-            path: path.into(),
-            snapshot: Mutex::new(snapshot),
-        })
+        let stamp = FileStamp::read(path)?;
+        #[cfg(unix)]
+        {
+            let snapshot = Snapshot::open(path, stamp)?;
+            Ok(Self {
+                path: path.into(),
+                snapshot: Mutex::new(snapshot),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let index = SqliteIndex::open_readonly(path)?;
+            stamp.verify(path)?;
+            drop(index);
+            Ok(Self {
+                path: path.into(),
+                guard: Mutex::new(()),
+            })
+        }
     }
 
     fn read<T>(
         &self,
         query: impl FnOnce(&SqliteIndex) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
-        let mut current = self
-            .snapshot
-            .lock()
-            .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
-        let stamp = FileStamp::read(&self.path)?;
-        if !cfg!(unix) || stamp != current.stamp {
-            #[cfg(unix)]
-            if (stamp.device, stamp.inode) != (current.stamp.device, current.stamp.inode) {
-                self.reject_old_journals()?;
+        #[cfg(unix)]
+        {
+            let mut current = self
+                .snapshot
+                .lock()
+                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+            let stamp = FileStamp::read(&self.path)?;
+            if stamp != current.stamp {
+                if (stamp.device, stamp.inode) != (current.stamp.device, current.stamp.inode) {
+                    self.reject_old_journals()?;
+                }
+                *current = Snapshot::open(&self.path, stamp)?;
             }
-            *current = Snapshot::open(&self.path, stamp)?;
+            let value = query(&current.index)?;
+            current.stamp.verify(&self.path)?;
+            Ok(value)
         }
-        let value = query(&current.index)?;
-        current.stamp.verify(&self.path)?;
-        Ok(value)
+        #[cfg(not(unix))]
+        {
+            let _lock = self
+                .guard
+                .lock()
+                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+            let stamp = FileStamp::read(&self.path)?;
+            let index = SqliteIndex::open_readonly(&self.path)?;
+            stamp.verify(&self.path)?;
+            let value = query(&index)?;
+            drop(index);
+            stamp.verify(&self.path)?;
+            Ok(value)
+        }
     }
 
     #[cfg(unix)]

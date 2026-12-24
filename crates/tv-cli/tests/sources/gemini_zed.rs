@@ -15,7 +15,9 @@ const ID: &str = "session-1";
 
 #[cfg(target_os = "macos")]
 const DEFAULT_ZED: &str = "Library/Application Support/Zed/threads/threads.db";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+const DEFAULT_ZED: &str = "AppData/Local/Zed/threads/threads.db";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const DEFAULT_ZED: &str = ".local/share/zed/threads/threads.db";
 
 fn sessions() -> TestValue<CliFixture> {
@@ -314,13 +316,18 @@ fn zed_rollback_journal_snapshot_exposes_only_committed_threads() -> TestResult 
 #[test]
 fn zed_data_home_is_platform_specific_and_empty_values_use_the_default() -> TestResult {
     let cli = sessions()?;
-    let alt = cli.path("data/zed/threads/threads.db");
+    let (env_var, alt_rel) = if cfg!(target_os = "windows") {
+        ("LOCALAPPDATA", "data/Zed/threads/threads.db")
+    } else {
+        ("XDG_DATA_HOME", "data/zed/threads/threads.db")
+    };
+    let alt = cli.path(alt_rel);
     fs::create_dir_all(alt.parent().ok_or("database parent")?)?;
     fs::rename(cli.path("threads.db"), &alt)?;
     let discover = |value: &Path| -> TestValue<Value> {
         let out = cli
             .command()
-            .env("XDG_DATA_HOME", value)
+            .env(env_var, value)
             .args(["discover", "--source", "zed", "--json"])
             .output()?;
         assert!(out.status.success());

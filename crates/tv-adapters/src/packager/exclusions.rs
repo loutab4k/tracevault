@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use tv_spec::EventType;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use tv_spec::{EventType, is_windows_drive_abs, strip_win32_trailing_dots_spaces};
 use url::Url;
 
 mod json;
@@ -14,26 +14,92 @@ const MAX_PATH_DEPTH: u8 = 64;
 
 pub(super) struct ExcludedPaths(GlobSet);
 
+fn normalize_pattern_str(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if trimmed.starts_with('/') || is_windows_drive_abs(trimmed) || trimmed.starts_with("**/") {
+        trimmed.to_owned()
+    } else {
+        format!("**/{trimmed}")
+    }
+}
+
 fn add_patterns(
     builder: &mut GlobSetBuilder,
     layer: &str,
     patterns: &[String],
 ) -> Result<(), AdapterError> {
     for (index, pattern) in patterns.iter().enumerate() {
-        let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-        let pattern = if Path::new(pattern).is_absolute() || pattern.starts_with("**/") {
-            pattern.to_owned()
-        } else {
-            format!("**/{pattern}")
-        };
-        builder.add(Glob::new(&pattern).map_err(|_| {
-            AdapterError::InvalidPolicy(format!(
-                "invalid glob in {layer} exclude_paths at entry {}",
-                index + 1
-            ))
-        })?);
+        let pattern = normalize_pattern_str(pattern);
+        let glob = GlobBuilder::new(&pattern)
+            .case_insensitive(cfg!(any(target_os = "macos", target_os = "windows")))
+            .backslash_escape(false)
+            .build()
+            .map_err(|_| {
+                AdapterError::InvalidPolicy(format!(
+                    "invalid glob in {layer} exclude_paths at entry {}",
+                    index + 1
+                ))
+            })?;
+        builder.add(glob);
     }
     Ok(())
+}
+
+fn normalize_candidate_str(raw: &str) -> String {
+    let without_verbatim = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw);
+    let forward = without_verbatim.replace('\\', "/");
+    let (prefix, rest) = if is_windows_drive_abs(&forward) {
+        (
+            format!("{}:/", forward.as_bytes()[0].to_ascii_uppercase() as char),
+            &forward[3..],
+        )
+    } else if let Some(r) = forward.strip_prefix('/') {
+        ("/".to_owned(), r)
+    } else {
+        (String::new(), forward.as_str())
+    };
+    let strip_ads_colon = cfg!(windows) || !prefix.is_empty() && prefix.len() == 3;
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !parts.is_empty() {
+                parts.pop();
+            } else if prefix.is_empty() {
+                parts.push("..");
+            }
+            continue;
+        }
+        let no_ads = if let Some((head, _)) = seg.split_once("::$") {
+            head
+        } else if strip_ads_colon {
+            seg.split(':').next().unwrap_or(seg)
+        } else {
+            seg
+        };
+        let clean = if cfg!(windows) || strip_ads_colon {
+            strip_win32_trailing_dots_spaces(no_ads)
+        } else {
+            no_ads
+        };
+        if !clean.is_empty() {
+            parts.push(clean);
+        }
+    }
+    let mut out = prefix;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 pub(crate) fn validate_exclude_patterns(patterns: &[String]) -> Result<(), AdapterError> {
@@ -97,38 +163,44 @@ impl ExcludedPaths {
     }
 
     fn matches(&self, path: &Path, cwd: Option<&Path>, directory: bool) -> bool {
-        if self.0.is_match(path) {
+        let raw_norm = normalize_candidate_str(&path.to_string_lossy());
+        if !raw_norm.is_empty() && self.0.is_match(&raw_norm) {
             return true;
         }
-        let joined = cwd
-            .filter(|_| path.is_relative())
-            .map(|base| base.join(path));
-        let path = joined.as_deref().unwrap_or(path);
-        let mut normalized = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir if normalized.file_name().is_some() => {
-                    normalized.pop();
-                }
-                Component::ParentDir if normalized.has_root() => {}
-                other => normalized.push(other),
-            }
+        let is_abs_str = raw_norm.starts_with('/') || is_windows_drive_abs(&raw_norm);
+        let combined = if let Some(base) = cwd
+            && !is_abs_str
+        {
+            let base_norm = normalize_candidate_str(&base.to_string_lossy());
+            let joined = if base_norm.ends_with('/') {
+                format!("{base_norm}{raw_norm}")
+            } else {
+                format!("{base_norm}/{raw_norm}")
+            };
+            normalize_candidate_str(&joined)
+        } else {
+            raw_norm
+        };
+        if combined.is_empty() {
+            return false;
         }
-        self.0.is_match(&normalized) || (directory && self.0.is_match(normalized.join("")))
+        self.0.is_match(&combined) || (directory && self.0.is_match(format!("{combined}/")))
     }
 
     fn path_matches(&self, value: &str, cwd: Option<&Path>) -> bool {
         if value.starts_with("file:")
             && let Ok(url) = Url::parse(value)
-            && let Ok(path) = url.to_file_path()
-            && self.matches(&path, cwd, false)
         {
-            return true;
+            if let Ok(path) = url.to_file_path()
+                && self.matches(&path, cwd, false)
+            {
+                return true;
+            }
+            if self.matches(Path::new(url.path()), cwd, false) {
+                return true;
+            }
         }
         self.matches(Path::new(value), cwd, false)
-            || (value.contains('\\')
-                && self.matches(Path::new(&value.replace('\\', "/")), cwd, false))
     }
 
     fn command_matches(&self, command: &str, cwd: Option<&Path>) -> bool {

@@ -2,11 +2,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use tv_spec::{RevisionNumber, SafeRelPath};
+use tv_spec::{RevisionNumber, SafeRelPath, join_rel_components};
 
 use crate::AdapterError;
+
+static BACKUP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn private_dir_builder(recursive: bool) -> DirBuilder {
+    let mut builder = DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
 
 fn ensure_dir_0700_stepwise(base: &Path, rel: &Path) -> Result<PathBuf, AdapterError> {
     let mut cur = base.to_path_buf();
@@ -18,14 +32,7 @@ fn ensure_dir_0700_stepwise(base: &Path, rel: &Path) -> Result<PathBuf, AdapterE
             )));
         }
     } else {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
+        private_dir_builder(true)
             .create(&cur)
             .map_err(|e| AdapterError::SourceIo(format!("create staging root failed: {e}")))?;
     }
@@ -46,13 +53,7 @@ fn ensure_dir_0700_stepwise(base: &Path, rel: &Path) -> Result<PathBuf, AdapterE
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(&cur).map_err(|err| {
+                private_dir_builder(false).create(&cur).map_err(|err| {
                     AdapterError::SourceIo(format!("create staging dir failed: {err}"))
                 })?;
             }
@@ -94,11 +95,6 @@ fn sync_directory(path: &Path) -> Result<(), AdapterError> {
         .map_err(|e| AdapterError::SourceIo(format!("sync staging directory failed: {e}")))
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<(), AdapterError> {
-    Ok(())
-}
-
 pub(super) fn write_staged_files_atomically(
     staging_root: &Path,
     case_id: &str,
@@ -127,26 +123,28 @@ pub(super) fn write_staged_files_atomically(
             .map_err(|e| AdapterError::SourceIo(format!("chmod temp stage dir failed: {e}")))?;
     }
 
-    let subdirs: BTreeSet<_> = files
+    let subdirs: BTreeSet<String> = files
         .keys()
-        .filter_map(|path| Path::new(path.as_str()).parent())
-        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter_map(|path| {
+            path.as_str()
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_owned())
+        })
+        .filter(|dir| !dir.is_empty())
         .collect();
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    let builder = private_dir_builder(true);
     for dir in subdirs {
-        builder.create(tmp_guard.path().join(dir)).map_err(|e| {
-            AdapterError::SourceIo(format!("create staging subdirectory failed: {e}"))
-        })?;
+        builder
+            .create(join_rel_components(tmp_guard.path(), &dir))
+            .map_err(|e| {
+                AdapterError::SourceIo(format!("create staging subdirectory failed: {e}"))
+            })?;
     }
     for (rel, bytes) in files {
-        write_file_0600(&tmp_guard.path().join(rel.as_str()), bytes)?;
+        write_file_0600(&join_rel_components(tmp_guard.path(), rel.as_str()), bytes)?;
     }
     write_file_0600(&tmp_guard.path().join("manifest.json"), manifest_bytes)?;
+    #[cfg(unix)]
     sync_directory(tmp_guard.path())?;
 
     let had_existing = fs::symlink_metadata(&final_dir).is_ok();
@@ -157,8 +155,9 @@ pub(super) fn write_staged_files_atomically(
         )));
     }
     let backup_dir = if !refuse_existing && had_existing {
+        let seq = BACKUP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let bak = parent.join(format!(
-            ".bak-stage-rev-{}-{}",
+            ".bak-stage-rev-{}-{}-{seq}",
             rev.get(),
             std::process::id()
         ));
@@ -181,6 +180,7 @@ pub(super) fn write_staged_files_atomically(
     if let Some(bak) = backup_dir {
         let _ = fs::remove_dir_all(&bak);
     }
+    #[cfg(unix)]
     sync_directory(&parent)?;
     Ok(final_dir)
 }
