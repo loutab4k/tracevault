@@ -80,12 +80,17 @@ fn rejected_secondary_configuration_creates_no_directories() -> Result {
     let mut cfg = config(&tmp)?;
     let nested = cfg.vault_dir.join("nested");
     let other = cfg.vault_home.join("other");
+    let mut traversal = other.as_os_str().to_os_string();
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("..");
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("sec");
     for (dir, id) in [
         (nested.join("sec"), "backup"),
         (other.join("sec"), "primary"),
         (other.join("sec"), " primary "),
         (other.join("sec"), "   "),
-        (other.join("../sec"), "backup"),
+        (std::path::PathBuf::from(traversal), "backup"),
     ] {
         cfg.secondary_dir = Some(dir.clone());
         cfg.secondary_backend_id = id.into();
