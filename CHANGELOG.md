@@ -4,14 +4,17 @@ All notable changes to TraceVault are documented here following [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
 ### Added
 
 - **First-class Windows (`x86_64-pc-windows-msvc`) support:** Added cross-platform Windows local-disk path validation (`C:/...` policy paths, verbatim `\\?\` stripping, fail-closed UNC/SMB/DeviceNS/NTFS-ADS guards across policies, `.git`, `exclude_paths`, and `checked_directory`), Windows SQLite immutable URI encoding and header-stamped snapshot checks, `USERPROFILE`/`LOCALAPPDATA` defaults, `.exe`/`.cmd`/`.bat` plugin discovery with strict `native_id` allowlist and `taskkill` cleanup, Windows `.vault.lock` locking, `windows-latest` CI and `.zip` release builds with `llvm-pdbutil` PE/PDB isolation verification, and a SHA-256-verified [`install.ps1`](install.ps1) installer.
 - **Repository line-ending normalization:** Added `.gitattributes` enforcing LF endings for text files and binary handling for `.sqlite`/`.zst` fixtures across Windows and Unix checkouts.
+- **Local Mac gate & nightly deep assurance:** Added [`scripts/check`](scripts/check) (`sccache`, `nextest`, `osv-scanner`, `zizmor`, `actionlint`, `duckdb` Parquet verification, plus `--deep` mode) with [`.githooks/pre-push`](.githooks/pre-push) / [`scripts/setup-hooks`](scripts/setup-hooks), [`osv-scanner.toml`](osv-scanner.toml), [`.dive-ci`](.dive-ci), and [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) (`macos-26` → `macos-15`, `cargo-mutants`, `cargo-llvm-cov`).
 
 ### Changed
 
-- **macOS Apple Silicon CI & release runners:** Switched macOS GitHub Actions jobs from `macos-15` to `macos-26` (Apple Silicon `arm64`, with `MACOSX_DEPLOYMENT_TARGET=11.0` on releases) and unified release workflow verification via `skip_platform_checks`.
+- **Optimized CI & release pipeline:** Upgraded CI and release toolchains to Rust `1.101.0` with `CARGO_PROFILE_RELEASE_TRIM_PATHS=object` on release builds (preserving MSRV `1.95.0`), enabled the `mold` linker on Linux jobs, added digest-pinned `rhysd/actionlint` and `wagoodman/dive --ci` container checks, raised Dependabot cooldowns to 7 days, switched macOS Apple Silicon runners to `macos-26` with automatic `macos-15` fallback on unassigned runner timeouts (`MACOSX_DEPLOYMENT_TARGET=11.0` on releases), and kept PR `ci-gate` strictly on deterministic Linux/Windows runners while running macOS CI on `main`, `nightly`, `Release`, and `run-macos`-labeled PRs.
 
 ## [0.2.1] - 2026-12-24
 
