@@ -2,6 +2,7 @@ mod gemini_zed;
 
 use std::fs;
 
+#[cfg(unix)]
 use serde_json::Value;
 
 use super::{CliFixture, TestResult, workspace_root};

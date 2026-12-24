@@ -2,9 +2,9 @@
 use std::fs;
 
 use tempfile::TempDir;
-use tv_daemon::OpaqueCasStore;
 #[cfg(unix)]
-use tv_daemon::{DaemonConfig, DaemonState};
+use tv_daemon::DaemonConfig;
+use tv_daemon::{DaemonState, OpaqueCasStore};
 #[cfg(unix)]
 use tv_spec::KeyDomain;
 use tv_spec::{CaseId, RevisionNumber};
