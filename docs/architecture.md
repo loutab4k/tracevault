@@ -1,6 +1,6 @@
 # Architecture
 
-This guide covers TraceVault 0.2.0-dev's process boundaries, crate ownership, revision lifecycle, on-disk layouts, and daemon HTTP interface. Read it to trace a session from a client database to a verified CAS revision, or to decide which files and keys belong on a server.
+This guide covers TraceVault 0.2.0's process boundaries, crate ownership, revision lifecycle, on-disk layouts, and daemon HTTP interface. Read it to trace a session from a client database to a verified CAS revision, or to decide which files and keys belong on a server.
 
 ## Processes and trust boundaries
 

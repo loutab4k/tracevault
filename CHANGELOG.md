@@ -1,10 +1,10 @@
 # Changelog
 
-All notable changes to TraceVault are documented here following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The Rust workspace is currently in pre-release development (`0.2.0-dev`).
+All notable changes to TraceVault are documented here following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Current [workspace version](Cargo.toml): `0.2.0-dev`.
+## [0.2.0] - 2026-12-24
 
 ### Added
 

@@ -2,7 +2,7 @@
 
 **Product priority:** TraceVault exists first and foremost to accumulate high-value trajectory data and recursively improve LLMs. This roadmap is ordered for **minimum friction and fastest time to a daily-usable working loop** — everything not on that critical path is explicitly deferred to later phases.
 
-## Already Shipped in `0.2.0-dev`
+## Already Shipped in `0.2.0`
 
 - **Six Tier-1 read-only adapters + Tier-2 plugin protocol:** `T3Adapter`, `CodexAdapter`, `ClaudeAdapter`, `OpenCodeAdapter`, [`GeminiCliAdapter`](../crates/tv-adapters/src/gemini_cli.rs) (JSONL + legacy JSON replay, subagents), and [`ZedAdapter`](../crates/tv-adapters/src/zed.rs) (read-only SQLite snapshot, JSON + zstd).
 - **Security & storage core:** Linear-time redaction (`tv-redact`), split-key post-quantum CAS vault (`tv-vault`), FTS5 SQLite index + LRU cache (`tv-index`), `<untrusted_case_data>` gateway & stdio MCP (`tv-gateway`), self-hosted `tracevaultd` daemon, and CLI + `ratatui` TUI (`tv-cli`).

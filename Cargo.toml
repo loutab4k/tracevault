@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0-dev"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -63,14 +63,14 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 url = "2"
 zstd = "0.14"
 
-tv-spec = { version = "0.2.0-dev", path = "crates/tv-spec" }
-tv-redact = { version = "0.2.0-dev", path = "crates/tv-redact" }
-tv-adapters = { version = "0.2.0-dev", path = "crates/tv-adapters" }
-tv-vault = { version = "0.2.0-dev", path = "crates/tv-vault" }
-tv-index = { version = "0.2.0-dev", path = "crates/tv-index" }
-tv-gateway = { version = "0.2.0-dev", path = "crates/tv-gateway" }
-tv-export = { version = "0.2.0-dev", path = "crates/tv-export" }
-tv-improve = { version = "0.2.0-dev", path = "crates/tv-improve" }
+tv-spec = { version = "0.2.0", path = "crates/tv-spec" }
+tv-redact = { version = "0.2.0", path = "crates/tv-redact" }
+tv-adapters = { version = "0.2.0", path = "crates/tv-adapters" }
+tv-vault = { version = "0.2.0", path = "crates/tv-vault" }
+tv-index = { version = "0.2.0", path = "crates/tv-index" }
+tv-gateway = { version = "0.2.0", path = "crates/tv-gateway" }
+tv-export = { version = "0.2.0", path = "crates/tv-export" }
+tv-improve = { version = "0.2.0", path = "crates/tv-improve" }
 
 [profile.release]
 lto = "thin"

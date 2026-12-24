@@ -31,6 +31,6 @@ body:
     attributes:
       label: Environment
       description: TraceVault version/commit, OS, architecture, Rust version.
-      placeholder: "tracevault 0.2.0-dev, macOS 15 arm64, rustc 1.95+"
+      placeholder: "tracevault 0.2.0, macOS 15 arm64, rustc 1.95+"
     validations:
       required: true
