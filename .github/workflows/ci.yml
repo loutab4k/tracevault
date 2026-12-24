@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code_changed: ${{ steps.filter.outputs.code_changed }}
+      deploy_changed: ${{ steps.filter.outputs.deploy_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'pull_request'
@@ -44,21 +45,29 @@ jobs:
         run: |
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] || [ -z "${BASE_SHA}" ]; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git diff --name-only "${BASE_SHA}...HEAD")
           if [ -z "$changed" ]; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if grep -Evq '^(README|CHANGELOG|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT)\.md$|^docs/|^spec/RFC-.*\.md$' <<<"$changed"; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -Eq '^deploy/|^Cargo\.(toml|lock)$|^crates/tv-(daemon|spec|index|vault|gateway)/|^\.github/workflows/ci\.yml$' <<<"$changed"; then
+            echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy_changed=false" >> "$GITHUB_OUTPUT"
           fi
 
   checks:
@@ -87,9 +96,10 @@ jobs:
         run: cargo run --locked -p tv-spec --bin emit-schemas -- --check
       - env:
           INSTA_UPDATE: "no"
-        run: cargo nextest run --locked --workspace --no-fail-fast
-      - run: cargo test --locked --workspace --doc
-      - run: cargo test --locked -p tv-vault --features raw-custody
+        run: |
+          cargo nextest run --profile ci --locked --workspace
+          cargo test --locked --workspace --doc
+          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
 
   msrv:
     needs: changes
@@ -109,9 +119,10 @@ jobs:
           tool: nextest
       - env:
           INSTA_UPDATE: "no"
-        run: cargo nextest run --locked --workspace --no-fail-fast
-      - run: cargo test --locked --workspace --doc
-      - run: cargo test --locked -p tv-vault --features raw-custody
+        run: |
+          cargo nextest run --profile ci --locked --workspace
+          cargo test --locked --workspace --doc
+          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
 
   cargo-deny:
     needs: changes
@@ -122,11 +133,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          arguments: --locked --all-features
-          command: check
-          command-arguments: advisories bans licenses sources
+          tool: cargo-deny
+      - run: cargo deny --locked --all-features check advisories bans licenses sources
 
   hygiene:
     runs-on: ubuntu-latest
@@ -170,18 +181,83 @@ jobs:
                   raise SystemExit(f"{path}:{line}: unsafe or lint suppression")
               if path.parts[2:3] == ("src",) and len(source.splitlines()) > 1000:
                   raise SystemExit(f"{path}: exceeds 1000 lines")
-      - name: Check installer shell, Homebrew formula template and workflow YAML
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: zizmor
+      - name: Check installer shell, Homebrew formula and workflow security
         run: |
           sh -n install.sh
           shellcheck install.sh
           sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].each { |f| YAML.load_file(f) }'
+          zizmor --min-severity medium .github/workflows/
+      - name: Check tracked Markdown links and anchors
+        shell: python
+        run: |
+          import re, subprocess
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          root = Path(".").resolve()
+          docs = sorted(root / p for p in subprocess.check_output(["git", "ls-files", "*.md"], text=True).splitlines() if p)
+          link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
+          heading_re = re.compile(r'^#{1,6}\s+(.+?)\s*$', re.MULTILINE)
+          fence_re = re.compile(r'(?:```.*?```|~~~.*?~~~)', re.DOTALL)
+          code_re = re.compile(r'`[^`\n]*`')
+
+          def strip_code(text: str) -> str:
+              return code_re.sub('', fence_re.sub('', text))
+
+          def slugify(h: str) -> str:
+              h = re.sub(r'`([^`]*)`', r'\1', h)
+              h = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', h)
+              h = h.strip().lower()
+              h = re.sub(r'[^\w\s-]', '', h)
+              return re.sub(r'\s+', '-', h)
+
+          cache = {}
+          def anchors(path: Path):
+              if path not in cache:
+                  text = fence_re.sub('', path.read_text(encoding='utf-8'))
+                  counts, out = {}, set()
+                  for m in heading_re.finditer(text):
+                      base = slugify(m.group(1))
+                      n = counts.get(base, 0)
+                      counts[base] = n + 1
+                      out.add(base if n == 0 else f"{base}-{n}")
+                  cache[path] = out
+              return cache[path]
+
+          errors = []
+          for md in docs:
+              text = strip_code(md.read_text(encoding='utf-8'))
+              for m in link_re.finditer(text):
+                  parts = m.group(1).strip().split()
+                  if not parts:
+                      errors.append(f"{md.relative_to(root)}: empty link target")
+                      continue
+                  raw = parts[0]
+                  if raw.startswith(('http://', 'https://', 'mailto:')):
+                      continue
+                  target_part, _, frag = raw.partition('#')
+                  target = md if not target_part else (md.parent / unquote(target_part)).resolve()
+                  if not target.is_relative_to(root):
+                      errors.append(f"{md.relative_to(root)}: link escapes repository -> {raw}")
+                  elif not target.exists():
+                      errors.append(f"{md.relative_to(root)}: broken link -> {raw}")
+                  elif frag and target.is_file() and target.suffix == '.md' and frag not in anchors(target):
+                      errors.append(f"{md.relative_to(root)}: missing anchor #{frag} in {target.relative_to(root)}")
+          if errors:
+              raise SystemExit("\n".join(errors))
 
   release-isolation:
     needs: changes
     if: github.ref_type != 'tag' && needs.changes.outputs.code_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -212,3 +288,63 @@ jobs:
             END { exit bad || !found }
           '
           strings target/release/tracevaultd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+
+  container-check:
+    needs: changes
+    if: github.ref_type != 'tag' && needs.changes.outputs.deploy_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test tracevaultd container
+        run: |
+          docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
+          docker run --rm tracevaultd:ci --version
+
+  ci-gate:
+    needs: [changes, hygiene, checks, msrv, cargo-deny, release-isolation, container-check]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs passed
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
+          DEPLOY_CHANGED: ${{ needs.changes.outputs.deploy_changed }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+          DENY_RESULT: ${{ needs.cargo-deny.result }}
+          ISO_RESULT: ${{ needs.release-isolation.result }}
+          CONTAINER_RESULT: ${{ needs.container-check.result }}
+        run: |
+          expect() {
+            local name="$1" actual="$2" expected="$3"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "CI gate failed: $name was '$actual' (expected '$expected')" >&2
+              exit 1
+            fi
+          }
+          expect_bool() {
+            local name="$1" val="$2"
+            if [[ "$val" != "true" && "$val" != "false" ]]; then
+              echo "CI gate failed: $name was '$val' (expected 'true' or 'false')" >&2
+              exit 1
+            fi
+          }
+          expect changes "$CHANGES_RESULT" success
+          expect hygiene "$HYGIENE_RESULT" success
+          expect_bool code_changed "$CODE_CHANGED"
+          expect_bool deploy_changed "$DEPLOY_CHANGED"
+          code_expected=$([[ "$CODE_CHANGED" == "true" ]] && echo success || echo skipped)
+          expect checks "$CHECKS_RESULT" "$code_expected"
+          expect msrv "$MSRV_RESULT" "$code_expected"
+          expect cargo-deny "$DENY_RESULT" "$code_expected"
+          iso_expected=$([[ "$REF_TYPE" != "tag" && "$CODE_CHANGED" == "true" ]] && echo success || echo skipped)
+          expect release-isolation "$ISO_RESULT" "$iso_expected"
+          ctr_expected=$([[ "$REF_TYPE" != "tag" && "$DEPLOY_CHANGED" == "true" ]] && echo success || echo skipped)
+          expect container-check "$CONTAINER_RESULT" "$ctr_expected"
