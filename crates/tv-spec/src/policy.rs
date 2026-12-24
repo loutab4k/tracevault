@@ -71,6 +71,78 @@ fn validate_pattern_list(entries: &[String], label: &str) -> Result<(), SpecErro
     Ok(())
 }
 
+fn validate_path_pattern(
+    pattern: &str,
+    label: &str,
+    allowlist_mode: bool,
+) -> Result<(), SpecError> {
+    if pattern.trim().is_empty() || pattern.chars().any(char::is_control) {
+        return Err(SpecError::InvalidPolicy(format!(
+            "{label} entries must be non-empty and free of control characters"
+        )));
+    }
+    let valid_root = pattern.starts_with('/') || pattern.starts_with("~/");
+    if !valid_root {
+        return Err(SpecError::InvalidPolicy(format!(
+            "{label} pattern must start with '/' or '~/'"
+        )));
+    }
+    if pattern.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(SpecError::InvalidPolicy(format!(
+            "{label} pattern must not contain '..' path segments"
+        )));
+    }
+    if allowlist_mode {
+        if pattern.contains('\\') || pattern.split('/').any(|segment| segment == ".") {
+            return Err(SpecError::InvalidPolicy(format!(
+                "{label} pattern must not contain '.' segments or backslashes"
+            )));
+        }
+        let trimmed = pattern.trim_end_matches('/');
+        let body = trimmed.strip_prefix("~/").unwrap_or(trimmed);
+        let segments: Vec<&str> = body.split('/').filter(|s| !s.is_empty()).collect();
+        if trimmed.is_empty()
+            || trimmed == "~"
+            || segments.is_empty()
+            || segments.iter().all(|s| *s == "*" || *s == "**")
+        {
+            return Err(SpecError::InvalidPolicy(format!(
+                "{label} pattern must be narrower than root or home directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_allow_repo_pattern(pattern: &str) -> Result<(), SpecError> {
+    if pattern.trim().is_empty()
+        || pattern.chars().any(|c| c.is_control() || c.is_whitespace())
+        || pattern.contains('\\')
+    {
+        return Err(SpecError::InvalidPolicy(
+            "allow_repos entries must be non-empty and free of whitespace, backslashes, or control characters"
+                .to_owned(),
+        ));
+    }
+    let segments: Vec<&str> = pattern.split('/').collect();
+    if segments.len() < 3
+        || segments
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(SpecError::InvalidPolicy(
+            "allow_repos pattern must contain host/owner/repo segments without '.' or '..'"
+                .to_owned(),
+        ));
+    }
+    if segments[0].contains(['*', '?', '[', ']', '{', '}']) {
+        return Err(SpecError::InvalidPolicy(
+            "allow_repos host segment must not contain glob wildcards".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl PolicyRule {
     fn validate_common(&self) -> Result<(), SpecError> {
         if self.pattern.trim().is_empty() || self.pattern.chars().any(char::is_control) {
@@ -90,22 +162,7 @@ impl PolicyRule {
 
     fn validate_as_path_rule(&self) -> Result<(), SpecError> {
         self.validate_common()?;
-        let valid_root = self.pattern.starts_with('/') || self.pattern.starts_with("~/");
-        if !valid_root {
-            return Err(SpecError::InvalidPolicy(
-                "path_rules pattern must start with '/' or '~/'".to_owned(),
-            ));
-        }
-        if self
-            .pattern
-            .split(['/', '\\'])
-            .any(|segment| segment == "..")
-        {
-            return Err(SpecError::InvalidPolicy(
-                "path_rules pattern must not contain '..' path segments".to_owned(),
-            ));
-        }
-        Ok(())
+        validate_path_pattern(&self.pattern, "path_rules", false)
     }
 
     #[must_use]
@@ -165,6 +222,11 @@ struct RawArchivePolicy {
     repo_rules: Vec<PolicyRule>,
     #[serde(default)]
     path_rules: Vec<PolicyRule>,
+    unmatched_data_rights: Option<DataRights>,
+    #[serde(default)]
+    allow_repos: Vec<String>,
+    #[serde(default)]
+    allow_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -183,6 +245,12 @@ pub struct ArchivePolicy {
     repo_rules: Vec<PolicyRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     path_rules: Vec<PolicyRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unmatched_data_rights: Option<DataRights>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allow_repos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allow_paths: Vec<String>,
 }
 
 fn default_policy_version() -> String {
@@ -206,6 +274,9 @@ impl Default for ArchivePolicy {
             exclude_paths: Vec::new(),
             repo_rules: Vec::new(),
             path_rules: Vec::new(),
+            unmatched_data_rights: None,
+            allow_repos: Vec::new(),
+            allow_paths: Vec::new(),
         }
     }
 }
@@ -223,10 +294,62 @@ impl TryFrom<RawArchivePolicy> for ArchivePolicy {
             exclude_paths: raw.exclude_paths,
             repo_rules: raw.repo_rules,
             path_rules: raw.path_rules,
+            unmatched_data_rights: raw.unmatched_data_rights,
+            allow_repos: raw.allow_repos,
+            allow_paths: raw.allow_paths,
         };
         policy.validate()?;
         Ok(policy)
     }
+}
+
+/// Pure scalar policy validation for `unmatched_data_rights` and allowlist presence.
+#[must_use]
+pub const fn validate_allowlist_axes(
+    data_rights: Option<DataRights>,
+    default_sensitivity: Option<Sensitivity>,
+    allow_export: bool,
+    unmatched_data_rights: Option<DataRights>,
+    has_allowlist: bool,
+) -> bool {
+    match unmatched_data_rights {
+        Some(DataRights::ClientNda) => {
+            !matches!(data_rights, Some(DataRights::ClientNda))
+                && !matches!(default_sensitivity, Some(Sensitivity::Secret))
+                && (!allow_export || has_allowlist)
+        }
+        Some(_) => false,
+        None => !has_allowlist,
+    }
+}
+
+/// Pure scalar axis resolution for unmatched fallback and vault-only export veto.
+#[must_use]
+pub const fn resolve_allowlist_axes(
+    mut rights: Option<DataRights>,
+    mut sensitivity: Option<Sensitivity>,
+    mut allow_export: Option<bool>,
+    unmatched_data_rights: Option<DataRights>,
+    allowlist_passed: bool,
+) -> (Option<DataRights>, Option<Sensitivity>, Option<bool>) {
+    if !allowlist_passed
+        && let Some(unmatched) = unmatched_data_rights
+        && matches!(
+            rights,
+            None | Some(DataRights::OwnOpen | DataRights::OwnPrivate)
+        )
+    {
+        rights = Some(unmatched);
+    }
+    if matches!(rights, Some(DataRights::ClientNda)) {
+        sensitivity = Some(Sensitivity::Secret);
+    }
+    if matches!(rights, Some(DataRights::ClientNda))
+        || matches!(sensitivity, Some(Sensitivity::Secret))
+    {
+        allow_export = Some(false);
+    }
+    (rights, sensitivity, allow_export)
 }
 
 impl ArchivePolicy {
@@ -269,6 +392,43 @@ impl ArchivePolicy {
         for rule in &self.path_rules {
             rule.validate_as_path_rule()?;
         }
+        let has_allowlist = !self.allow_repos.is_empty() || !self.allow_paths.is_empty();
+        match self.unmatched_data_rights {
+            Some(DataRights::ClientNda) => {
+                if self.data_rights == Some(DataRights::ClientNda)
+                    || self.default_sensitivity == Some(Sensitivity::Secret)
+                {
+                    return Err(SpecError::InvalidPolicy(
+                        "unmatched_data_rights cannot be combined with vault_only base data_rights or default_sensitivity"
+                            .to_owned(),
+                    ));
+                }
+                if self.allow_export() && !has_allowlist {
+                    return Err(SpecError::InvalidPolicy(
+                        "unmatched_data_rights with allow_export = true requires non-empty allow_repos or allow_paths"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(SpecError::InvalidPolicy(
+                    "unmatched_data_rights currently supports only client_nda".to_owned(),
+                ));
+            }
+            None if has_allowlist => {
+                return Err(SpecError::InvalidPolicy(
+                    "allow_repos and allow_paths require unmatched_data_rights = \"client_nda\""
+                        .to_owned(),
+                ));
+            }
+            None => {}
+        }
+        for pattern in &self.allow_repos {
+            validate_allow_repo_pattern(pattern)?;
+        }
+        for pattern in &self.allow_paths {
+            validate_path_pattern(pattern, "allow_paths", true)?;
+        }
         Ok(())
     }
 
@@ -309,11 +469,33 @@ impl ArchivePolicy {
         &self.path_rules
     }
 
+    #[must_use]
+    pub const fn explicit_unmatched_data_rights(&self) -> Option<DataRights> {
+        self.unmatched_data_rights
+    }
+
+    #[must_use]
+    pub fn allow_repos(&self) -> &[String] {
+        &self.allow_repos
+    }
+
+    #[must_use]
+    pub fn allow_paths(&self) -> &[String] {
+        &self.allow_paths
+    }
+
     /// Materialize matched rules on top of this policy as a strictly monotonic ratchet.
     pub fn apply_matched_rules(&self, matched: &[&PolicyRule]) -> Result<Self, SpecError> {
-        if matched.is_empty() {
-            return Ok(self.clone());
-        }
+        self.materialize_resolution(matched, true)
+    }
+
+    /// Materialize matched rules and the allowlist outcome into a flat effective policy.
+    /// Clears rule/allowlist lists so NDA escalations never self-conflict with `validate()`.
+    pub fn materialize_resolution(
+        &self,
+        matched: &[&PolicyRule],
+        allowlist_passed: bool,
+    ) -> Result<Self, SpecError> {
         let mut rights = self.data_rights;
         let mut sensitivity = self.default_sensitivity;
         let mut allow_export = self.explicit_allow_export;
@@ -328,14 +510,13 @@ impl ArchivePolicy {
             redact.extend(rule.redact_extra_patterns.iter().cloned());
             exclude.extend(rule.exclude_paths.iter().cloned());
         }
-        if rights == Some(DataRights::ClientNda) {
-            sensitivity = Some(Sensitivity::Secret);
-        }
-        if matches!(rights, Some(DataRights::ClientNda))
-            || matches!(sensitivity, Some(Sensitivity::Secret))
-        {
-            allow_export = Some(false);
-        }
+        (rights, sensitivity, allow_export) = resolve_allowlist_axes(
+            rights,
+            sensitivity,
+            allow_export,
+            self.unmatched_data_rights,
+            allowlist_passed,
+        );
         let merged = Self {
             schema_version: self.schema_version.clone(),
             data_rights: rights,
@@ -343,8 +524,11 @@ impl ArchivePolicy {
             explicit_allow_export: allow_export,
             redact_extra_patterns: redact.into_iter().collect(),
             exclude_paths: exclude.into_iter().collect(),
-            repo_rules: self.repo_rules.clone(),
-            path_rules: self.path_rules.clone(),
+            repo_rules: Vec::new(),
+            path_rules: Vec::new(),
+            unmatched_data_rights: None,
+            allow_repos: Vec::new(),
+            allow_paths: Vec::new(),
         };
         merged.validate()?;
         Ok(merged)

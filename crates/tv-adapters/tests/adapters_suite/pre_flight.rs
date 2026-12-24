@@ -4,8 +4,8 @@ use std::path::Path;
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tv_adapters::{
-    ClaudeAdapter, CompiledPolicyRules, OpenCodeAdapter, SourceAdapter, T3Adapter,
-    infer_repo_id_from_cwd, normalize_repo_id,
+    ClaudeAdapter, CompiledPolicyRules, OpenCodeAdapter, PolicySessionTarget, SourceAdapter,
+    T3Adapter, infer_repo_id_from_cwd, normalize_repo_id,
 };
 use tv_spec::{ArchivePolicy, DataRights, Sensitivity};
 
@@ -149,7 +149,13 @@ data_rights = "client_nda"
     let policy = ArchivePolicy::parse_toml(&policy_toml)?;
     let compiled = CompiledPolicyRules::compile(&policy)?;
 
-    let matched_repo = compiled.resolve_policy(&policy, &["github.com/bikspliff/landing"], &[])?;
+    let matched_repo = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(
+            Some("github.com/bikspliff/landing"),
+            None,
+        )],
+    )?;
     assert_eq!(matched_repo.data_rights(), DataRights::ClientNda);
     assert_eq!(matched_repo.default_sensitivity(), Sensitivity::Secret);
     assert!(!matched_repo.allow_export());
@@ -169,30 +175,55 @@ data_rights = "client_nda"
         &[DataRights::OwnOpen, DataRights::OwnPrivate],
     ));
 
-    let matched_root_double = compiled.resolve_policy(&policy, &[], &[client_dir.as_path()])?;
+    let matched_root_double = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(None, Some(client_dir.as_path()))],
+    )?;
     assert_eq!(matched_root_double.data_rights(), DataRights::ClientNda);
-    let matched_root_single = compiled.resolve_policy(&policy, &[], &[glob_star_dir.as_path()])?;
+    let matched_root_single = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(
+            None,
+            Some(glob_star_dir.as_path()),
+        )],
+    )?;
     assert_eq!(matched_root_single.data_rights(), DataRights::ClientNda);
-    let matched_nested_single =
-        compiled.resolve_policy(&policy, &[], &[glob_star_dir.join("wt/sub").as_path()])?;
+    let matched_nested_single = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(
+            None,
+            Some(glob_star_dir.join("wt/sub").as_path()),
+        )],
+    )?;
     assert_eq!(matched_nested_single.data_rights(), DataRights::ClientNda);
 
     let deleted_leaf = client_dir.join("deleted-branch/sub");
-    let matched_leaf = compiled.resolve_policy(&policy, &[], &[deleted_leaf.as_path()])?;
+    let matched_leaf = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(None, Some(deleted_leaf.as_path()))],
+    )?;
     assert_eq!(matched_leaf.data_rights(), DataRights::ClientNda);
     assert_eq!(matched_leaf.exclude_paths(), ["secrets/**"]);
 
-    let unmatched_rel = compiled.resolve_policy(&policy, &[], &[Path::new("real-bikspliff")])?;
+    let unmatched_rel = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(
+            None,
+            Some(Path::new("real-bikspliff")),
+        )],
+    )?;
     assert_eq!(unmatched_rel.data_rights(), DataRights::OwnPrivate);
 
     let case_policy = ArchivePolicy::parse_toml(
         "[[path_rules]]\npattern = \"/nonexistent-tv-root/client-nda/**\"\ndata_rights = \"client_nda\"\n",
     )?;
     let compiled_case = CompiledPolicyRules::compile(&case_policy)?;
-    let mixed_case = compiled_case.resolve_policy(
+    let mixed_case = compiled_case.resolve_for_sessions(
         &case_policy,
-        &[],
-        &[Path::new("/nonexistent-tv-root/CLIENT-NDA/sub")],
+        &[PolicySessionTarget::new(
+            None,
+            Some(Path::new("/nonexistent-tv-root/CLIENT-NDA/sub")),
+        )],
     )?;
     let expected_case_rights = if cfg!(any(target_os = "macos", target_os = "windows")) {
         DataRights::ClientNda
@@ -208,12 +239,17 @@ data_rights = "client_nda"
     if let Some(home_raw) = std::env::var_os("HOME").map(std::path::PathBuf::from)
         && home_raw.is_absolute()
     {
-        let at_home = compiled_home.resolve_policy(&home_wildcard, &[], &[home_raw.as_path()])?;
-        assert_eq!(at_home.data_rights(), DataRights::OwnPrivate);
-        let child_of_home = compiled_home.resolve_policy(
+        let at_home = compiled_home.resolve_for_sessions(
             &home_wildcard,
-            &[],
-            &[home_raw.join("subdir").as_path()],
+            &[PolicySessionTarget::new(None, Some(home_raw.as_path()))],
+        )?;
+        assert_eq!(at_home.data_rights(), DataRights::OwnPrivate);
+        let child_of_home = compiled_home.resolve_for_sessions(
+            &home_wildcard,
+            &[PolicySessionTarget::new(
+                None,
+                Some(home_raw.join("subdir").as_path()),
+            )],
         )?;
         assert_eq!(child_of_home.data_rights(), DataRights::ClientNda);
     }
@@ -224,8 +260,13 @@ data_rights = "client_nda"
         let alias = tmp.path().join("innocent-alias");
         symlink(&client_dir, &alias)?;
         let via_alias_deleted = alias.join("deleted-worktree");
-        let matched_alias =
-            compiled.resolve_policy(&policy, &[], &[via_alias_deleted.as_path()])?;
+        let matched_alias = compiled.resolve_for_sessions(
+            &policy,
+            &[PolicySessionTarget::new(
+                None,
+                Some(via_alias_deleted.as_path()),
+            )],
+        )?;
         assert_eq!(matched_alias.data_rights(), DataRights::ClientNda);
 
         let bracket_alias = tmp.path().join("plain-alias");
@@ -235,10 +276,12 @@ data_rights = "client_nda"
             bracket_alias.display()
         ))?;
         let compiled_bracket = CompiledPolicyRules::compile(&bracket_policy)?;
-        let matched_bracket = compiled_bracket.resolve_policy(
+        let matched_bracket = compiled_bracket.resolve_for_sessions(
             &bracket_policy,
-            &[],
-            &[bracket_dir.join("sub").as_path()],
+            &[PolicySessionTarget::new(
+                None,
+                Some(bracket_dir.join("sub").as_path()),
+            )],
         )?;
         assert_eq!(matched_bracket.data_rights(), DataRights::ClientNda);
     }
@@ -350,7 +393,7 @@ fn claude_opencode_and_t3_preserve_worktree_repo_id_and_parent_session_id() -> T
     assert_eq!(discovered[0].cwd.as_deref(), Some(nda_repo.as_path()));
     assert_eq!(
         discovered[0].repo_id.as_deref(),
-        Some("github.com/loutab4k/tracevault")
+        Some("github.com/Bikspliff/landing")
     );
     let loaded = t3.load_session("t-wt")?;
     assert_eq!(
@@ -384,5 +427,485 @@ fn opencode_large_live_wal_uses_mvcc_without_copy() -> TestResult {
     assert_eq!(mvcc_adapter.discover()?.len(), 1);
     assert_eq!(mvcc_adapter.load_session("oc-wal")?.title, "Live WAL");
     drop(writer);
+    Ok(())
+}
+
+#[test]
+fn default_deny_allowlist_blocks_bypass_vectors_across_repos_paths_and_links() -> TestResult {
+    for bad_remote in [
+        "git@github.com:loutab4k/../bikspliff/secret.git",
+        "https://github.com/client/nda/../../loutab4k/foo.git",
+        "https://github.com/bikspliff/secret/%2e%2e/%2e%2e/loutab4k/tracevault.git",
+        "https://github.com/%42ikspliff/landing.git",
+        "git@github.com:Bikspliff//landing.git",
+        "https://github.com/Bikspliff//landing.git",
+        "file://github.com/loutab4k/foo",
+        "ftp://github.com/loutab4k/foo",
+        "https://github.com/loutab4k/foo\\bar",
+    ] {
+        assert_eq!(
+            normalize_repo_id(Some(bad_remote)),
+            None,
+            "expected normalize_repo_id rejection for {bad_remote}"
+        );
+    }
+
+    let tmp = TempDir::new()?;
+    let own_git = tmp.path().join("own-git");
+    fs::create_dir_all(own_git.join(".git"))?;
+    fs::write(
+        own_git.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/loutab4k/tracevault.git\n",
+    )?;
+
+    let own_nested = tmp.path().join("own-nested");
+    fs::create_dir_all(own_nested.join(".git"))?;
+    fs::write(
+        own_nested.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/loutab4k/sub/secret.git\n",
+    )?;
+
+    let fork_with_client_upstream = tmp.path().join("fork-client");
+    fs::create_dir_all(fork_with_client_upstream.join(".git"))?;
+    fs::write(
+        fork_with_client_upstream.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/loutab4k/my-fork.git\n\
+         [remote \"upstream\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+    )?;
+
+    let own_plain = tmp.path().join("own-plain");
+    let client_plain = tmp.path().join("client-plain");
+    let client_worktree = tmp.path().join("client-wt");
+    fs::create_dir_all(&own_plain)?;
+    fs::create_dir_all(&client_plain)?;
+    fs::create_dir_all(client_worktree.join(".git"))?;
+    fs::write(
+        client_worktree.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/loutab4k/tracevault.git\n",
+    )?;
+
+    let client_in_own_path = own_plain.join("embedded-client");
+    fs::create_dir_all(client_in_own_path.join(".git"))?;
+    fs::write(
+        client_in_own_path.join(".git/config"),
+        "[remote \"upstream\"]\n\turl = https://github.com/bikspliff/embedded.git\n",
+    )?;
+
+    let bad_git_in_own = own_plain.join("symlink-git");
+    fs::create_dir_all(&bad_git_in_own)?;
+    let decoy_git = client_plain.join("fake-git");
+    fs::create_dir_all(&decoy_git)?;
+
+    let own_direct = tmp.path().join("own-direct");
+    fs::create_dir_all(own_direct.join("child/grand"))?;
+
+    let policy_toml = format!(
+        r#"
+schema_version = "0.2"
+data_rights = "own_private"
+allow_export = false
+unmatched_data_rights = "client_nda"
+allow_repos = ["github.com/loutab4k/*"]
+allow_paths = ["{}", "{}/*"]
+
+[[path_rules]]
+pattern = "{}/**"
+data_rights = "client_nda"
+"#,
+        own_plain.display(),
+        own_direct.display(),
+        client_worktree.display(),
+    );
+    let policy = ArchivePolicy::parse_toml(&policy_toml)?;
+    let compiled = CompiledPolicyRules::compile(&policy)?;
+
+    let ok_git = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(
+            Some("github.com/loutab4k/tracevault"),
+            Some(&own_git),
+        )],
+    )?;
+    assert_eq!(ok_git.data_rights(), DataRights::OwnPrivate);
+    assert!(!ok_git.allow_export());
+
+    let ok_plain = compiled
+        .resolve_for_sessions(&policy, &[PolicySessionTarget::new(None, Some(&own_plain))])?;
+    assert_eq!(ok_plain.data_rights(), DataRights::OwnPrivate);
+
+    let ok_direct_child = compiled.resolve_for_sessions(
+        &policy,
+        &[PolicySessionTarget::new(
+            None,
+            Some(&own_direct.join("child")),
+        )],
+    )?;
+    assert_eq!(ok_direct_child.data_rights(), DataRights::OwnPrivate);
+
+    for (label, sessions) in [
+        ("empty sessions", vec![]),
+        (
+            "missing cwd and repo",
+            vec![PolicySessionTarget::new(None, None)],
+        ),
+        (
+            "uncorroborated native repo without cwd",
+            vec![PolicySessionTarget::new(
+                Some("github.com/loutab4k/tracevault"),
+                None,
+            )],
+        ),
+        (
+            "spoofed native repo on non-git client dir",
+            vec![PolicySessionTarget::new(
+                Some("github.com/loutab4k/tracevault"),
+                Some(&client_plain),
+            )],
+        ),
+        (
+            "literal separator blocks nested repo",
+            vec![PolicySessionTarget::new(
+                Some("github.com/loutab4k/sub/secret"),
+                Some(&own_nested),
+            )],
+        ),
+        (
+            "client upstream remote on personal fork",
+            vec![PolicySessionTarget::new(
+                Some("github.com/loutab4k/my-fork"),
+                Some(&fork_with_client_upstream),
+            )],
+        ),
+        (
+            "client upstream remote inside allow_paths",
+            vec![PolicySessionTarget::new(None, Some(&client_in_own_path))],
+        ),
+        (
+            "linked session smuggling unlisted client dir",
+            vec![
+                PolicySessionTarget::new(Some("github.com/loutab4k/tracevault"), Some(&own_git)),
+                PolicySessionTarget::new(None, Some(&client_plain)),
+            ],
+        ),
+        (
+            "path_rules overrides allowlisted repo_id",
+            vec![PolicySessionTarget::new(
+                Some("github.com/loutab4k/tracevault"),
+                Some(&client_worktree),
+            )],
+        ),
+        (
+            "relative cwd fails closed",
+            vec![PolicySessionTarget::new(None, Some(Path::new("own-plain")))],
+        ),
+        (
+            "parent traversal cwd fails closed",
+            vec![PolicySessionTarget::new(
+                None,
+                Some(&client_plain.join("../own-plain")),
+            )],
+        ),
+        (
+            "parent traversal into own git fails closed",
+            vec![PolicySessionTarget::new(
+                None,
+                Some(&client_plain.join("../own-git")),
+            )],
+        ),
+        (
+            "parent traversal out of own git fails closed",
+            vec![PolicySessionTarget::new(
+                None,
+                Some(&own_git.join("../client-plain")),
+            )],
+        ),
+        (
+            "client native_repo_id inside allow_paths fails closed",
+            vec![PolicySessionTarget::new(
+                Some("github.com/bikspliff/secret"),
+                Some(&own_plain),
+            )],
+        ),
+        (
+            "single-star allow_paths excludes parent",
+            vec![PolicySessionTarget::new(None, Some(&own_direct))],
+        ),
+        (
+            "single-star allow_paths excludes grandchild",
+            vec![PolicySessionTarget::new(
+                None,
+                Some(&own_direct.join("child/grand")),
+            )],
+        ),
+    ] {
+        let resolved = compiled.resolve_for_sessions(&policy, &sessions)?;
+        assert_eq!(
+            resolved.data_rights(),
+            DataRights::ClientNda,
+            "bypass in case: {label}"
+        );
+        assert_eq!(resolved.default_sensitivity(), Sensitivity::Secret);
+        assert!(!resolved.allow_export());
+    }
+
+    assert!(!compiled.vetoes_repo_export_for_rights(
+        &policy,
+        Some("github.com/loutab4k/tracevault"),
+        &[DataRights::OwnOpen, DataRights::OwnPrivate],
+    ));
+    assert!(compiled.vetoes_repo_export_for_rights(
+        &policy,
+        None,
+        &[DataRights::OwnOpen, DataRights::OwnPrivate],
+    ));
+    assert!(compiled.vetoes_repo_read_for_rights(
+        &policy,
+        Some("github.com/bikspliff/secret"),
+        &[DataRights::OwnOpen, DataRights::OwnPrivate],
+    ));
+    assert!(!compiled.vetoes_repo_read_for_rights(
+        &policy,
+        Some("github.com/loutab4k/tracevault"),
+        &[DataRights::OwnOpen, DataRights::OwnPrivate],
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_client = own_plain.join("live-sym-client");
+        symlink(&client_plain, &sym_client)?;
+        assert_eq!(
+            compiled
+                .resolve_for_sessions(
+                    &policy,
+                    &[PolicySessionTarget::new(None, Some(&sym_client))]
+                )?
+                .data_rights(),
+            DataRights::ClientNda
+        );
+
+        let deleted_sym = own_plain.join("deleted-sym/sub");
+        assert_eq!(
+            compiled
+                .resolve_for_sessions(
+                    &policy,
+                    &[PolicySessionTarget::new(None, Some(&deleted_sym))]
+                )?
+                .data_rights(),
+            DataRights::ClientNda
+        );
+
+        symlink(&decoy_git, bad_git_in_own.join(".git"))?;
+        assert!(tv_adapters::inspect_cwd_origins(&bad_git_in_own).rejected);
+        assert_eq!(
+            compiled
+                .resolve_for_sessions(
+                    &policy,
+                    &[PolicySessionTarget::new(None, Some(&bad_git_in_own))]
+                )?
+                .data_rights(),
+            DataRights::ClientNda
+        );
+
+        let sym_in_own_git = own_git.join("sym-to-client-plain");
+        symlink(&client_plain, &sym_in_own_git)?;
+        assert_eq!(infer_repo_id_from_cwd(&sym_in_own_git), None);
+        assert_eq!(
+            compiled
+                .resolve_for_sessions(
+                    &policy,
+                    &[PolicySessionTarget::new(None, Some(&sym_in_own_git))]
+                )?
+                .data_rights(),
+            DataRights::ClientNda
+        );
+
+        let client_git_sub = tmp.path().join("client-git/packages/app");
+        fs::create_dir_all(tmp.path().join("client-git/.git"))?;
+        fs::create_dir_all(&client_git_sub)?;
+        fs::write(
+            tmp.path().join("client-git/.git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+        )?;
+        let sym_to_client_sub = own_git.join("sym-to-client-sub");
+        symlink(&client_git_sub, &sym_to_client_sub)?;
+        assert_eq!(
+            infer_repo_id_from_cwd(&sym_to_client_sub).as_deref(),
+            Some("github.com/bikspliff/secret")
+        );
+
+        let bracket_target = tmp.path().join("real-dir[1]");
+        fs::create_dir_all(bracket_target.join("sub"))?;
+        let bracket_link = tmp.path().join("plain-alias");
+        symlink(&bracket_target, &bracket_link)?;
+        let bp = ArchivePolicy::parse_toml(&format!(
+            "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"{}\"]\n",
+            bracket_link.display()
+        ))?;
+        let bcompiled = CompiledPolicyRules::compile(&bp)?;
+        assert_eq!(
+            bcompiled
+                .resolve_for_sessions(
+                    &bp,
+                    &[PolicySessionTarget::new(
+                        None,
+                        Some(&bracket_link.join("sub"))
+                    )]
+                )?
+                .data_rights(),
+            DataRights::OwnPrivate
+        );
+    }
+
+    for (label, cfg, expect_rejected) in [
+        (
+            "bracket in quoted remote name",
+            "[remote \"up]stream\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+            false,
+        ),
+        (
+            "backslash continuation before fake section",
+            "[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n\tfetch = a\\\n[not_a_section]\n\turl = https://github.com/bikspliff/secret.git\n",
+            false,
+        ),
+        (
+            "pushurl client remote",
+            "[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n\tpushurl = https://github.com/bikspliff/secret.git\n",
+            false,
+        ),
+        (
+            "include directive rejected",
+            "[include]\n\tpath = /tmp/extra.gitconfig\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+        (
+            "url insteadOf rejected",
+            "[url \"https://github.com/bikspliff/\"]\n\tinsteadOf = https://github.com/loutab4k/\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+        (
+            "extensions worktreeconfig rejected",
+            "[extensions]\n\tworktreeConfig = true\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+        (
+            "extensions worktreeconfig bare key rejected",
+            "[extensions]\n\tworktreeConfig\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+        (
+            "extensions worktreeconfig yes rejected",
+            "[extensions]\n\tworktreeConfig = yes\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+        (
+            "extensions worktreeconfig quoted true rejected",
+            "[extensions]\n\tworktreeConfig = \"true\" # enabled\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+        (
+            "comment trailing backslash does not swallow section",
+            "[core]\n\tfoo = bar # note \\\n[remote \"secret\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+            false,
+        ),
+        (
+            "comment trailing backslash does not swallow include",
+            "[core] # \\\n[include]\n\tpath = /tmp/x\n",
+            true,
+        ),
+        (
+            "two section headers on one line remote",
+            "[core] [remote \"secret\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+            false,
+        ),
+        (
+            "two section headers on one line include",
+            "[core] [include]\n\tpath = /tmp/x\n",
+            true,
+        ),
+        (
+            "escaped hash outside quotes rejected",
+            "[core]\n\tfoo = bar \\# note \\\n[remote \"secret\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+            true,
+        ),
+        (
+            "unclosed quote rejected",
+            "[core]\n\tfoo = \"unclosed # comment\n",
+            true,
+        ),
+        (
+            "extensions worktreeconfig inline on section rejected",
+            "[core] [extensions] worktreeConfig = on\n[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+            true,
+        ),
+    ] {
+        let dir = tmp.path().join(label.replace(' ', "-"));
+        fs::create_dir_all(dir.join(".git"))?;
+        fs::write(dir.join(".git/config"), cfg)?;
+        let scan = tv_adapters::inspect_cwd_origins(&dir);
+        if expect_rejected {
+            assert!(scan.rejected, "expected rejected=true for: {label}");
+        } else {
+            assert!(
+                scan.repo_ids
+                    .iter()
+                    .any(|id| id == "github.com/bikspliff/secret"),
+                "client remote hidden in git config case {label}: {scan:?}"
+            );
+        }
+    }
+
+    let wt_cfg_dir = tmp.path().join("wt-config-file");
+    fs::create_dir_all(wt_cfg_dir.join(".git"))?;
+    fs::write(
+        wt_cfg_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
+    )?;
+    fs::write(wt_cfg_dir.join(".git/config.worktree"), "[core]\n")?;
+    assert!(tv_adapters::inspect_cwd_origins(&wt_cfg_dir).rejected);
+
+    let deny_subgroup = ArchivePolicy::parse_toml(
+        "[[repo_rules]]\npattern = \"gitlab.com/bikspliff/*\"\ndata_rights = \"client_nda\"\n",
+    )?;
+    let deny_compiled = CompiledPolicyRules::compile(&deny_subgroup)?;
+    assert_eq!(
+        deny_compiled
+            .resolve_for_sessions(
+                &deny_subgroup,
+                &[PolicySessionTarget::new(
+                    Some("gitlab.com/bikspliff/team/secret"),
+                    None,
+                )]
+            )?
+            .data_rights(),
+        DataRights::ClientNda
+    );
+
+    if let Some(home_raw) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        && home_raw.is_absolute()
+    {
+        for broad in [
+            home_raw.display().to_string(),
+            format!("{}/**", home_raw.display()),
+        ] {
+            let p = ArchivePolicy::parse_toml(&format!(
+                "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"{broad}\"]\n"
+            ))?;
+            assert!(
+                CompiledPolicyRules::compile(&p).is_err(),
+                "expected refusal for literal HOME allow_path: {broad}"
+            );
+        }
+    }
+
+    let bad_allow = ArchivePolicy::parse_toml(
+        "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/TopSecret/[unclosed\"]\n",
+    )?;
+    let err = CompiledPolicyRules::compile(&bad_allow)
+        .err()
+        .ok_or("expected compile error")?
+        .to_string();
+    assert!(!err.contains("TopSecret"), "{err}");
+    assert!(tv_adapters::inspect_cwd_origins(Path::new("relative")).rejected);
     Ok(())
 }

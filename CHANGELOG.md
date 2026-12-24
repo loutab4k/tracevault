@@ -8,6 +8,8 @@ Current [workspace version](Cargo.toml): `0.2.0-dev`.
 
 ### Added
 
+- **`unmatched_data_rights` allowlist mode (`tv-spec`, `tv-adapters`, `tv-cli`)** — Add vault-only `policy.toml` default-deny NDA allowlists (`unmatched_data_rights = "client_nda"`, `allow_repos`, `allow_paths`) with per-session checks across linked cases, all-remote git inspection, strict path canonicalization, and retroactive vetoes in `export` and `improve`.
+- **SHA-256-verified [`install.sh`](install.sh)** — Add a POSIX installer verifying `SHA256SUMS.txt`, tar member types, and exact `--version` (with optional `TRACEVAULT_VERIFY_ATTESTATION=1` `gh` provenance verification and musl auto-detection on Linux `x86_64`).
 - **`tracevault skills get` and [`skills/tracevault/SKILL.md`](skills/tracevault/SKILL.md)** — Ship a version-matched Agent Skills document teaching external agents safe `search_cases` → `read_case` retrieval, pagination, bare 64-hex `blob_ref` rules, and `<untrusted_case_data>` isolation without touching the vault on disk.
 - **`GeminiCliAdapter`** — Read local Gemini CLI JSONL and legacy JSON chats, including subagent recordings, edits, and rewinds.
 - **`ZedAdapter`** — Read JSON and zstd-compressed agent threads from a read-only snapshot of Zed's SQLite database.

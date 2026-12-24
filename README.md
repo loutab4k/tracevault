@@ -88,18 +88,24 @@ Use a native ID from the output with `tracevault collect --gemini-session <ID>` 
 
 ## Install or build from source
 
-### Prebuilt releases, Homebrew, and `cargo-binstall`
+### Install script (`curl`), Homebrew, `mise`, and `cargo-binstall`
 
-Tagged releases publish platform archives (`tracevault-<tag>-<target>.tar.gz` and `tracevaultd-<tag>-<target>.tar.gz`), `SHA256SUMS.txt`, a generated Homebrew formula (`tracevault.rb`), and signed build-provenance attestations (`actions/attest-build-provenance`) alongside `cargo-binstall` metadata in [`crates/tv-cli/Cargo.toml`](crates/tv-cli/Cargo.toml) and [`crates/tv-daemon/Cargo.toml`](crates/tv-daemon/Cargo.toml).
+Tagged releases publish platform archives (`tracevault-<tag>-<target>.tar.gz` and `tracevaultd-<tag>-<target>.tar.gz`), `SHA256SUMS.txt`, a generated Homebrew formula (`tracevault.rb`), signed build-provenance attestations (`actions/attest-build-provenance`), and container images (`ghcr.io/loutab4k/tracevaultd`).
 
-Before installing a downloaded release tarball, verify both its GitHub build-provenance attestation and SHA-256 checksum (see [Release attestation verification](SECURITY.md#release-attestation-verification) for full steps, including container images):
+| Channel | Command | Verification |
+| :--- | :--- | :--- |
+| **`curl` (POSIX `install.sh`)** | `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/loutab4k/tracevault/main/install.sh \| sh` | Verifies `SHA256SUMS.txt`, tar entries, and exact `--version` (set `TRACEVAULT_VERIFY_ATTESTATION=1` with `gh` for provenance verification; `TRACEVAULT_VERSION=vX.Y.Z` pins a release) |
+| **`mise`** | `mise use -g github:loutab4k/tracevault` | Pin a release tag and `checksum = "sha256:..."` in `mise` config |
+| **Homebrew** | Download `tracevault.rb` from a release and run `brew install --formula ./tracevault.rb` | Formula embeds platform SHA-256 digests (`ruby -c` checked in CI) |
+| **`cargo-binstall`** | `cargo binstall tv-cli` (or `tv-daemon`) once published to crates.io | Uses `[package.metadata.binstall]` in [`crates/tv-cli/Cargo.toml`](crates/tv-cli/Cargo.toml) and [`crates/tv-daemon/Cargo.toml`](crates/tv-daemon/Cargo.toml) |
+| **Docker / GHCR (`tracevaultd`)** | `docker pull ghcr.io/loutab4k/tracevaultd:<tag>` | Signed with `actions/attest-build-provenance` (no `raw-custody`) |
+
+Before installing a downloaded release tarball manually, verify both its GitHub build-provenance attestation and SHA-256 checksum (see [Release attestation verification](SECURITY.md#release-attestation-verification) for full steps, including container images):
 
 ```sh
 gh attestation verify tracevault-<tag>-<target>.tar.gz --repo loutab4k/tracevault
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
-
-Once a release is published, you can also install via `cargo binstall tv-cli` (or `tv-daemon`) or the release's `tracevault.rb` Homebrew formula.
 
 ### Build from source
 

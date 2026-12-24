@@ -57,6 +57,30 @@
         "$ref": "#/$defs/PolicyRule"
       },
       "default": []
+    },
+    "unmatched_data_rights": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DataRights"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "allow_repos": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "allow_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
     }
   },
   "additionalProperties": false,

@@ -109,6 +109,9 @@ pub(crate) fn toml_diagnostic(label: &str, raw: &str, error: &toml::de::Error) -
         || message.contains("entries must be non-empty")
         || message.contains("policy rule")
         || message.contains("path_rules")
+        || message.contains("allow_repos")
+        || message.contains("allow_paths")
+        || message.contains("unmatched_data_rights")
         || message.starts_with("missing field")
     {
         message.to_owned()
@@ -307,9 +310,14 @@ fn find_repo_policy_from(start: &Path) -> Result<Option<ArchivePolicy>, String> 
     for _ in 0..16 {
         let candidate = cur.join(".archive-policy.toml");
         if let Some(policy) = read_regular_policy_file(&candidate, ".archive-policy.toml")? {
-            if !policy.repo_rules().is_empty() || !policy.path_rules().is_empty() {
+            if !policy.repo_rules().is_empty()
+                || !policy.path_rules().is_empty()
+                || policy.explicit_unmatched_data_rights().is_some()
+                || !policy.allow_repos().is_empty()
+                || !policy.allow_paths().is_empty()
+            {
                 return Err(
-                    "invalid .archive-policy.toml: repo_rules and path_rules are only supported in vault policy.toml"
+                    "invalid .archive-policy.toml: repo_rules, path_rules, unmatched_data_rights, allow_repos, and allow_paths are only supported in vault policy.toml"
                         .to_owned(),
                 );
             }
@@ -328,7 +336,7 @@ fn find_repo_policy_from(start: &Path) -> Result<Option<ArchivePolicy>, String> 
 
 /// Find the nearest archive policy up to the repository boundary (checking both lexical and canonical paths).
 pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, String> {
-    let Some(start) = cwd else {
+    let Some(start) = cwd.filter(|p| p.is_absolute()) else {
         return Ok(None);
     };
     let mut found = Vec::new();

@@ -600,3 +600,176 @@ fn sync_skip_errors_skips_staging_malformed_record() -> TestResult {
     assert_eq!(stage_skip["errored"], 1);
     Ok(())
 }
+
+#[test]
+fn default_deny_allowlist_enforces_across_discover_collect_export_improve_and_doctor() -> TestResult
+{
+    let cli = CliFixture::new()?;
+    let own_repo = cli.path("own-repo");
+    let client_repo = cli.path("client-repo");
+    fs::create_dir_all(own_repo.join(".git"))?;
+    fs::create_dir_all(client_repo.join(".git"))?;
+    fs::write(
+        own_repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/loutab4k/tracevault.git\n",
+    )?;
+    fs::write(
+        client_repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/bikspliff/secret.git\n",
+    )?;
+
+    write_claude_session(
+        &cli,
+        "own-1",
+        &own_repo,
+        "2026-12-01T10:00:00Z",
+        "Own title visible",
+    )?;
+    let own_1_path = cli.path("claude/proj/own-1.jsonl");
+    let own_1_body = fs::read_to_string(&own_1_path)?;
+    let own_1_err = serde_json::json!({
+        "type": "user",
+        "uuid": "u-own-1-err",
+        "cwd": own_repo.display().to_string(),
+        "timestamp": "2026-12-01T10:00:05Z",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "is_error": true,
+                "content": "command failed with exit code 101"
+            }]
+        }
+    });
+    fs::write(&own_1_path, format!("{own_1_body}{own_1_err}\n"))?;
+    write_claude_session(
+        &cli,
+        "own-2",
+        &own_repo,
+        "2026-12-01T10:05:00Z",
+        "Own second",
+    )?;
+    write_claude_session(
+        &cli,
+        "client-1",
+        &client_repo,
+        "2026-12-01T10:10:00Z",
+        "Secret client title",
+    )?;
+
+    fs::create_dir_all(cli.path("home"))?;
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndata_rights = \"own_private\"\nallow_export = false\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k/*\"]\n",
+    )?;
+
+    let found = cli.json(&["discover", "--source", "claude", "--claude-dir", "claude"])?;
+    let rows = found.as_array().ok_or("discover array")?;
+    let own_row = rows
+        .iter()
+        .find(|r| r["native_id"] == "own-1")
+        .ok_or("own-1")?;
+    let client_row = rows
+        .iter()
+        .find(|r| r["native_id"] == "client-1")
+        .ok_or("client-1")?;
+    assert_eq!(own_row["title"], "Own title visible");
+    assert_eq!(client_row["title"], "[vault_only]");
+
+    cli.run(&["init"], 0)?;
+    let own_col = cli.json(&[
+        "collect",
+        "--claude-session",
+        "own-1",
+        "--claude-dir",
+        "claude",
+    ])?;
+    assert_eq!(own_col["data_rights"], "own_private");
+    assert_eq!(own_col["sensitivity"], "normal");
+    let client_col = cli.json(&[
+        "collect",
+        "--claude-session",
+        "client-1",
+        "--claude-dir",
+        "claude",
+    ])?;
+    assert_eq!(client_col["data_rights"], "client_nda");
+    assert_eq!(client_col["sensitivity"], "secret");
+
+    let own_id = own_col["case_id"].as_str().ok_or("own case_id")?.to_owned();
+    cli.run(&["upload-and-verify", &own_id], 0)?;
+
+    let before_clusters = cli.json(&["improve", "cluster", "--min-cases", "1"])?;
+    assert_eq!(
+        before_clusters.as_array().ok_or("before clusters")?.len(),
+        1
+    );
+
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndata_rights = \"own_private\"\nallow_export = true\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/different-owner/*\"]\n",
+    )?;
+    cli.run(
+        &[
+            "export",
+            "--format",
+            "sft",
+            "--output",
+            "out.jsonl",
+            "--case-id",
+            &own_id,
+            "--allow-rights",
+            "own-private",
+        ],
+        2,
+    )?;
+    assert!(!cli.path("out.jsonl").exists());
+
+    let clusters = cli.json(&["improve", "cluster", "--min-cases", "1"])?;
+    assert_eq!(clusters.as_array().ok_or("clusters")?.len(), 0);
+    let eval = cli.json(&["improve", "eval", "--min-cases", "1"])?;
+    assert_eq!(eval["total_searchable_cases"], 0);
+    cli.run(
+        &[
+            "improve",
+            "propose",
+            "--min-cases",
+            "1",
+            "--output-dir",
+            "drafts-unmatched",
+        ],
+        0,
+    )?;
+    assert!(!cli.path("drafts-unmatched").exists());
+
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndata_rights = \"own_private\"\n[[repo_rules]]\npattern = \"github.com/loutab4k/*\"\ndata_rights = \"client_nda\"\n",
+    )?;
+    let rule_clusters = cli.json(&["improve", "cluster", "--min-cases", "1"])?;
+    assert_eq!(rule_clusters.as_array().ok_or("rule clusters")?.len(), 0);
+    let rule_eval = cli.json(&["improve", "eval", "--min-cases", "1"])?;
+    assert_eq!(rule_eval["total_searchable_cases"], 0);
+
+    fs::write(
+        own_repo.join(".archive-policy.toml"),
+        "schema_version = \"0.2\"\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k/*\"]\n",
+    )?;
+    let repo_err = cli.run(
+        &["discover", "--source", "claude", "--claude-dir", "claude"],
+        2,
+    )?;
+    assert!(repo_err.contains("unmatched_data_rights"), "{repo_err}");
+    fs::remove_file(own_repo.join(".archive-policy.toml"))?;
+
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/SecretClient/[bad\"]\n",
+    )?;
+    let out = cli.command().args(["--json", "doctor"]).output()?;
+    assert_eq!(out.status.code(), Some(1));
+    let report = String::from_utf8(out.stdout)?;
+    assert!(!report.contains("SecretClient"), "{report}");
+    Ok(())
+}

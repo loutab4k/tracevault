@@ -91,6 +91,86 @@ data_rights = "own_open"
 }
 
 #[test]
+fn unmatched_allowlist_validates_strictly_and_materializes_cleanly() -> TestResult {
+    for invalid in [
+        "unmatched_data_rights = \"own_open\"\nallow_repos = [\"github.com/loutab4k/*\"]\n",
+        "unmatched_data_rights = \"own_private\"\nallow_repos = [\"github.com/loutab4k/*\"]\n",
+        "data_rights = \"client_nda\"\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k/*\"]\n",
+        "default_sensitivity = \"secret\"\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k/*\"]\n",
+        "allow_repos = [\"github.com/loutab4k/*\"]\n",
+        "allow_paths = [\"~/Projects/home\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_export = true\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"*github.com/loutab4k/*\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"**/loutab4k/*\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k/../client\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/loutab4k\\\\repo\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/**/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/*\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/*/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/**/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/*\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"~/*/**\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/Users/demo/./own\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/Users/demo/../own\"]\n",
+        "unmatched_data_rights = \"client_nda\"\nallow_paths = [\"/Users/demo\\\\own\"]\n",
+    ] {
+        assert!(
+            matches!(
+                ArchivePolicy::parse_toml(invalid),
+                Err(SpecError::InvalidPolicy(_) | SpecError::PolicyParse(_))
+            ),
+            "expected refusal for:\n{invalid}"
+        );
+    }
+
+    let empty_lockdown = ArchivePolicy::parse_toml("unmatched_data_rights = \"client_nda\"\n")?;
+    let locked = empty_lockdown.materialize_resolution(&[], false)?;
+    assert_eq!(locked.data_rights(), DataRights::ClientNda);
+    assert_eq!(locked.default_sensitivity(), Sensitivity::Secret);
+    assert!(!locked.allow_export());
+    assert!(locked.explicit_unmatched_data_rights().is_none());
+
+    let allowlist = ArchivePolicy::parse_toml(
+        r#"
+schema_version = "0.2"
+data_rights = "own_private"
+allow_export = true
+unmatched_data_rights = "client_nda"
+allow_repos = ["github.com/loutab4k/*"]
+allow_paths = ["~/Projects/home"]
+
+[[repo_rules]]
+pattern = "github.com/loutab4k/secret-fork"
+data_rights = "client_nda"
+"#,
+    )?;
+    let passed = allowlist.materialize_resolution(&[], true)?;
+    assert_eq!(passed.data_rights(), DataRights::OwnPrivate);
+    assert_eq!(passed.default_sensitivity(), Sensitivity::Normal);
+    assert!(passed.allow_export());
+    assert_eq!(passed.allow_repos(), [] as [&str; 0]);
+
+    let escalated = allowlist.materialize_resolution(&[&allowlist.repo_rules()[0]], true)?;
+    assert_eq!(escalated.data_rights(), DataRights::ClientNda);
+    assert_eq!(escalated.default_sensitivity(), Sensitivity::Secret);
+    assert!(!escalated.allow_export());
+    assert_eq!(escalated.allow_repos(), [] as [&str; 0]);
+    assert_eq!(escalated.allow_paths(), [] as [&str; 0]);
+
+    let rejected = allowlist.materialize_resolution(&[], false)?;
+    assert_eq!(rejected.data_rights(), DataRights::ClientNda);
+    assert_eq!(rejected.default_sensitivity(), Sensitivity::Secret);
+    assert!(!rejected.allow_export());
+    assert!(rejected.explicit_unmatched_data_rights().is_none());
+    Ok(())
+}
+
+#[test]
 fn case_metrics_optional_fields_round_trip_and_omit_when_absent() -> TestResult {
     let minimal = CaseMetrics {
         event_count: 3,

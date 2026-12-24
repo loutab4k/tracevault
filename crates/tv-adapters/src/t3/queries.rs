@@ -52,9 +52,7 @@ pub(super) fn discover(conn: &Connection) -> Result<Vec<DiscoveredSession>, Adap
                 });
             let workspace_path = workspace_root.filter(|s| !s.is_empty()).map(PathBuf::from);
             let cwd = worktree_cwd.or_else(|| workspace_path.clone());
-            let repo_id = workspace_path
-                .as_deref()
-                .and_then(crate::infer_repo_id_from_cwd);
+            let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
             Ok(DiscoveredSession {
                 source: "t3".to_owned(),
                 native_id: r.get(0)?,

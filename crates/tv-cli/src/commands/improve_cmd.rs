@@ -1,14 +1,58 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
+use tv_adapters::CompiledPolicyRules;
 use tv_improve::{
     CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ProposalEngine,
     write_proposal_atomic,
 };
-use tv_index::SqliteIndex;
+use tv_index::{IndexError, SearchableCardRecord, SearchableCardSource, SqliteIndex};
+use tv_spec::{ArchivePolicy, CaseCard, CaseId, DataRights};
 
 use super::{CliDataRights, CommandResult, failure, invalid_argument, json_output};
 use crate::paths::VaultPaths;
+
+struct PolicyFilteredCardSource<'a> {
+    inner: &'a SqliteIndex,
+    policy: &'a ArchivePolicy,
+    rules: &'a CompiledPolicyRules,
+    effective_rights: Vec<DataRights>,
+}
+
+impl PolicyFilteredCardSource<'_> {
+    fn allows(&self, record: &SearchableCardRecord) -> bool {
+        let Ok(card) = serde_json::from_str::<CaseCard>(&record.card_json) else {
+            return true;
+        };
+        !self.rules.vetoes_repo_read_for_rights(
+            self.policy,
+            card.repo_id.as_deref(),
+            &self.effective_rights,
+        )
+    }
+}
+
+impl SearchableCardSource for PolicyFilteredCardSource<'_> {
+    fn list_searchable_cards(
+        &self,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        let rows = self.inner.list_searchable_cards(allowed_rights, repo_id)?;
+        Ok(rows.into_iter().filter(|r| self.allows(r)).collect())
+    }
+
+    fn get_searchable_card(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        Ok(self
+            .inner
+            .get_searchable_card(case_id, allowed_rights)?
+            .filter(|r| self.allows(r)))
+    }
+}
 
 /// Shared analysis filters and requested operation.
 #[derive(Debug, Args)]
@@ -104,8 +148,28 @@ pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> Comm
         include_subagents: args.include_subagents,
     };
     filter.validate().map_err(invalid_argument)?;
+    let validated_policy = paths.load_validated_policy().map_err(invalid_argument)?;
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
-    let engine = CardProposalEngine::new(&index).with_filter(filter);
+    let effective_rights = filter
+        .allowed_rights
+        .clone()
+        .unwrap_or_else(|| vec![DataRights::OwnOpen, DataRights::OwnPrivate]);
+    let filtered;
+    let source: &(dyn SearchableCardSource + Sync) = if let Some((policy, rules)) =
+        validated_policy.as_ref()
+        && (!policy.repo_rules().is_empty() || policy.explicit_unmatched_data_rights().is_some())
+    {
+        filtered = PolicyFilteredCardSource {
+            inner: &index,
+            policy,
+            rules,
+            effective_rights,
+        };
+        &filtered
+    } else {
+        &index
+    };
+    let engine = CardProposalEngine::new(source).with_filter(filter);
     match &args.command {
         ImproveCommand::Cluster => {
             let clusters = engine

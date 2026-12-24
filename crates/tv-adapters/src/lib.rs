@@ -22,17 +22,18 @@ use tv_spec::{Actor, EventType, HexDigest64, SafeFilename, SpecError};
 
 pub use blobs::{BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offload_event_content};
 pub use claude::ClaudeAdapter;
-pub use codex::{CodexAdapter, CodexThreadSummary, normalize_repo_id};
+pub use codex::{CodexAdapter, CodexThreadSummary, has_unsafe_repo_path, normalize_repo_id};
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
 pub use gemini_cli::GeminiCliAdapter;
 pub use git_origin::{
-    canonicalize_deepest_ancestor, collect_repo_ids_for_cwd, infer_repo_id_from_cwd,
+    CwdOriginScan, canonicalize_deepest_ancestor, collect_repo_ids_for_cwd, infer_repo_id_from_cwd,
+    inspect_cwd_origins,
 };
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
 pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patterns};
 pub use plugin::{PluginAdapter, discover_plugin_adapters};
-pub use policy_rules::CompiledPolicyRules;
+pub use policy_rules::{CompiledPolicyRules, PolicySessionTarget};
 pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
 pub use t3::T3Adapter;
 pub use zed::ZedAdapter;

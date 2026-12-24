@@ -102,7 +102,7 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     let (vault, keys) = open_primary(paths)?;
     let mut exporter = VaultTrajectoryExporter::new(index, vault, keys).with_filter(filter);
     if let Some((policy, rules)) = validated_policy
-        && !policy.repo_rules().is_empty()
+        && (!policy.repo_rules().is_empty() || policy.explicit_unmatched_data_rights().is_some())
     {
         let allowed_rights = request.allowed_rights.clone();
         exporter = exporter.with_repo_export_veto(move |repo_id| {

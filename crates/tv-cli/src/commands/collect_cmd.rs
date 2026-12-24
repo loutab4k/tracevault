@@ -7,7 +7,7 @@ use serde_json::json;
 use tv_adapters::hash::sha256_digest;
 use tv_adapters::{
     AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter, PluginAdapter,
-    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, collect_repo_ids_for_cwd,
+    PolicySessionTarget, SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
     find_heuristic_codex_match, link_sessions, stage_case,
 };
 use tv_index::{
@@ -264,21 +264,19 @@ pub(super) fn collect_linked(
         .map_err(|e| CollectError::Command(2, e))?
     {
         Some((policy, rules)) => {
-            let mut repo_ids: BTreeSet<String> = BTreeSet::new();
-            let mut cwds: Vec<&std::path::Path> = Vec::new();
-            for sess in &linked.sessions {
-                if let Some(repo) = sess.repo_id.as_deref().filter(|s| !s.is_empty()) {
-                    repo_ids.insert(repo.to_owned());
-                }
-                if let Some(cwd) = sess.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
-                    cwds.push(cwd);
-                    repo_ids.extend(collect_repo_ids_for_cwd(cwd));
-                }
-            }
-            let repo_refs: Vec<&str> = repo_ids.iter().map(String::as_str).collect();
+            let targets: Vec<PolicySessionTarget<'_>> = linked
+                .sessions
+                .iter()
+                .map(|sess| {
+                    PolicySessionTarget::new(
+                        sess.repo_id.as_deref().filter(|s| !s.is_empty()),
+                        sess.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()),
+                    )
+                })
+                .collect();
             Some(
                 rules
-                    .resolve_policy(&policy, &repo_refs, &cwds)
+                    .resolve_for_sessions(&policy, &targets)
                     .map_err(|e| CollectError::Command(2, e.to_string()))?,
             )
         }

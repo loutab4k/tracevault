@@ -118,3 +118,40 @@ fn prove_monotonic_ratchet_is_associative_and_idempotent() {
         );
     }
 }
+
+#[kani::proof]
+fn prove_materialize_resolution_enforces_unmatched_client_nda() {
+    let base_rights: Option<DataRights> = kani::any();
+    let base_sensitivity: Option<Sensitivity> = kani::any();
+    let base_allow_export: Option<bool> = kani::any();
+    let unmatched: Option<DataRights> = kani::any();
+    let has_allowlist: bool = kani::any();
+    let allowlist_passed: bool = kani::any();
+
+    let allow_export = matches!(base_allow_export, Some(true));
+    if crate::policy::validate_allowlist_axes(
+        base_rights,
+        base_sensitivity,
+        allow_export,
+        unmatched,
+        has_allowlist,
+    ) {
+        let (rights, sensitivity, export) = crate::policy::resolve_allowlist_axes(
+            base_rights,
+            base_sensitivity,
+            base_allow_export,
+            unmatched,
+            allowlist_passed,
+        );
+        let resolved = Classification::from_axes(rights, sensitivity);
+        let base = Classification::from_axes(base_rights, base_sensitivity);
+        assert!(resolved.data_rights() >= base.data_rights());
+        assert!(resolved.sensitivity() >= base.sensitivity());
+        if !allowlist_passed && unmatched == Some(DataRights::ClientNda) {
+            assert!(resolved.data_rights() == DataRights::ClientNda);
+            assert!(resolved.sensitivity() == Sensitivity::Secret);
+            assert!(export == Some(false));
+            assert!(resolved.is_vault_only());
+        }
+    }
+}
