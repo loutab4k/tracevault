@@ -95,11 +95,6 @@ fn sync_directory(path: &Path) -> Result<(), AdapterError> {
         .map_err(|e| AdapterError::SourceIo(format!("sync staging directory failed: {e}")))
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<(), AdapterError> {
-    Ok(())
-}
-
 pub(super) fn write_staged_files_atomically(
     staging_root: &Path,
     case_id: &str,
@@ -149,6 +144,7 @@ pub(super) fn write_staged_files_atomically(
         write_file_0600(&join_rel_components(tmp_guard.path(), rel.as_str()), bytes)?;
     }
     write_file_0600(&tmp_guard.path().join("manifest.json"), manifest_bytes)?;
+    #[cfg(unix)]
     sync_directory(tmp_guard.path())?;
 
     let had_existing = fs::symlink_metadata(&final_dir).is_ok();
@@ -184,6 +180,7 @@ pub(super) fn write_staged_files_atomically(
     if let Some(bak) = backup_dir {
         let _ = fs::remove_dir_all(&bak);
     }
+    #[cfg(unix)]
     sync_directory(&parent)?;
     Ok(final_dir)
 }

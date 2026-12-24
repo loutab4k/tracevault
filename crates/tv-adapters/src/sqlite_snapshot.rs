@@ -426,11 +426,6 @@ fn restrict_dir_mode(path: &Path) -> Result<(), AdapterError> {
         .map_err(|e| AdapterError::SourceIo(format!("chmod temp dir failed: {e}")))
 }
 
-#[cfg(not(unix))]
-fn restrict_dir_mode(_path: &Path) -> Result<(), AdapterError> {
-    Ok(())
-}
-
 pub fn with_readonly_sqlite_snapshot<T, F>(
     db_path: &Path,
     backup_max_bytes: u64,
@@ -467,6 +462,7 @@ where
 
     let tmp = TempDir::new()
         .map_err(|e| AdapterError::SourceIo(format!("create temp snapshot dir failed: {e}")))?;
+    #[cfg(unix)]
     restrict_dir_mode(tmp.path())?;
     let snap_path = tmp.path().join("snapshot.sqlite");
 

@@ -216,10 +216,9 @@ fn windows_plugin_candidate(fname: &str) -> Option<(u8, String)> {
         (0_u8, s)
     } else if let Some(s) = rest.strip_suffix(".cmd") {
         (1_u8, s)
-    } else if let Some(s) = rest.strip_suffix(".bat") {
-        (2_u8, s)
     } else {
-        return None;
+        let s = rest.strip_suffix(".bat")?;
+        (2_u8, s)
     };
     is_valid_plugin_name(stem).then(|| (priority, stem.to_owned()))
 }
