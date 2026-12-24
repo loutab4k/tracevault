@@ -15,6 +15,8 @@ jobs:
   verify:
     if: github.event.deleted == false
     uses: ./.github/workflows/ci.yml
+    with:
+      skip_macos: true
 
   build:
     needs: verify
@@ -50,7 +52,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+      - run: |
+          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target "$TARGET" --no-self-update
+          else
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+          fi
+      - if: matrix.target == 'aarch64-apple-darwin'
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: nextest
+      - name: Run macOS clippy and test suite before packaging
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          INSTA_UPDATE: "no"
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
+          cargo nextest run --locked --workspace --no-fail-fast
+          cargo test --locked --workspace --doc
+          cargo test --locked -p tv-vault --features raw-custody
       - name: Check each dependency tree in isolation
         run: |
           for package in tv-gateway tv-export tv-improve tv-daemon; do
@@ -158,7 +181,7 @@ jobs:
               raise SystemExit("Unresolved Homebrew placeholder")
           (dist / "tracevault.rb").write_text(formula)
       - run: ruby -c dist/tracevault.rb
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/*.tar.gz'
       - name: Publish the verified tag
@@ -205,7 +228,7 @@ jobs:
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.image.outputs.digest }}
