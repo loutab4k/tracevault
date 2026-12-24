@@ -95,6 +95,24 @@ pub fn is_allowed_local_disk_path(path: &Path) -> bool {
     }
 }
 
+/// Returns true if `path` contains a `..` segment, including literal `..` or embedded `/`
+/// inside a Windows `\\?\` verbatim path where `Path::components` skips normalization.
+#[must_use]
+pub fn has_parent_dir_segment(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if let Some(after_verbatim) = raw.strip_prefix(r"\\?\")
+        && (after_verbatim.contains('/')
+            || after_verbatim
+                .split('\\')
+                .any(|seg| seg == "." || seg == ".."))
+    {
+        return true;
+    }
+    path.components().any(|c| {
+        matches!(c, Component::ParentDir) || matches!(c, Component::Normal(seg) if seg == "..")
+    })
+}
+
 /// Returns true if a non-absolute path carries a drive prefix (`C:foo`) or root (`\foo`).
 #[must_use]
 pub fn has_relative_prefix_or_root(path: &Path) -> bool {

@@ -43,7 +43,10 @@ fn run_harness_with_shell(
         "Set-StrictMode -Version Latest\n\
          $ErrorActionPreference = 'Stop'\n\
          {mock_body}\n\
-         & '{}'\n",
+         $global:LASTEXITCODE = 0\n\
+         & '{}'\n\
+         if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+         if (-not $?) {{ exit 1 }}\n",
         script.display().to_string().replace('\'', "''")
     );
     fs::write(&harness, body)?;

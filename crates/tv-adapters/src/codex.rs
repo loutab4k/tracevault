@@ -244,16 +244,18 @@ pub fn normalize_repo_id(origin_url: Option<&str>) -> Option<String> {
 fn resolve_rollout_path(rollout_path: &str, codex_dir: &Path) -> Result<PathBuf, AdapterError> {
     let raw_rollout = Path::new(rollout_path);
     let allowed_local = tv_spec::is_allowed_local_disk_path(raw_rollout);
+    let has_rel_prefix = !raw_rollout.is_absolute()
+        && raw_rollout
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)));
+    let bad_verbatim = rollout_path
+        .strip_prefix(r"\\?\")
+        .is_some_and(|rest| rest.contains('/') || rest.split('\\').any(|s| s == "." || s == ".."));
     if rollout_path.is_empty()
-        || tv_spec::has_relative_prefix_or_root(raw_rollout)
+        || has_rel_prefix
         || (raw_rollout.is_absolute() && !allowed_local)
         || (!allowed_local && (rollout_path.starts_with(r"\\") || rollout_path.starts_with("//")))
-        || rollout_path.strip_prefix(r"\\?\").is_some_and(|rest| {
-            rest.contains('/')
-                || raw_rollout
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::Normal(s) if s == "." || s == ".."))
-        })
+        || bad_verbatim
     {
         return Err(AdapterError::SourceIo(
             "refusing non-local Codex rollout path".to_owned(),
@@ -268,27 +270,39 @@ fn resolve_rollout_path(rollout_path: &str, codex_dir: &Path) -> Result<PathBuf,
             "refusing non-local codex_dir path".to_owned(),
         ));
     }
-    let orig = if raw_rollout.is_absolute() {
-        tv_spec::strip_verbatim_disk(raw_rollout.to_path_buf())
+    let foreign_root_only = tv_spec::has_relative_prefix_or_root(raw_rollout);
+    let (orig, name) = if foreign_root_only {
+        let leaf = rollout_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| AdapterError::MalformedRecord("empty rollout filename".to_owned()))?;
+        (None, std::ffi::OsString::from(leaf))
     } else {
-        tv_spec::join_rel_components(&canonical_codex, rollout_path)
+        let path = if raw_rollout.is_absolute() {
+            tv_spec::strip_verbatim_disk(raw_rollout.to_path_buf())
+        } else {
+            tv_spec::join_rel_components(&canonical_codex, rollout_path)
+        };
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| AdapterError::MalformedRecord("empty rollout filename".to_owned()))?
+            .to_os_string();
+        (Some(path), leaf)
     };
-    let name = orig
-        .file_name()
-        .ok_or_else(|| AdapterError::MalformedRecord("empty rollout filename".to_owned()))?
-        .to_os_string();
-    let mut orig_zst = orig.as_os_str().to_os_string();
-    orig_zst.push(".zst");
     let mut name_zst = name.clone();
     name_zst.push(".zst");
     let archived = canonical_codex.join("archived_sessions");
 
-    let candidates = [
-        orig,
-        PathBuf::from(orig_zst),
-        archived.join(&name),
-        archived.join(name_zst),
-    ];
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(orig) = orig {
+        let mut orig_zst = orig.as_os_str().to_os_string();
+        orig_zst.push(".zst");
+        candidates.push(orig);
+        candidates.push(PathBuf::from(orig_zst));
+    }
+    candidates.push(archived.join(&name));
+    candidates.push(archived.join(name_zst));
     for cand in candidates {
         if !tv_spec::is_allowed_local_disk_path(&cand) {
             continue;

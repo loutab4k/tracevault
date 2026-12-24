@@ -1,15 +1,18 @@
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use tv_index::directory::{MissingDirectory, checked_directory};
-use tv_spec::{has_relative_prefix_or_root, is_allowed_local_disk_path, strip_verbatim_disk};
+use tv_spec::{
+    has_parent_dir_segment, has_relative_prefix_or_root, is_allowed_local_disk_path,
+    strip_verbatim_disk,
+};
 
 use crate::DaemonError;
 
 pub(crate) fn resolve_config_path(path: &Path) -> Result<PathBuf, DaemonError> {
     if path.as_os_str().is_empty()
-        || path.components().any(|part| part == Component::ParentDir)
+        || has_parent_dir_segment(path)
         || has_relative_prefix_or_root(path)
         || (path.is_absolute() && !is_allowed_local_disk_path(path))
     {

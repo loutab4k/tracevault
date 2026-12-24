@@ -151,6 +151,15 @@ fn unmatched_allowlist_validates_strictly_and_materializes_cleanly() -> TestResu
     assert!(tv_spec::looks_like_short_8_3_name("CLIENT~1 "));
     assert!(tv_spec::looks_like_short_8_3_name("CLIENT~1."));
     assert!(!tv_spec::looks_like_short_8_3_name("normal-dir"));
+    assert!(tv_spec::has_parent_dir_segment(std::path::Path::new(
+        r"\\?\C:\Users\alice\other\../sec"
+    )));
+    assert!(tv_spec::has_parent_dir_segment(std::path::Path::new(
+        r"\\?\C:\Users\alice\other\..\sec"
+    )));
+    assert!(!tv_spec::has_parent_dir_segment(std::path::Path::new(
+        r"\\?\C:\Users\alice\other\sec"
+    )));
 
     let win_valid = ArchivePolicy::parse_toml(
         r#"

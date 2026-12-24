@@ -4,7 +4,10 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
 
-use tv_spec::{has_relative_prefix_or_root, is_allowed_local_disk_path, strip_verbatim_disk};
+use tv_spec::{
+    has_parent_dir_segment, has_relative_prefix_or_root, is_allowed_local_disk_path,
+    strip_verbatim_disk,
+};
 
 use crate::VaultError;
 
@@ -58,7 +61,7 @@ pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn vault_has_entries(root: &Path) -> bool {
-    ["vault.meta.json", "objects", "refs", "proofs"]
+    [".tmp", "vault.meta.json", "objects", "refs", "proofs"]
         .iter()
         .any(|name| root.join(name).symlink_metadata().is_ok())
 }
@@ -215,7 +218,7 @@ fn private_directory(path: &Path, create: bool) -> io::Result<()> {
 
 fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
     if root.as_os_str().is_empty()
-        || root.components().any(|c| c == Component::ParentDir)
+        || has_parent_dir_segment(root)
         || has_relative_prefix_or_root(root)
         || (root.is_absolute() && !is_allowed_local_disk_path(root))
     {

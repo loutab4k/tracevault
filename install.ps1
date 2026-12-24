@@ -463,7 +463,7 @@ try {
         if (($destAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or ($destAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
             Fail 'destination path changed to a symlink, junction, or directory'
         }
-        [System.IO.File]::Replace($stage, $dest, $null)
+        [System.IO.File]::Replace($stage, $dest, [NullString]::Value)
     } else {
         [System.IO.File]::Move($stage, $dest)
     }

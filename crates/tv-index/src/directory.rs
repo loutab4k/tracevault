@@ -2,7 +2,10 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use tv_spec::{has_relative_prefix_or_root, is_allowed_local_disk_path, strip_verbatim_disk};
+use tv_spec::{
+    has_parent_dir_segment, has_relative_prefix_or_root, is_allowed_local_disk_path,
+    strip_verbatim_disk,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingDirectory {
@@ -45,7 +48,7 @@ pub(crate) fn ensure_directory_component(path: &Path, missing: MissingDirectory)
 
 pub fn checked_directory(path: &Path, missing: MissingDirectory) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty()
-        || path.components().any(|c| c == Component::ParentDir)
+        || has_parent_dir_segment(path)
         || has_relative_prefix_or_root(path)
         || (path.is_absolute() && !is_allowed_local_disk_path(path))
     {
