@@ -8,9 +8,9 @@ MODE="fast"
 for arg in "$@"; do
   case "$arg" in
     --fast|--pre-push) MODE="fast" ;;
-    --deep) MODE="deep" ;;
+    --deep|--full) MODE="deep" ;;
     -h|--help)
-      echo "Usage: scripts/check [--fast|--pre-push|--deep]"
+      echo "Usage: scripts/check [--fast|--pre-push|--deep|--full]"
       exit 0
       ;;
     *)
@@ -138,9 +138,9 @@ print("Hygiene and Markdown links OK")
 PY
 
 sh -n install.sh
-bash -n scripts/check scripts/setup-hooks .githooks/pre-push
+bash -n scripts/check scripts/container-smoke.sh scripts/setup-hooks .githooks/pre-push
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck install.sh scripts/check scripts/setup-hooks .githooks/pre-push
+  shellcheck install.sh scripts/check scripts/container-smoke.sh scripts/setup-hooks .githooks/pre-push
 else
   warn_skip shellcheck
 fi
@@ -263,13 +263,19 @@ if [[ "$MODE" == "deep" ]]; then
   else
     warn_skip semgrep
   fi
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -v dive >/dev/null 2>&1; then
-    step "Deep assurance: tracevaultd container efficiency (dive)"
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    step "Deep assurance: tracevaultd container smoke test"
     docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
     docker run --rm tracevaultd:ci --version
-    dive --ci --ci-config .dive-ci tracevaultd:ci
+    "$ROOT/scripts/container-smoke.sh" tracevaultd:ci
+    if command -v dive >/dev/null 2>&1; then
+      step "Deep assurance: tracevaultd container efficiency (dive)"
+      dive --ci --ci-config .dive-ci tracevaultd:ci
+    else
+      warn_skip dive
+    fi
   else
-    warn_skip "docker/dive"
+    warn_skip docker
   fi
 fi
 
