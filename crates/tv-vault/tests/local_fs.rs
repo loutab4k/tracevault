@@ -7,9 +7,11 @@ use std::path::Path;
 use bytes::Bytes;
 use tempfile::TempDir;
 use tv_spec::{CaseId, KeyDomain, RevisionNumber};
+#[cfg(unix)]
+use tv_vault::BackendHealthStatus;
 use tv_vault::{
-    BackendHealthStatus, LocalFsVault, OpenDalVault, SanitizedVaultReader, VaultBackend,
-    VaultError, VaultMeta, blake3_of, object_rel_path, proof_rel_path, ref_rel_path,
+    LocalFsVault, OpenDalVault, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
+    blake3_of, object_rel_path, proof_rel_path, ref_rel_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
