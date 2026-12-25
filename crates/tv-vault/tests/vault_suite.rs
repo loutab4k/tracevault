@@ -12,9 +12,9 @@ use bytes::Bytes;
 use tempfile::TempDir;
 use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 use tv_vault::{
-    AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, OpenDalVault, SanitizedKeyRing,
-    SanitizedVaultReader, VaultBackend, VaultError, VaultMeta, blake3_of, open_sanitized_object,
-    seal_sanitized_object,
+    AgeSanitizedKeyRing, BackendHealthStatus, DEFAULT_MAX_DECOMPRESSED_BYTES, OpenDalVault,
+    SanitizedKeyRing, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta, blake3_of,
+    open_sanitized_object, seal_sanitized_object,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -178,9 +178,15 @@ async fn sanitized_cas_roundtrip_and_tamper_detection_on_memory_and_fs() -> Test
         raw_recipient: "age1rawexample".to_owned(),
         sanitized_recipient: keys.recipient_string(),
     };
+    assert_eq!(
+        mem.health_check().await?.status,
+        BackendHealthStatus::Uninitialized
+    );
     mem.put_vault_meta(&meta).await?;
     assert_eq!(mem.get_vault_meta().await?, meta);
-    assert!(mem.health_check().await?.reachable);
+    let health = mem.health_check().await?;
+    assert!(health.reachable);
+    assert_eq!(health.status, BackendHealthStatus::Ready);
 
     mem.put_object(KeyDomain::Sanitized, &digest, ciphertext.clone())
         .await?;

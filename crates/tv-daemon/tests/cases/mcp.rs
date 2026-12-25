@@ -128,3 +128,37 @@ async fn invalid_index_replacement_blocks_cached_reads_until_a_valid_snapshot_re
     assert_eq!(after["result"], before["result"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_reloads_clean_wal_snapshot_when_wal_sidecar_is_removed() -> Result {
+    let tmp = TempDir::new()?;
+    let cfg = config(&tmp)?;
+    seed(&cfg)?;
+    let snapshot = cfg.vault_home.join("clean-snapshot.sqlite");
+    fs::copy(&cfg.index_db, &snapshot)?;
+    let server = Server::start(&cfg).await?;
+    let headers = mcp_session(&server).await?;
+    let read = json!({"name":"read_case","arguments":{"case_id":CASE,"view":"card"}});
+    let before = rpc(&server, &headers, 2, "tools/call", read.clone()).await?;
+    assert!(before.get("result").is_some());
+
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = cfg.index_db.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(sidecar);
+    }
+    fs::rename(&snapshot, &cfg.index_db)?;
+
+    let after = rpc(&server, &headers, 3, "tools/call", read).await?;
+    assert_eq!(after["result"], before["result"]);
+    let search = rpc(
+        &server,
+        &headers,
+        4,
+        "tools/call",
+        json!({"name":"search_cases","arguments":{"query":"provenance"}}),
+    )
+    .await?;
+    assert!(search.get("result").is_some());
+    Ok(())
+}

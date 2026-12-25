@@ -87,6 +87,24 @@ fn claude_only_recovers_after_a_resolution_or_confirmed_success() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn claude_empty_git_branch_does_not_mask_later_branch() -> TestResult {
+    let tmp = TempDir::new()?;
+    fs::write(
+        tmp.path().join("branch.jsonl"),
+        concat!(
+            r#"{"type":"user","gitBranch":"","message":{"content":"Start"}}"#,
+            "\n",
+            r#"{"type":"assistant","gitBranch":"feat/real-branch","message":{"content":"Ok"}}"#,
+            "\n"
+        ),
+    )?;
+    let adapter = ClaudeAdapter::new(tmp.path().to_path_buf());
+    let session = adapter.load_session("branch")?;
+    assert_eq!(session.branch.as_deref(), Some("feat/real-branch"));
+    Ok(())
+}
+
 fn write_codex_db(path: &Path, rollout: &Path) -> TestResult {
     let conn = Connection::open(path)?;
     conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)")?;

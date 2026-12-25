@@ -73,27 +73,9 @@ impl Cards<'_> {
         }
     }
 
-    fn get(&self, id: &CaseId) -> Result<CaseCard, ImproveError> {
-        let record = self
-            .source
-            .get_searchable_card(id, self.rights)
-            .map_err(|_| ImproveError::EvalFailed("cannot read indexed card".into()))?
-            .filter(|record| &record.case_id == id)
-            .ok_or_else(missing_evidence)?;
-        let card = self.decode(&record)?;
-        if !self.include_subagents && card.parent_session_id.is_some() {
-            return Err(missing_evidence());
-        }
-        Ok(card)
-    }
-
     pub(crate) fn evidence(&self, case_ids: &[CaseId]) -> Result<Vec<CaseCard>, ImproveError> {
         let mut ids = case_ids.iter().collect::<BTreeSet<_>>();
-        if self.repo.is_none() {
-            return ids.into_iter().map(|id| self.get(id)).collect();
-        }
-
-        // Only the list query checks the indexed repository and rights in the same snapshot.
+        // Always read via list_searchable_cards so all evidence is checked in a single snapshot.
         let mut cards = self.matching(|id| ids.remove(id))?;
         if !ids.is_empty()
             || (!self.include_subagents

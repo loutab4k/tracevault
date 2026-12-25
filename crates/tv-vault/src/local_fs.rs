@@ -9,7 +9,9 @@ use tv_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 use crate::fs_guard::{FsRoot, check_identity, file_metadata, open_regular_readonly};
 #[cfg(unix)]
 use crate::fs_guard::{private_file, sync_directory};
-use crate::store::{Entry, Store, VAULT_META_PATH, parse_meta};
+use crate::store::{
+    Entry, MAX_CIPHERTEXT_BYTES, MAX_META_BYTES, Store, VAULT_META_PATH, parse_meta,
+};
 use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path, proof_rel_path};
 
 #[cfg(windows)]
@@ -126,7 +128,16 @@ impl LocalFsVault {
         data: &[u8],
         if_absent: bool,
     ) -> Result<bool, VaultError> {
+        let limit = if rel == VAULT_META_PATH {
+            MAX_META_BYTES
+        } else {
+            MAX_CIPHERTEXT_BYTES
+        };
+        if data.is_empty() || data.len() as u64 > limit {
+            return Err(VaultError::Backend("invalid vault entry size".into()));
+        }
         let path = self.root.entry(rel, true)?;
+        // Atomic rename replaces the directory entry without writing through an existing hard link.
         match path.symlink_metadata() {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return Err(VaultError::Backend("invalid filesystem vault entry".into())),
@@ -349,16 +360,10 @@ impl LocalFsVault {
         let _lock = self.root.lock_shared()?;
         let path = self.root.entry(VAULT_META_PATH, false)?;
         let present = file_metadata(&path)?.is_some();
-        Ok(BackendHealth {
-            backend_id: self.backend_id.clone(),
-            scheme: "fs".into(),
-            reachable: true,
-            detail: if present {
-                "vault.meta.json present"
-            } else {
-                "reachable (uninitialized)"
-            }
-            .into(),
+        Ok(if present {
+            BackendHealth::ready(self.backend_id.clone(), "fs", "vault.meta.json present")
+        } else {
+            BackendHealth::uninitialized(self.backend_id.clone(), "fs", "reachable (uninitialized)")
         })
     }
 }

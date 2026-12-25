@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Healthcheck { url, timeout_secs }) => {
-            healthcheck::check(url, Duration::from_secs(timeout_secs))
+            healthcheck::check(&url, Duration::from_secs(timeout_secs))
         }
         None => serve(cli.server),
     };

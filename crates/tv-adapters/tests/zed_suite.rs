@@ -171,6 +171,37 @@ fn discovery_does_not_read_data_and_load_checks_plain_json_size() -> TestResult 
 }
 
 #[test]
+fn sql_null_thread_data_is_not_reported_as_oversized() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("threads.db");
+    let db = Connection::open(&path)?;
+    db.execute_batch(&format!(
+        "CREATE TABLE threads (
+            id TEXT PRIMARY KEY, summary TEXT NOT NULL, updated_at TEXT NOT NULL,
+            data_type TEXT NOT NULL, data BLOB
+         );
+         INSERT INTO threads VALUES ('null-json', '', '{UPDATED}', 'json', NULL);
+         INSERT INTO threads VALUES ('null-zstd', '', '{UPDATED}', 'zstd', NULL);
+         INSERT INTO threads VALUES ('big-json', '', '{UPDATED}', 'json', zeroblob({}));",
+        DEFAULT_MAX_DECOMPRESSED_BYTES + 1
+    ))?;
+    drop(db);
+    let adapter = ZedAdapter::new(path);
+    for id in ["null-json", "null-zstd"] {
+        assert!(matches!(
+            adapter.load_session(id),
+            Err(AdapterError::MalformedRecord(reason))
+                if reason.contains("missing") && !reason.contains("128 MiB")
+        ));
+    }
+    assert!(matches!(
+        adapter.load_session("big-json"),
+        Err(AdapterError::MalformedRecord(reason)) if reason.contains("128 MiB")
+    ));
+    Ok(())
+}
+
+#[test]
 fn unmigrated_idle_wal_db_stays_untouched_and_legacy_tools_are_linked() -> TestResult {
     let (dir, db, adapter) = database(false)?;
     let thread = json!({"summary":"Old", "messages":[

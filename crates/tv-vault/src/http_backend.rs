@@ -238,11 +238,10 @@ impl Store for HttpVaultBackend {
             serde_json::from_slice(&bytes)
                 .map_err(|_| VaultError::Backend("invalid remote vault health response".into()))?
         };
-        Ok(BackendHealth {
-            backend_id: self.backend_id.clone(),
-            scheme: self.base.scheme().to_owned(),
-            reachable: health.ok,
-            detail: if health.ok { "healthy" } else { "unhealthy" }.into(),
+        Ok(if health.ok {
+            BackendHealth::ready(self.backend_id.clone(), self.base.scheme(), "healthy")
+        } else {
+            BackendHealth::unreachable(self.backend_id.clone(), self.base.scheme(), "unhealthy")
         })
     }
 }

@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tv_adapters::hash::sha256_digest;
@@ -141,9 +143,29 @@ pub(super) fn validate_tree(dir: &Path, manifest: &CaseManifest) -> CommandResul
     Ok(directories)
 }
 
-fn remove_bundle(dir: &Path, manifest: &CaseManifest) -> CommandResult<()> {
+static REMOVAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn tombstone_path(parent: &Path, name: &str) -> CommandResult<PathBuf> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for _ in 0..16 {
+        let seq = REMOVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".removing-{name}-{nanos}-{pid}-{seq}"));
+        match candidate.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(failure(e)),
+            Ok(_) => {}
+        }
+    }
+    Err(failure("staging removal tombstone already exists"))
+}
+
+fn unlink_validated_bundle(dir: &Path, manifest: &CaseManifest) -> CommandResult<()> {
     let dirs = validate_tree(dir, manifest)?;
     // Only the staged manifest's relative paths may be removed, never artifact source paths.
+    // Remove manifest.json last so any crash before completion leaves it intact for recovery.
     for rel in manifest
         .files_blake3()
         .keys()
@@ -151,10 +173,10 @@ fn remove_bundle(dir: &Path, manifest: &CaseManifest) -> CommandResult<()> {
         .chain(["manifest.json"])
     {
         let path = join_rel_components(dir, rel);
-        let parent = path
+        let entry_parent = path
             .parent()
             .ok_or_else(|| failure("invalid staged path"))?;
-        if directory(parent)?.is_none() {
+        if directory(entry_parent)?.is_none() {
             continue;
         }
         match path.symlink_metadata() {
@@ -172,6 +194,85 @@ fn remove_bundle(dir: &Path, manifest: &CaseManifest) -> CommandResult<()> {
         }
     }
     Ok(())
+}
+
+fn remove_empty_tombstone_dirs(dir: &Path) -> CommandResult<()> {
+    let mut pending = vec![dir.to_owned()];
+    let mut directories = Vec::new();
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(&path).map_err(failure)? {
+            let item = entry.map_err(failure)?.path();
+            if item.symlink_metadata().map_err(failure)?.is_dir() {
+                pending.push(item);
+            } else {
+                return Err(failure(
+                    "incomplete staging removal tombstone missing manifest.json",
+                ));
+            }
+        }
+        directories.push(path);
+    }
+    for path in directories.iter().rev() {
+        if directory(path)?.is_some() {
+            fs::remove_dir(path).map_err(failure)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_bundle(dir: &Path, manifest: &CaseManifest) -> CommandResult<()> {
+    let _ = validate_tree(dir, manifest)?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| failure("invalid staging directory parent"))?;
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| failure("invalid staging directory name"))?;
+    if directory(parent)?.is_none() {
+        return Err(failure("staging parent directory is missing"));
+    }
+    // Atomically move rev-N aside before unlinking so a mid-unlink crash cannot wedge purge_one.
+    let tombstone = tombstone_path(parent, name)?;
+    fs::rename(dir, &tombstone).map_err(failure)?;
+    unlink_validated_bundle(&tombstone, manifest)
+}
+
+fn sweep_tombstones(paths: &VaultPaths, record: &IndexedRevisionRecord) -> CommandResult<bool> {
+    let case_dir = paths
+        .staging_dir
+        .join("cases")
+        .join(record.case_id.as_str());
+    if directory(&case_dir)?.is_none() {
+        return Ok(false);
+    }
+    let prefix = format!(".removing-rev-{}-", record.revision.get());
+    let mut swept = false;
+    for entry in fs::read_dir(&case_dir).map_err(failure)? {
+        let entry = entry.map_err(failure)?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            continue;
+        }
+        let Some(tombstone) = directory(&entry.path())? else {
+            continue;
+        };
+        match tombstone.join("manifest.json").symlink_metadata() {
+            Ok(_) => {
+                let (manifest, _) = read_manifest(&tombstone, record)?;
+                unlink_validated_bundle(&tombstone, &manifest)?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                remove_empty_tombstone_dirs(&tombstone)?;
+            }
+            Err(e) => return Err(failure(e)),
+        }
+        swept = true;
+    }
+    Ok(swept)
 }
 
 pub(super) fn rollback(
@@ -210,12 +311,13 @@ pub(super) fn purge_one(
     if !verified(record.state) {
         return Ok(false);
     }
-    let Some(dir) = directory(&stage_path(paths, id, revision))? else {
-        return Ok(false);
-    };
-    let (manifest, _) = read_manifest(&dir, &record)?;
-    remove_bundle(&dir, &manifest)?;
-    Ok(true)
+    let mut purged = sweep_tombstones(paths, &record)?;
+    if let Some(dir) = directory(&stage_path(paths, id, revision))? {
+        let (manifest, _) = read_manifest(&dir, &record)?;
+        remove_bundle(&dir, &manifest)?;
+        purged = true;
+    }
+    Ok(purged)
 }
 
 pub(super) fn purge(paths: &VaultPaths, case: Option<String>, as_json: bool) -> CommandResult {

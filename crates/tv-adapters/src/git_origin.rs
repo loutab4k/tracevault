@@ -333,8 +333,13 @@ fn origin_url(config: &str) -> Result<Option<String>, ()> {
 }
 
 fn all_remote_urls(config: &str) -> Result<Vec<String>, ()> {
-    let mut in_remote = false;
-    let mut in_extensions = false;
+    enum ConfigSection {
+        Other,
+        Remote,
+        Extensions,
+    }
+
+    let mut section_kind = ConfigSection::Other;
     let mut urls = Vec::new();
     for (logical, _) in logical_config_lines(config)? {
         let mut line = logical.trim();
@@ -343,36 +348,43 @@ fn all_remote_urls(config: &str) -> Result<Vec<String>, ()> {
                 return Err(());
             }
             let (base, _) = section_base_and_sub(section);
-            in_remote = is_any_remote_section(section);
-            in_extensions = base.eq_ignore_ascii_case("extensions");
+            section_kind = if is_any_remote_section(section) {
+                ConfigSection::Remote
+            } else if base.eq_ignore_ascii_case("extensions") {
+                ConfigSection::Extensions
+            } else {
+                ConfigSection::Other
+            };
             line = rest;
         }
-        if in_extensions {
-            if let Some((key, raw)) = line.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("worktreeconfig")
-                    && !is_explicitly_false_git_bool(raw)
-                {
+        match section_kind {
+            ConfigSection::Extensions => {
+                if let Some((key, raw)) = line.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("worktreeconfig")
+                        && !is_explicitly_false_git_bool(raw)
+                    {
+                        return Err(());
+                    }
+                } else if line.trim().eq_ignore_ascii_case("worktreeconfig") {
                     return Err(());
                 }
-            } else if line.trim().eq_ignore_ascii_case("worktreeconfig") {
-                return Err(());
             }
+            ConfigSection::Remote => {
+                let Some((key, raw)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                if !key.eq_ignore_ascii_case("url") && !key.eq_ignore_ascii_case("pushurl") {
+                    continue;
+                }
+                let value = raw.trim();
+                if value.is_empty() {
+                    return Err(());
+                }
+                urls.push(value.to_owned());
+            }
+            ConfigSection::Other => {}
         }
-        if !in_remote {
-            continue;
-        }
-        let Some((key, raw)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if !key.eq_ignore_ascii_case("url") && !key.eq_ignore_ascii_case("pushurl") {
-            continue;
-        }
-        let value = raw.trim();
-        if value.is_empty() {
-            return Err(());
-        }
-        urls.push(value.to_owned());
     }
     Ok(urls)
 }

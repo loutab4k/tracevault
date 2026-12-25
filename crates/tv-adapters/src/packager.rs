@@ -24,7 +24,9 @@ pub fn validate_exclude_patterns(patterns: &[String]) -> Result<(), AdapterError
 
 use publish::write_staged_files_atomically;
 
-use crate::blobs::{BLOB_THRESHOLD_BYTES, PREVIEW_EDGE_CHARS, offload_event_content};
+use crate::blobs::{
+    BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offload_event_content,
+};
 use crate::distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
 use crate::hash::{blake3_digest, sha256_digest, sha256_hex_string};
 use crate::linker::LinkedCase;
@@ -198,7 +200,7 @@ fn redact_and_offload_events(
         check_size("redacted event content", content.len())?;
         let seq =
             NonZeroU64::new(u64::try_from(idx + 1).unwrap_or(u64::MAX)).unwrap_or(NonZeroU64::MIN);
-        let span = EventSpan {
+        let mut span = EventSpan {
             case_id: linked.case_id.clone(),
             seq,
             span_id: raw.span_id.clone(),
@@ -216,12 +218,13 @@ fn redact_and_offload_events(
             reasoning,
         };
 
-        let offloaded = offload_event_content(span, BLOB_THRESHOLD_BYTES, PREVIEW_EDGE_CHARS)?;
-        if let (Some(digest), Some(blob_bytes)) = (offloaded.blob_sha256, offloaded.blob_bytes) {
-            blobs.insert(digest, blob_bytes);
+        if let OffloadOutcome::Offloaded { sha256, bytes } =
+            offload_event_content(&mut span, BLOB_THRESHOLD_BYTES, PREVIEW_EDGE_CHARS)?
+        {
+            blobs.insert(sha256, bytes);
         }
-        jsonl.event(&offloaded.event)?;
-        events.push(offloaded.event);
+        jsonl.event(&span)?;
+        events.push(span);
     }
 
     Ok(RedactedEvents {

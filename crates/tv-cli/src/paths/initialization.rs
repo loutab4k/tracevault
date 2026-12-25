@@ -112,39 +112,54 @@ fn has_indexed_cases(paths: &VaultPaths) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+enum InitKeyState {
+    BothPresent,
+    FreshNeitherPresent,
+    MissingKey(&'static str),
+}
+
+impl InitKeyState {
+    fn classify(sanitized_exists: bool, raw_exists: bool, has_vault_state: bool) -> Self {
+        match (sanitized_exists, raw_exists, has_vault_state) {
+            (true, true, _) => Self::BothPresent,
+            (false, false, false) => Self::FreshNeitherPresent,
+            (false, _, _) => Self::MissingKey("sanitized"),
+            (true, false, _) => Self::MissingKey("raw"),
+        }
+    }
+}
+
 fn local_recipients(paths: &VaultPaths, registered: bool) -> Result<VaultMeta, String> {
     let _guard = initialization_lock(paths)?;
-    // A disconnected key is never a request to create a different identity.
+    // A disconnected or half-initialized key is never a request to create a different identity.
     let sanitized_exists = ensure_key_file_slot(&paths.sanitized_key)?;
     let raw_exists = ensure_key_file_slot(&paths.raw_key)?;
-    if (!sanitized_exists || !raw_exists) && (registered || has_indexed_cases(paths)?) {
-        for (role, available) in [("sanitized", sanitized_exists), ("raw", raw_exists)] {
-            if !available {
+    let has_vault_state =
+        (!sanitized_exists && !raw_exists) && (registered || has_indexed_cases(paths)?);
+    let (san_keys, raw_keys) =
+        match InitKeyState::classify(sanitized_exists, raw_exists, has_vault_state) {
+            InitKeyState::BothPresent => (
+                AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(|e| e.to_string())?,
+                AgeRawKeyRing::load_file(&paths.raw_key).map_err(|e| e.to_string())?,
+            ),
+            InitKeyState::FreshNeitherPresent => {
+                let san_keys = AgeSanitizedKeyRing::generate();
+                san_keys
+                    .save_file_0600(&paths.sanitized_key)
+                    .map_err(|e| e.to_string())?;
+                let raw_keys = AgeRawKeyRing::generate();
+                if let Err(e) = raw_keys.save_file_0600(&paths.raw_key) {
+                    let _ = fs::remove_file(&paths.sanitized_key);
+                    return Err(e.to_string());
+                }
+                (san_keys, raw_keys)
+            }
+            InitKeyState::MissingKey(role) => {
                 return Err(format!(
                     "missing keys/{role}.agekey for an existing vault. Restore the original key."
                 ));
             }
-        }
-    }
-    let san_keys = if sanitized_exists {
-        AgeSanitizedKeyRing::load_file(&paths.sanitized_key).map_err(|e| e.to_string())?
-    } else {
-        let generated = AgeSanitizedKeyRing::generate();
-        generated
-            .save_file_0600(&paths.sanitized_key)
-            .map_err(|e| e.to_string())?;
-        generated
-    };
-
-    let raw_keys = if raw_exists {
-        AgeRawKeyRing::load_file(&paths.raw_key).map_err(|e| e.to_string())?
-    } else {
-        let generated = AgeRawKeyRing::generate();
-        generated
-            .save_file_0600(&paths.raw_key)
-            .map_err(|e| e.to_string())?;
-        generated
-    };
+        };
 
     if san_keys.recipient_string() == raw_keys.recipient_string() {
         return Err("split-key violation: sanitized and raw keys must be distinct".to_owned());

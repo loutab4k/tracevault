@@ -111,33 +111,64 @@ fn verify_descriptor(file: &File, entry: &Metadata) -> io::Result<u64> {
             ));
         }
     }
+    #[cfg(not(unix))]
+    if opened.len() != entry.len() || opened.modified().ok() != entry.modified().ok() {
+        return Err(io::Error::other(
+            "cache entry changed between stat and open",
+        ));
+    }
     Ok(opened.len())
 }
 
-fn verify_digests(
-    bytes: &[u8],
-    expected_blake3: Option<&Blake3Digest>,
-    expected_sha256: Option<&HexDigest64>,
-) -> Result<(), IndexError> {
-    if expected_blake3.is_none() && expected_sha256.is_none() {
-        return Err(IndexError::Storage(
-            "cache requires an expected digest".into(),
-        ));
+#[derive(Clone, Copy)]
+enum ExpectedDigest<'a> {
+    Blake3(&'a Blake3Digest),
+    Sha256(&'a HexDigest64),
+    Both(&'a Blake3Digest, &'a HexDigest64),
+}
+
+impl<'a> ExpectedDigest<'a> {
+    fn from_options(
+        blake3: Option<&'a Blake3Digest>,
+        sha256: Option<&'a HexDigest64>,
+    ) -> Result<Self, IndexError> {
+        match (blake3, sha256) {
+            (Some(b3), Some(sha)) => Ok(Self::Both(b3, sha)),
+            (Some(b3), None) => Ok(Self::Blake3(b3)),
+            (None, Some(sha)) => Ok(Self::Sha256(sha)),
+            (None, None) => Err(IndexError::Storage(
+                "cache requires an expected digest".into(),
+            )),
+        }
     }
-    if let Some(expected) = expected_blake3
-        && blake3::hash(bytes).to_hex().as_str() != expected.as_str()
-    {
+
+    fn verify(self, bytes: &[u8]) -> Result<(), IndexError> {
+        match self {
+            Self::Blake3(b3) => verify_blake3(bytes, b3),
+            Self::Sha256(sha) => verify_sha256(bytes, sha),
+            Self::Both(b3, sha) => {
+                verify_blake3(bytes, b3)?;
+                verify_sha256(bytes, sha)
+            }
+        }
+    }
+}
+
+fn verify_blake3(bytes: &[u8], expected: &Blake3Digest) -> Result<(), IndexError> {
+    if blake3::hash(bytes).to_hex().as_str() != expected.as_str() {
         return Err(IndexError::Storage("cache blake3 mismatch".into()));
     }
-    if let Some(expected) = expected_sha256 {
-        use std::fmt::Write as _;
-        let mut actual = String::with_capacity(64);
-        for byte in Sha256::digest(bytes) {
-            let _ = write!(&mut actual, "{byte:02x}");
-        }
-        if actual != expected.as_str() {
-            return Err(IndexError::Storage("cache sha256 mismatch".into()));
-        }
+    Ok(())
+}
+
+fn verify_sha256(bytes: &[u8], expected: &HexDigest64) -> Result<(), IndexError> {
+    use std::fmt::Write as _;
+    let mut actual = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(&mut actual, "{byte:02x}");
+    }
+    if actual != expected.as_str() {
+        return Err(IndexError::Storage("cache sha256 mismatch".into()));
     }
     Ok(())
 }
@@ -187,11 +218,7 @@ impl SecureCache {
         expected_blake3: Option<&Blake3Digest>,
         expected_sha256: Option<&HexDigest64>,
     ) -> Result<Option<Bytes>, IndexError> {
-        if expected_blake3.is_none() && expected_sha256.is_none() {
-            return Err(IndexError::Storage(
-                "cache read requires an expected digest".into(),
-            ));
-        }
+        let expected = ExpectedDigest::from_options(expected_blake3, expected_sha256)?;
         let path = self.entry(case_id, revision, rel)?;
         let parent = path
             .parent()
@@ -207,6 +234,7 @@ impl SecureCache {
         };
         let size = verify_descriptor(&file, &meta)?;
         if size > MAX_CACHE_READ_BYTES {
+            self.remove_corrupt(file, parent, &path, size);
             return Err(IndexError::Storage(
                 "cache entry exceeded 128 MiB read cap".into(),
             ));
@@ -216,11 +244,15 @@ impl SecureCache {
             .take(MAX_CACHE_READ_BYTES + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_CACHE_READ_BYTES {
+            self.remove_corrupt(file, parent, &path, size);
             return Err(IndexError::Storage(
                 "cache entry exceeded 128 MiB read cap".into(),
             ));
         }
-        verify_digests(&bytes, expected_blake3, expected_sha256)?;
+        if let Err(err) = expected.verify(&bytes) {
+            self.remove_corrupt(file, parent, &path, size);
+            return Err(err);
+        }
         touch_modified(&path, file);
         Ok(Some(Bytes::from(bytes)))
     }
@@ -234,8 +266,9 @@ impl SecureCache {
         expected_blake3: Option<&Blake3Digest>,
         expected_sha256: Option<&HexDigest64>,
     ) -> Result<PathBuf, IndexError> {
+        let expected = ExpectedDigest::from_options(expected_blake3, expected_sha256)?;
         let path = self.entry(case_id, revision, rel)?;
-        verify_digests(bytes, expected_blake3, expected_sha256)?;
+        expected.verify(bytes)?;
         let case_dir = self.root.join(case_id.as_str());
         let pid = std::process::id();
         let nonce = SystemTime::now()
@@ -253,12 +286,30 @@ impl SecureCache {
             private_directory(&case_dir)?;
             options.open(&tmp)?
         };
-        if let Err(e) = file.write_all(bytes) {
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
             Self::cleanup_temp(file, &tmp, &case_dir);
             return Err(e.into());
         }
         self.publish(file, &tmp, &case_dir, &path, bytes.len() as u64)?;
         Ok(path)
+    }
+
+    fn remove_corrupt(&self, file: File, parent: &Path, path: &Path, size: u64) {
+        let Ok(_guard) = self.budget.lock() else {
+            return;
+        };
+        let verified = checked_directory(parent, MissingDirectory::Reject).is_ok()
+            && checked_file(path)
+                .ok()
+                .flatten()
+                .is_some_and(|meta| verify_descriptor(&file, &meta).is_ok());
+        #[cfg(not(unix))]
+        drop(file);
+        if verified && fs::remove_file(path).is_ok() {
+            let _ = self.budget.replace(&self.root, size, 0);
+        }
+        #[cfg(unix)]
+        drop(file);
     }
 
     fn cleanup_temp(file: File, tmp: &Path, case_dir: &Path) {

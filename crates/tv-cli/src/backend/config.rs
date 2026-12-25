@@ -115,7 +115,9 @@ impl Config {
                 token_file,
             } => {
                 let file = token_file.map(|file| paths.root.join(file));
-                return http_backend(&url, token_env.as_deref(), file.as_deref(), &backend_id);
+                let token = TokenSource::resolve(token_env.as_deref(), file.as_deref())
+                    .map_err(invalid_argument)?;
+                return http_backend(&url, &token, &backend_id);
             }
             Self::S3 {
                 bucket,
@@ -203,28 +205,42 @@ impl VaultOptions {
     }
 }
 
-pub(crate) fn http_backend(
-    url: &str,
-    variable: Option<&str>,
-    file: Option<&Path>,
-    id: &str,
-) -> CommandResult<Backend> {
+/// Secret bearer token source for an HTTP(S) vault endpoint.
+pub(crate) enum TokenSource {
+    Env(String),
+    File(PathBuf),
+}
+
+impl TokenSource {
+    pub(crate) fn resolve(variable: Option<&str>, file: Option<&Path>) -> Result<Self, String> {
+        match (variable, file) {
+            (Some(name), None) if !name.is_empty() && !name.contains(['=', '\0']) => {
+                Ok(Self::Env(name.to_owned()))
+            }
+            (None, Some(path)) => Ok(Self::File(path.to_path_buf())),
+            _ => Err(
+                "specify exactly one bearer token source (environment variable or file)".to_owned(),
+            ),
+        }
+    }
+
+    fn load(&self) -> Result<String, String> {
+        let mut token = match self {
+            Self::Env(name) => env::var(name)
+                .map_err(|_| "vault token environment variable is unavailable".to_owned())?,
+            Self::File(path) => read_regular_text(path, "vault token file", true)?
+                .ok_or_else(|| "vault token file is missing".to_owned())?,
+        };
+        token.truncate(token.trim_end_matches(['\r', '\n']).len());
+        Ok(token)
+    }
+}
+
+pub(crate) fn http_backend(url: &str, token: &TokenSource, id: &str) -> CommandResult<Backend> {
     let base = url
         .parse()
         .map_err(|_| invalid_argument("invalid vault URL, expected an HTTP(S) base URL"))?;
-    let mut token = match (variable, file) {
-        (Some(name), None) if !name.is_empty() && !name.contains(['=', '\0']) => env::var(name)
-            .map_err(|_| invalid_argument("vault token environment variable is unavailable"))?,
-        (None, Some(path)) => read_regular_text(path, "vault token file", true)
-            .map_err(invalid_argument)?
-            .ok_or_else(|| invalid_argument("vault token file is missing"))?,
-        _ => {
-            return Err(invalid_argument(
-                "specify exactly one bearer token source (environment variable or file)",
-            ));
-        }
-    };
-    token.truncate(token.trim_end_matches(['\r', '\n']).len());
+    let token = token.load().map_err(invalid_argument)?;
     let backend = HttpVaultBackend::new(base, token.into()).map_err(invalid_argument)?;
     Ok(Backend::new(backend.with_backend_id(id)))
 }

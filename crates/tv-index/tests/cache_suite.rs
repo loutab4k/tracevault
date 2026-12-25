@@ -174,13 +174,17 @@ fn verified_hits_refresh_lru_and_eviction_cleans_only_orphans() -> TestResult {
     File::create(&orphan)?.set_modified(old)?;
     File::create(&active)?;
     let wrong = Blake3Digest::parse("0".repeat(64))?;
-    let cold_time = cold.metadata()?.modified()?;
     assert!(
         cache
             .read_verified(&id, other, &rel, Some(&wrong), None)
             .is_err()
     );
-    assert_eq!(cold.metadata()?.modified()?, cold_time);
+    assert!(!cold.exists());
+    let cold = write(other)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cold)?
+        .set_modified(now - Duration::from_secs(600))?;
     assert!(
         cache
             .read_verified(&id, first, &rel, Some(&digest), None)?
@@ -294,14 +298,22 @@ fn sha_and_blake_are_both_required_when_supplied_and_replacement_is_atomic() -> 
             .read_verified(&id, rev, &rel, Some(&digest), Some(&invalid))
             .is_err()
     );
-    assert_eq!(path.metadata()?.modified()?, before);
+    assert!(!path.exists());
     assert!(
         cache
             .write_verified_atomic(&id, rev, &rel, b"new", None, Some(&invalid))
             .is_err()
     );
+    assert!(!path.exists());
+    let path = cache.write_verified_atomic(&id, rev, &rel, data, None, Some(&sha))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(past)?;
+    let before_hit = path.metadata()?.modified()?;
     let hit = cache.read_verified(&id, rev, &rel, Some(&digest), Some(&sha))?;
     assert_eq!(hit.as_deref(), Some(data.as_slice()));
+    assert!(path.metadata()?.modified()? > before_hit);
     assert!(path.metadata()?.modified()? > before);
     Ok(())
 }
@@ -378,5 +390,55 @@ fn concurrent_eviction_cannot_remove_a_writers_staging_directory() -> TestResult
         Ok(())
     })?;
     assert_eq!(std::fs::read_dir(cache.root())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn corrupted_cache_entry_is_removed_so_next_read_misses() -> TestResult {
+    use tv_spec::HexDigest64;
+
+    let dir = TempDir::new()?;
+    let data = b"hello world";
+    let cache = SecureCache::new(dir.path().join("cache"), data.len() as u64)?;
+    let id = CaseId::parse("self-heal")?;
+    let rev = RevisionNumber::new(1)?;
+    let rel = SafeRelPath::parse("sanitized/payload.json")?;
+    let b3 = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
+    let sha = HexDigest64::parse(
+        "sha256",
+        concat!(
+            "b94d27b9934d3e08a52e52d7da7dabfa",
+            "c484efe37a5380ee9088f7ace2efcde9"
+        ),
+    )?;
+
+    let path = cache.write_verified_atomic(&id, rev, &rel, data, Some(&b3), Some(&sha))?;
+    assert_eq!(
+        cache
+            .read_verified(&id, rev, &rel, Some(&b3), Some(&sha))?
+            .as_deref(),
+        Some(data.as_slice())
+    );
+
+    std::fs::write(&path, b"corrupt-byt")?;
+    assert!(
+        cache
+            .read_verified(&id, rev, &rel, Some(&b3), Some(&sha))
+            .is_err()
+    );
+    assert!(!path.exists());
+    assert!(
+        cache
+            .read_verified(&id, rev, &rel, Some(&b3), Some(&sha))?
+            .is_none()
+    );
+
+    cache.write_verified_atomic(&id, rev, &rel, data, Some(&b3), Some(&sha))?;
+    assert_eq!(
+        cache
+            .read_verified(&id, rev, &rel, Some(&b3), Some(&sha))?
+            .as_deref(),
+        Some(data.as_slice())
+    );
     Ok(())
 }

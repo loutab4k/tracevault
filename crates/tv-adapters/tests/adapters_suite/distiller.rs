@@ -246,3 +246,104 @@ fn distiller_streams_past_80_events_avoids_prose_false_positives_and_gates_what_
     assert_eq!(failed_card.metrics.total_tokens, Some(350));
     Ok(())
 }
+
+#[test]
+fn distiller_bounds_nested_json_command_lookup_and_handles_empty_metrics() -> TestResult {
+    let case_id = CaseId::parse("2026-12-25_t3_00112233")?;
+    let nested = |depth: usize| {
+        let mut s = String::new();
+        for _ in 0..depth {
+            s.push_str(r#"{"input":"#);
+        }
+        s.push_str(r#"{"command":"pytest -q"}"#);
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    };
+
+    let within = make_span(
+        &case_id,
+        1,
+        Actor::Assistant,
+        EventType::ToolCall,
+        None,
+        None,
+        &nested(16),
+    )?;
+    let too_deep = make_span(
+        &case_id,
+        2,
+        Actor::Assistant,
+        EventType::ToolCall,
+        None,
+        None,
+        &nested(64),
+    )?;
+    let extreme = make_span(
+        &case_id,
+        3,
+        Actor::Assistant,
+        EventType::ToolCall,
+        None,
+        None,
+        &nested(128),
+    )?;
+
+    let within_card = DeterministicCardDistiller.distill(&DistillInput {
+        case_id: &case_id,
+        title: "Within depth",
+        repo_id: None,
+        parent_session_id: None,
+        outcome: "success",
+        models: &[],
+        events: &[within],
+    });
+    assert_eq!(within_card.verification_commands, vec!["pytest -q"]);
+    assert_eq!(within_card.metrics.total_tokens, None);
+    assert_eq!(within_card.metrics.duration_sec, 0);
+
+    let deep_card = DeterministicCardDistiller.distill(&DistillInput {
+        case_id: &case_id,
+        title: "Deep nesting",
+        repo_id: None,
+        parent_session_id: None,
+        outcome: "success",
+        models: &[],
+        events: &[too_deep, extreme],
+    });
+    assert_eq!(deep_card.verification_commands, Vec::<String>::new());
+
+    let mut e1 = make_span(
+        &case_id,
+        1,
+        Actor::User,
+        EventType::Message,
+        None,
+        Some(0),
+        "a",
+    )?;
+    e1.ts = "2026-12-25T10:00:00Z".into();
+    let mut e2 = make_span(
+        &case_id,
+        2,
+        Actor::Assistant,
+        EventType::Message,
+        None,
+        None,
+        "b",
+    )?;
+    e2.ts = "2026-12-25T10:00:42Z".into();
+    let metrics_card = DeterministicCardDistiller.distill(&DistillInput {
+        case_id: &case_id,
+        title: "Metrics",
+        repo_id: None,
+        parent_session_id: None,
+        outcome: "success",
+        models: &[],
+        events: &[e1, e2],
+    });
+    assert_eq!(metrics_card.metrics.total_tokens, Some(0));
+    assert_eq!(metrics_card.metrics.duration_sec, 42);
+    Ok(())
+}

@@ -42,7 +42,10 @@ fn write_atomic(dir: &Path, path: &Path, data: &[u8]) -> io::Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result
+    result?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 pub fn write_proposal_atomic(

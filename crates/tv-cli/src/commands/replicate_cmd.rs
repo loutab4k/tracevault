@@ -16,7 +16,7 @@ use tv_vault::{
 use self::paths::{prepare_destination, separate_destination};
 use super::revision::{existing_index, indexed_revision};
 use super::{CommandResult, failure, invalid_argument, json_output, open_primary};
-use crate::backend::{Backend, http_backend};
+use crate::backend::{Backend, TokenSource, http_backend};
 use crate::paths::VaultPaths;
 
 /// Destination for a verified encrypted copy.
@@ -56,9 +56,42 @@ pub struct ReplicateArgs {
     pub secondary: SecondaryArgs,
 }
 
+enum SecondaryTarget {
+    LocalDir(PathBuf),
+    RemoteHttp { url: String, token: TokenSource },
+}
+
 impl SecondaryArgs {
     pub(super) fn selected(&self) -> bool {
         self.secondary_dir.is_some() || self.secondary_url.is_some()
+    }
+
+    fn target(&self) -> CommandResult<SecondaryTarget> {
+        match (&self.secondary_dir, &self.secondary_url) {
+            (Some(dir), None) => Ok(SecondaryTarget::LocalDir(dir.clone())),
+            (None, Some(url)) => {
+                if self.secondary_token_env.is_none() && self.secondary_token_file.is_none() {
+                    return Err(invalid_argument(
+                        "--secondary-url requires --secondary-token-env or --secondary-token-file",
+                    ));
+                }
+                let token = TokenSource::resolve(
+                    self.secondary_token_env.as_deref(),
+                    self.secondary_token_file.as_deref(),
+                )
+                .map_err(invalid_argument)?;
+                Ok(SecondaryTarget::RemoteHttp {
+                    url: url.clone(),
+                    token,
+                })
+            }
+            (Some(_), Some(_)) => Err(invalid_argument(
+                "specify --secondary-dir or --secondary-url, not both",
+            )),
+            (None, None) => Err(invalid_argument(
+                "specify --secondary-dir or --secondary-url",
+            )),
+        }
     }
 
     pub(super) fn validate(&self) -> CommandResult<()> {
@@ -68,44 +101,25 @@ impl SecondaryArgs {
                 "--secondary-backend-id must be nonempty and distinct from primary",
             ));
         }
-        if !self.selected() {
-            return Err(invalid_argument(
-                "specify --secondary-dir or --secondary-url",
-            ));
-        }
-        if self.secondary_url.is_some()
-            && self.secondary_token_env.is_none()
-            && self.secondary_token_file.is_none()
-        {
-            return Err(invalid_argument(
-                "--secondary-url requires --secondary-token-env or --secondary-token-file",
-            ));
-        }
+        self.target()?;
         Ok(())
     }
 
     fn open(&self, primary: &Backend) -> CommandResult<Backend> {
         let id = self.secondary_backend_id.trim();
-        if let Some(url) = &self.secondary_url {
-            return http_backend(
-                url,
-                self.secondary_token_env.as_deref(),
-                self.secondary_token_file.as_deref(),
-                id,
-            );
+        match self.target()? {
+            SecondaryTarget::RemoteHttp { url, token } => http_backend(&url, &token, id),
+            SecondaryTarget::LocalDir(path) => {
+                let dest = if let Some(source) = primary.local_root() {
+                    separate_destination(source, &path)?
+                } else {
+                    checked_directory(&path, MissingDirectory::Allow).map_err(invalid_argument)?
+                };
+                let vault = LocalFsVault::open_or_create(prepare_destination(&dest)?)
+                    .map_err(replication_error)?;
+                Ok(Backend::new(vault.with_backend_id(id)))
+            }
         }
-        let path = self
-            .secondary_dir
-            .as_deref()
-            .ok_or_else(|| invalid_argument("missing secondary directory"))?;
-        let dest = if let Some(source) = primary.local_root() {
-            separate_destination(source, path)?
-        } else {
-            checked_directory(path, MissingDirectory::Allow).map_err(invalid_argument)?
-        };
-        let vault =
-            LocalFsVault::open_or_create(prepare_destination(&dest)?).map_err(replication_error)?;
-        Ok(Backend::new(vault.with_backend_id(id)))
     }
 }
 

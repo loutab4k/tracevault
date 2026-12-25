@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use clap::Args;
@@ -69,65 +69,89 @@ pub struct CollectArgs {
     pub heuristic_link: bool,
 }
 
-fn count_selected_sources(args: &CollectArgs) -> usize {
-    let plugin_any =
-        args.plugin_bin.is_some() || args.plugin_name.is_some() || args.plugin_session.is_some();
-    usize::from(args.t3_thread.is_some())
-        + usize::from(args.codex_thread.is_some())
-        + usize::from(args.claude_session.is_some())
-        + usize::from(args.opencode_session.is_some())
-        + usize::from(args.gemini_session.is_some())
-        + usize::from(args.zed_thread.is_some())
-        + usize::from(plugin_any)
+enum SelectedSource<'a> {
+    T3(&'a str),
+    Codex(&'a str),
+    Claude(&'a str),
+    OpenCode(&'a str),
+    GeminiCli(&'a str),
+    Zed(&'a str),
+    Plugin {
+        bin: &'a Path,
+        name: &'a str,
+        session: &'a str,
+    },
 }
 
-fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, (u8, String)> {
+fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)> {
     const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
                                 --gemini-session, --zed-thread, or --plugin-*";
-    let source_count = count_selected_sources(args);
-    if source_count == 0 {
-        return Err(invalid_argument(format!(
-            "specify one source: {SOURCE_FLAGS}"
-        )));
-    }
-    if source_count > 1 {
-        return Err(invalid_argument(format!(
-            "specify only one source flag at a time ({SOURCE_FLAGS})"
-        )));
-    }
-
-    let inputs = &args.inputs;
-    let (source, id): (Box<dyn SourceAdapter>, &str) = if let Some(id) = &args.t3_thread {
-        (Box::new(T3Adapter::new(inputs.t3_db())), id)
-    } else if let Some(id) = &args.codex_thread {
-        (Box::new(CodexAdapter::new(inputs.codex_dir())), id)
-    } else if let Some(id) = &args.claude_session {
-        (Box::new(ClaudeAdapter::new(inputs.claude_dir())), id)
-    } else if let Some(id) = &args.opencode_session {
-        (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id)
-    } else if let Some(id) = &args.gemini_session {
-        (Box::new(GeminiCliAdapter::new(inputs.gemini_dir())), id)
-    } else if let Some(id) = &args.zed_thread {
-        (Box::new(ZedAdapter::new(inputs.zed_db())), id)
-    } else if let (Some(bin), Some(name), Some(id)) =
-        (&args.plugin_bin, &args.plugin_name, &args.plugin_session)
+    let mut selected = None;
+    for candidate in [
+        args.t3_thread.as_deref().map(SelectedSource::T3),
+        args.codex_thread.as_deref().map(SelectedSource::Codex),
+        args.claude_session.as_deref().map(SelectedSource::Claude),
+        args.opencode_session
+            .as_deref()
+            .map(SelectedSource::OpenCode),
+        args.gemini_session
+            .as_deref()
+            .map(SelectedSource::GeminiCli),
+        args.zed_thread.as_deref().map(SelectedSource::Zed),
+    ]
+    .into_iter()
+    .flatten()
     {
+        if selected.is_some() {
+            return Err(invalid_argument(format!(
+                "specify only one source flag at a time ({SOURCE_FLAGS})"
+            )));
+        }
+        selected = Some(candidate);
+    }
+    let plugin_any =
+        args.plugin_bin.is_some() || args.plugin_name.is_some() || args.plugin_session.is_some();
+    if plugin_any {
+        if selected.is_some() {
+            return Err(invalid_argument(format!(
+                "specify only one source flag at a time ({SOURCE_FLAGS})"
+            )));
+        }
+        let (Some(bin), Some(name), Some(session)) = (
+            args.plugin_bin.as_deref(),
+            args.plugin_name.as_deref(),
+            args.plugin_session.as_deref(),
+        ) else {
+            return Err(invalid_argument(
+                "plugin collection requires --plugin-bin, --plugin-name, and --plugin-session",
+            ));
+        };
         if super::discover_cmd::reserved(name) {
             return Err(invalid_argument(
                 "plugin name is reserved for a built-in adapter",
             ));
         }
-        (
+        selected = Some(SelectedSource::Plugin { bin, name, session });
+    }
+    selected.ok_or_else(|| invalid_argument(format!("specify one source: {SOURCE_FLAGS}")))
+}
+
+fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, (u8, String)> {
+    let inputs = &args.inputs;
+    let (source, id): (Box<dyn SourceAdapter>, &str) = match select_source(args)? {
+        SelectedSource::T3(id) => (Box::new(T3Adapter::new(inputs.t3_db())), id),
+        SelectedSource::Codex(id) => (Box::new(CodexAdapter::new(inputs.codex_dir())), id),
+        SelectedSource::Claude(id) => (Box::new(ClaudeAdapter::new(inputs.claude_dir())), id),
+        SelectedSource::OpenCode(id) => (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id),
+        SelectedSource::GeminiCli(id) => (Box::new(GeminiCliAdapter::new(inputs.gemini_dir())), id),
+        SelectedSource::Zed(id) => (Box::new(ZedAdapter::new(inputs.zed_db())), id),
+        SelectedSource::Plugin { bin, name, session } => (
             Box::new(
-                PluginAdapter::new(name, bin.clone())
+                PluginAdapter::new(name, bin.to_path_buf())
                     .map_err(|_| invalid_argument("invalid adapter plugin name"))?,
             ),
-            id,
-        )
-    } else {
-        return Err(invalid_argument(
-            "plugin collection requires --plugin-bin, --plugin-name, and --plugin-session",
-        ));
+            session,
+        ),
     };
     load_linked_case(source.as_ref(), id, inputs, args.heuristic_link, false)
         .map_err(LoadCaseError::into_collect_command)
