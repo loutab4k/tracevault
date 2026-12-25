@@ -4,6 +4,7 @@ mod writer;
 
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,16 +18,110 @@ use tv_spec::{ArtifactState, Classification, DataRights, LinkConfidence, Sensiti
 
 pub use reader::{IndexStats, IndexedArtifactRecord, IndexedRevisionSummary};
 
-pub struct SqliteIndex {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationState {
+    Fresh,
+    LegacyV0,
+    LegacyV1,
+    InterruptedMigration,
+    CurrentV2,
+    Unsupported(i64),
+}
+
+impl MigrationState {
+    pub fn detect(conn: &Connection) -> Result<Self, IndexError> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !(0..=SCHEMA_VERSION).contains(&version) {
+            return Ok(Self::Unsupported(version));
+        }
+        let has_cases = conn.table_exists(None, "cases")?;
+        if !has_cases {
+            let has_other_schema_tables = conn.table_exists(None, "revisions")?
+                || conn.table_exists(None, "artifacts")?
+                || conn.table_exists(None, "cases_fts")?
+                || conn.table_exists(None, "case_fts_map")?
+                || conn.table_exists(None, "case_error_tags")?
+                || conn.table_exists(None, "pending_purges")?;
+            return Ok(if version == 0 && !has_other_schema_tables {
+                Self::Fresh
+            } else {
+                Self::InterruptedMigration
+            });
+        }
+        let schema_complete = conn.table_exists(None, "cases_fts")?
+            && conn.table_exists(None, "case_fts_map")?
+            && conn.table_exists(None, "case_error_tags")?
+            && conn.table_exists(None, "pending_purges")?
+            && schema::ADDED_COLUMNS
+                .iter()
+                .try_fold(true, |ok, &(table, column, _)| {
+                    Ok::<bool, rusqlite::Error>(ok && conn.column_exists(None, table, column)?)
+                })?;
+        match version {
+            v if v == SCHEMA_VERSION => Ok(if schema_complete {
+                Self::CurrentV2
+            } else {
+                Self::InterruptedMigration
+            }),
+            1 => Ok(Self::LegacyV1),
+            0 => Ok(if schema_complete {
+                Self::InterruptedMigration
+            } else {
+                Self::LegacyV0
+            }),
+            other => Ok(Self::Unsupported(other)),
+        }
+    }
+}
+
+/// Read-only handle to the SQLite index. Cannot mutate the database at compile time.
+pub struct ReadOnlySqliteIndex {
     conn: Mutex<Connection>,
-    read_only: bool,
+}
+
+impl std::fmt::Debug for ReadOnlySqliteIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOnlySqliteIndex")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadOnlySqliteIndex {
+    pub(super) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, IndexError> {
+        self.conn
+            .lock()
+            .map_err(|_| IndexError::Storage("index mutex poisoned".to_owned()))
+    }
+}
+
+/// Writable handle to the SQLite index.
+pub struct SqliteIndex {
+    inner: ReadOnlySqliteIndex,
 }
 
 impl std::fmt::Debug for SqliteIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqliteIndex")
-            .field("read_only", &self.read_only)
-            .finish_non_exhaustive()
+        f.debug_struct("SqliteIndex").finish_non_exhaustive()
+    }
+}
+
+impl Deref for SqliteIndex {
+    type Target = ReadOnlySqliteIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl AsRef<ReadOnlySqliteIndex> for ReadOnlySqliteIndex {
+    fn as_ref(&self) -> &ReadOnlySqliteIndex {
+        self
+    }
+}
+
+impl AsRef<ReadOnlySqliteIndex> for SqliteIndex {
+    fn as_ref(&self) -> &ReadOnlySqliteIndex {
+        &self.inner
     }
 }
 
@@ -307,55 +402,53 @@ pub fn configure_pragmas(conn: &Connection, read_only: bool) -> Result<(), Index
     Ok(())
 }
 
-fn schema_version(conn: &Connection) -> Result<i64, IndexError> {
-    let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > SCHEMA_VERSION {
+fn require_supported_state(conn: &Connection) -> Result<MigrationState, IndexError> {
+    let state = MigrationState::detect(conn)?;
+    if matches!(state, MigrationState::Unsupported(_)) {
         return Err(IndexError::Storage("unsupported newer index schema".into()));
     }
-    Ok(version)
+    Ok(state)
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), IndexError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let version = schema_version(&tx)?;
-    let existing = tx.table_exists(None, "cases")?;
-    let mut migrate = version < SCHEMA_VERSION
-        || !tx.table_exists(None, "cases_fts")?
-        || !tx.table_exists(None, "case_fts_map")?
-        || !tx.table_exists(None, "case_error_tags")?;
+    let state = require_supported_state(&tx)?;
+    if state == MigrationState::CurrentV2 {
+        drop(tx);
+        checkpoint_purge(conn, false)?;
+        return Ok(());
+    }
+    let existing = state != MigrationState::Fresh;
     tx.execute_batch(schema::SCHEMA_SQL)?;
     for &(table, column, definition) in schema::ADDED_COLUMNS {
         if !tx.column_exists(None, table, column)? {
             tx.execute_batch(&format!(
                 "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))?;
-            migrate = true;
         }
     }
     tx.execute_batch(schema::POST_MIGRATE_INDEXES_SQL)?;
-    if migrate {
-        tx.execute_batch("INSERT INTO cases_fts(cases_fts, rank) VALUES('secure-delete', 1)")?;
-        if existing {
-            tx.execute_batch(&schema::backfill_policy())?;
-            tx.execute_batch(&format!(
-                "DELETE FROM case_error_tags; INSERT INTO case_error_tags(tag,case_id) {}",
-                schema::LEGACY_TAGS
-            ))?;
-            tx.execute_batch(schema::BACKFILL_FTS)?;
-        }
-        tx.pragma_update(
-            None,
-            "user_version",
-            if existing { 0 } else { SCHEMA_VERSION },
-        )?;
+    tx.execute_batch("INSERT INTO cases_fts(cases_fts, rank) VALUES('secure-delete', 1)")?;
+    if existing {
+        tx.execute_batch(&schema::backfill_policy())?;
+        tx.execute_batch(&format!(
+            "DELETE FROM case_error_tags; INSERT INTO case_error_tags(tag,case_id) {}",
+            schema::LEGACY_TAGS
+        ))?;
+        tx.execute_batch(schema::BACKFILL_FTS)?;
     }
+    tx.pragma_update(
+        None,
+        "user_version",
+        if existing { 0 } else { SCHEMA_VERSION },
+    )?;
     tx.commit()?;
-    if existing && migrate {
+    if existing {
         // Legacy deletes leave bytes on free pages. https://www.sqlite.org/lang_vacuum.html
         conn.execute_batch("VACUUM")?;
     }
-    checkpoint_purge(conn, existing && migrate)?;
-    if existing && migrate {
+    checkpoint_purge(conn, existing)?;
+    if existing {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
@@ -491,98 +584,105 @@ fn prepare_legacy_reader(conn: &Connection) -> Result<(), IndexError> {
     Ok(())
 }
 
-impl SqliteIndex {
-    pub fn open(db_path: &Path) -> Result<Self, IndexError> {
-        Self::connect(db_path, false)
-    }
-
-    pub fn open_readonly(db_path: &Path) -> Result<Self, IndexError> {
-        Self::connect(db_path, true)
-    }
-
-    fn connect(path: &Path, read_only: bool) -> Result<Self, IndexError> {
-        let missing = if read_only {
-            MissingDirectory::Reject
-        } else {
-            MissingDirectory::CreatePrivate
-        };
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = checked_directory(parent, missing)
-            .map_err(|e| IndexError::Storage(format!("check index directory: {e}")))?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| IndexError::Storage("missing index filename".into()))?;
-        let path = directory.join(name);
-        match path.symlink_metadata() {
-            Ok(meta) if !meta.is_file() => {
-                return Err(IndexError::Storage(
-                    "index must be a regular non-symlink file".into(),
-                ));
-            }
-            #[cfg(unix)]
-            Ok(meta) if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 => {
-                return Err(IndexError::Storage("refusing hard-linked index".into()));
-            }
-            Ok(_) => {}
-            Err(e) if !read_only && e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(IndexError::Storage(format!("stat index: {e}"))),
+fn open_connection(path: &Path, read_only: bool) -> Result<(PathBuf, Connection), IndexError> {
+    let missing = if read_only {
+        MissingDirectory::Reject
+    } else {
+        MissingDirectory::CreatePrivate
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = checked_directory(parent, missing)
+        .map_err(|e| IndexError::Storage(format!("check index directory: {e}")))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| IndexError::Storage("missing index filename".into()))?;
+    let path = directory.join(name);
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => {
+            return Err(IndexError::Storage(
+                "index must be a regular non-symlink file".into(),
+            ));
         }
-        let access = if read_only {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
-        };
-        let conn = Connection::open_with_flags(
-            &path,
-            access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        schema_version(&conn)?;
         #[cfg(unix)]
-        if !read_only {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| IndexError::Storage(format!("chmod index sqlite 0600: {e}")))?;
+        Ok(meta) if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 => {
+            return Err(IndexError::Storage("refusing hard-linked index".into()));
         }
-        configure_pragmas(&conn, read_only)?;
-        if read_only {
-            prepare_legacy_reader(&conn)?;
-        } else {
-            let current_version = schema_version(&conn)?;
-            if current_version > 0
-                && current_version < SCHEMA_VERSION
-                && conn.table_exists(None, "cases")?
-            {
-                backup_before_migration(&conn, &path, current_version)?;
-            }
-            init_schema(&conn)?;
+        Ok(_) => {}
+        Err(e) if !read_only && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(IndexError::Storage(format!("stat index: {e}"))),
+    }
+    let access = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+    };
+    let conn = Connection::open_with_flags(
+        &path,
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    require_supported_state(&conn)?;
+    #[cfg(unix)]
+    if !read_only {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| IndexError::Storage(format!("chmod index sqlite 0600: {e}")))?;
+    }
+    configure_pragmas(&conn, read_only)?;
+    Ok((path, conn))
+}
+
+impl ReadOnlySqliteIndex {
+    pub fn open(db_path: &Path) -> Result<Self, IndexError> {
+        let (_path, conn) = open_connection(db_path, true)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if MigrationState::detect(&conn)? == MigrationState::InterruptedMigration && version > 0 {
+            return Err(IndexError::Storage(
+                "index schema is incomplete or interrupted; open writable to recover".into(),
+            ));
         }
+        prepare_legacy_reader(&conn)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
         Ok(Self {
             conn: Mutex::new(conn),
-            read_only,
         })
+    }
+}
+
+impl SqliteIndex {
+    pub fn open(db_path: &Path) -> Result<Self, IndexError> {
+        let (path, conn) = open_connection(db_path, false)?;
+        if MigrationState::detect(&conn)? == MigrationState::LegacyV1 {
+            backup_before_migration(&conn, &path, 1)?;
+        }
+        init_schema(&conn)?;
+        Ok(Self {
+            inner: ReadOnlySqliteIndex {
+                conn: Mutex::new(conn),
+            },
+        })
+    }
+
+    pub fn open_readonly(db_path: &Path) -> Result<ReadOnlySqliteIndex, IndexError> {
+        ReadOnlySqliteIndex::open(db_path)
+    }
+
+    #[must_use]
+    pub fn into_readonly(self) -> ReadOnlySqliteIndex {
+        self.inner
     }
 
     fn write<T>(
         &self,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
-        if self.read_only {
-            return Err(IndexError::ReadOnly);
-        }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = operation(&tx)?;
         tx.commit()?;
         Ok(result)
-    }
-
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, IndexError> {
-        self.conn
-            .lock()
-            .map_err(|_| IndexError::Storage("index mutex poisoned".to_owned()))
     }
 }
 

@@ -14,7 +14,10 @@ use tv_spec::{
 };
 
 pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
-pub use sqlite::{IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, SqliteIndex};
+pub use sqlite::{
+    IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, MigrationState, ReadOnlySqliteIndex,
+    SqliteIndex,
+};
 
 #[derive(Debug, Error)]
 pub enum IndexError {

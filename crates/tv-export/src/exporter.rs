@@ -8,11 +8,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tv_index::directory::{MissingDirectory, checked_directory};
-use tv_index::{IndexReader, IndexedCaseSummary, IndexedRevisionRecord, SqliteIndex};
-use tv_spec::{
-    ArtifactState, Blake3Digest, CaseCard, CaseId, DataRights, EventSpan, RevisionNumber,
-    SafeRelPath,
-};
+use tv_index::{IndexReader, IndexedCaseSummary, IndexedRevisionRecord, ReadOnlySqliteIndex};
+use tv_spec::{Blake3Digest, CaseCard, CaseId, DataRights, EventSpan, RevisionNumber, SafeRelPath};
 use tv_vault::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader, open_sanitized_object,
 };
@@ -228,16 +225,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             .ratchet(rev.classification)
             .ratchet(rev.original_classification);
         request.allows_case(rev.classification, allowed && rev.allow_export)?;
-        if rev.verified_at.is_none()
-            || !matches!(
-                rev.state,
-                ArtifactState::RestoredVerified
-                    | ArtifactState::ReplicatedSecondary
-                    | ArtifactState::CleanupEligible
-                    | ArtifactState::Quarantined
-                    | ArtifactState::Cleaned
-            )
-        {
+        if rev.verified_at.is_none() || !rev.state.is_verified() {
             return Err(unverified());
         }
         Ok(rev)
@@ -379,7 +367,12 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
     }
 }
 
-impl<V: SanitizedVaultReader, K: SanitizedKeyRing> VaultTrajectoryExporter<SqliteIndex, V, K> {
+impl<I, V, K> VaultTrajectoryExporter<I, V, K>
+where
+    I: IndexReader + AsRef<ReadOnlySqliteIndex>,
+    V: SanitizedVaultReader,
+    K: SanitizedKeyRing,
+{
     /// Exports the latest verified revisions. Bulk requests skip denied and unverified cases.
     /// Explicit IDs must all pass the access and verification checks, even beyond the limit.
     pub async fn export_report(
@@ -401,7 +394,7 @@ impl<V: SanitizedVaultReader, K: SanitizedKeyRing> VaultTrajectoryExporter<Sqlit
         let mut seen = HashSet::new();
         let mut offset = 0u32;
         loop {
-            let page = self.index.list_cases_paged(PAGE, offset)?;
+            let page = self.index.as_ref().list_cases_paged(PAGE, offset)?;
             let last = page.len() < PAGE as usize;
             for case in page {
                 if seen.insert(case.case_id.clone()) {
@@ -420,8 +413,11 @@ impl<V: SanitizedVaultReader, K: SanitizedKeyRing> VaultTrajectoryExporter<Sqlit
     }
 }
 
-impl<V: SanitizedVaultReader, K: SanitizedKeyRing> TrajectoryExporter
-    for VaultTrajectoryExporter<SqliteIndex, V, K>
+impl<I, V, K> TrajectoryExporter for VaultTrajectoryExporter<I, V, K>
+where
+    I: IndexReader + AsRef<ReadOnlySqliteIndex>,
+    V: SanitizedVaultReader,
+    K: SanitizedKeyRing,
 {
     fn export<'a>(
         &'a self,

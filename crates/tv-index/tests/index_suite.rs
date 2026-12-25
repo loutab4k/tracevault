@@ -242,19 +242,25 @@ fn index_enforces_fts_exclusion_immutability_ratchet_and_state_machine() -> Test
         idx.transition_revision_state(&cid, rev1, ArtifactState::RestoredVerified, base_guards)
             .is_err()
     );
-    idx.transition_revision_state(
+    assert!(
+        idx.transition_revision_state(
+            &cid,
+            rev1,
+            ArtifactState::RestoredVerified,
+            TransitionGuards {
+                restore_verified: true,
+                ..base_guards
+            },
+        )
+        .is_err()
+    );
+    let proof =
+        tv_spec::RestoreProof::new(cid.clone(), rev1, SnapshotId::parse("deadbeef01234567")?, 1)?;
+    idx.complete_primary_verification(
         &cid,
         rev1,
-        ArtifactState::RestoredVerified,
-        TransitionGuards {
-            restore_verified: true,
-            ..base_guards
-        },
-    )?;
-    idx.record_verification_metadata(
-        &cid,
-        rev1,
-        &SnapshotId::parse("deadbeef01234567")?,
+        &BTreeMap::new(),
+        &proof,
         "2026-12-03T09:10:00Z",
     )?;
     assert_eq!(
@@ -274,10 +280,10 @@ fn index_enforces_fts_exclusion_immutability_ratchet_and_state_machine() -> Test
     assert_eq!(after_ratchet.len(), 0);
 
     let ro = SqliteIndex::open_readonly(&db_path)?;
-    assert!(matches!(
-        ro.ratchet_classification(&cid, Classification::default()),
-        Err(IndexError::ReadOnly)
-    ));
+    assert_eq!(
+        ro.get_revision_state(&cid, rev1)?,
+        Some(ArtifactState::RestoredVerified)
+    );
     Ok(())
 }
 

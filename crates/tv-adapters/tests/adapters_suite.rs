@@ -827,3 +827,55 @@ fn plugin_deadline_covers_orphans_holding_either_pipe() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn plugin_verbose_stderr_over_capture_cap_succeeds_without_epipe() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let binary = tmp.path().join("tracevault-adapter-noisy");
+    let script = "#!/bin/sh\n\
+        i=0\n\
+        line='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n\
+        while [ \"$i\" -lt 4096 ]; do\n\
+          printf '%s\\n' \"$line\" >&2 || exit 19\n\
+          i=$((i + 1))\n\
+        done\n\
+        printf '{\"native_id\":\"n1\",\"title\":\"Noisy OK\",\"updated_at\":\"2026-12-03T10:00:00Z\"}\\n'\n";
+    fs::write(&binary, script)?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+
+    let plugin = PluginAdapter::new("noisy", binary)?.with_timeout(Duration::from_secs(5));
+    let sessions = plugin.discover()?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].native_id, "n1");
+    assert_eq!(sessions[0].title, "Noisy OK");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_timeout_does_not_deadlock_when_setsid_grandchild_holds_pipe_open() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let binary = tmp.path().join("tracevault-adapter-escaped");
+    // Spawn a child in a new session that keeps stdout open for 2s so PGID kill cannot reach it.
+    let script = "#!/bin/sh\n\
+         python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True)'\n\
+         sleep 2\n";
+    fs::write(&binary, script)?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+
+    let plugin = PluginAdapter::new("escaped", binary)?.with_timeout(Duration::from_millis(150));
+    let started = Instant::now();
+    let err = plugin.discover().err().ok_or("expected plugin timeout")?;
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "run_plugin deadlocked waiting for escaped grandchild pipe reader: {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}

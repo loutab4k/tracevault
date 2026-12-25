@@ -366,12 +366,43 @@ fn masks_curl_user_password_in_plain_and_serialized_commands() -> TestResult {
     ] {
         check_mask(&engine, input, "admin:shortpass", "CLI_SECRET");
     }
+    check_mask(
+        &engine,
+        r#"curl -H "note: --user admin:secret" -u real:secret https://example.com"#,
+        "real:secret",
+        "CLI_SECRET",
+    );
+    for input in [
+        r#"curl -u "admin:dG9rZW4="; curl -u real:secret https://example.com"#,
+        r#"curl -u "admin:a;"; curl -u real:secret https://example.com"#,
+        r"curl -d 'it'\''s' -u real:secret https://example.com",
+        r"curl -d 'C:\' -u real:secret https://example.com",
+        r"curl -b'a=1; b=2' -u real:secret https://example.com",
+        r"curl -H'X-Note: ' -u real:secret https://example.com",
+        r"curl https://example.com?a=1\&b=2 -u real:secret",
+    ] {
+        let out = engine.redact(input);
+        assert!(
+            !out.text.contains("real:secret"),
+            "leaked real:secret for {input} -> {}",
+            out.text
+        );
+    }
+    check_mask(
+        &engine,
+        "curl \"https://example.com?a=1&b=2\" --user 'admin:secret'",
+        "admin:secret",
+        "CLI_SECRET",
+    );
     for text in [
         "curl --user alice https://example.com",
         "git push -u origin main",
         "curl https://example.com && tool --user alice:group",
         "curl 'https://example.com?a=b&c=d'; tool --user alice:group",
         "tool --user alice:group; curl https://example.com",
+        "curl -H 'note: -u user:pass' https://example.com",
+        "curl -H'note: -u user:pass' https://example.com",
+        "curl -H 'x: -u a:b' https://example.com; git push -u origin main",
     ] {
         let result = engine.redact(text);
         assert_eq!(result.text, text);
@@ -606,6 +637,28 @@ fn linear_time_on_100kb_adversarial_payloads() -> TestResult {
 
     for payload in payloads {
         stress_scan(&engine, &payload, "existing corpus");
+    }
+    Ok(())
+}
+
+#[test]
+fn curl_quoted_flags_stay_ignored_and_scale_linearly_on_100kb() -> TestResult {
+    let engine = RedactionEngine::default_engine()?;
+    for unit in ["' -u a:b ' ", "\" -u a:b \" "] {
+        let repeated = unit.repeat(100_000_usize.div_ceil(unit.len()));
+        let quoted_only = format!("curl {repeated}");
+        let unchanged = stress_scan(&engine, &quoted_only, unit);
+        assert_eq!(unchanged.text, quoted_only);
+        assert!(unchanged.counts.is_empty());
+
+        let with_real = format!("{quoted_only} -u real:secret");
+        let redacted = stress_scan(&engine, &with_real, unit);
+        assert_eq!(
+            redacted.text,
+            format!("{quoted_only} -u [REDACTED:CLI_SECRET]")
+        );
+        assert_eq!(redacted.counts.len(), 1);
+        assert_eq!(redacted.counts.get("CLI_SECRET"), Some(&1));
     }
     Ok(())
 }

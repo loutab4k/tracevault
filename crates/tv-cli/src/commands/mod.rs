@@ -18,7 +18,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde_json::json;
 use tv_gateway::{AgentReadGateway, GatewayDeps, serve_mcp_stdio};
-use tv_index::{DEFAULT_CACHE_MAX_BYTES, SecureCache, SqliteIndex};
+use tv_index::{DEFAULT_CACHE_MAX_BYTES, ReadOnlySqliteIndex, SecureCache, SqliteIndex};
 use tv_spec::{DataRights, ReadView, Sensitivity};
 use tv_vault::AgeSanitizedKeyRing;
 
@@ -290,7 +290,7 @@ pub(crate) fn classification_label(class: tv_spec::Classification) -> String {
 
 fn open_sanitized_gateway(
     paths: &VaultPaths,
-) -> CommandResult<AgentReadGateway<SqliteIndex, Backend, AgeSanitizedKeyRing>> {
+) -> CommandResult<AgentReadGateway<ReadOnlySqliteIndex, Backend, AgeSanitizedKeyRing>> {
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
     let (vault, key_ring) = open_primary(paths)?;
     let cache =

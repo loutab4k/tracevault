@@ -34,12 +34,12 @@ fn header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         ),
     ]);
     let mut bar = panel(title);
-    if app.searching {
+    if app.is_searching() {
         bar = bar.border_style(ACCENT);
     }
     let input = bar.inner(area);
     let prefix = Span::styled(" / ", ACCENT);
-    let hint = if app.searching {
+    let hint = if app.is_searching() {
         "Type to search  ·  Enter to keep  ·  Esc to cancel"
     } else {
         "Search sanitized cases"
@@ -63,7 +63,7 @@ fn header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         }
         Span::styled(query, TEXT)
     };
-    if app.searching && input.height != 0 && input.width > 3 {
+    if app.is_searching() && input.height != 0 && input.width > 3 {
         let used = prefix.width()
             + if app.query.is_empty() {
                 0
@@ -208,15 +208,20 @@ fn wrap<'a>(lines: &'a [Line<'static>], width: usize) -> Vec<Line<'a>> {
 }
 
 fn detail(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let caption = if app.detail.caption.is_empty() {
+    let raw_caption = app.detail.caption();
+    let caption = if raw_caption.is_empty() {
         String::new()
     } else {
-        format!(" {} ", app.detail.caption)
+        format!(" {raw_caption} ")
     };
     let mut block = panel(caption);
+    if app.detail.is_error() {
+        block = block.border_style(ALERT);
+    }
     let viewport = block.inner(area);
     let height = usize::from(viewport.height);
-    let rows = wrap(&app.detail.lines, usize::from(viewport.width));
+    let lines = app.detail.lines();
+    let rows = wrap(&lines, usize::from(viewport.width));
     let max = rows.len().saturating_sub(height);
     let start = app.scroll.get().min(max);
     app.max_scroll.set(max);
@@ -242,7 +247,7 @@ fn detail(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 }
 
 fn footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let text = if app.searching {
+    let text = if app.is_searching() {
         " Enter keep   Esc cancel   Ctrl-U clear"
     } else if area.width < 82 {
         " j/k case   / search   Tab view   ? keys   q quit"
@@ -328,7 +333,7 @@ pub fn render_app(frame: &mut Frame<'_>, app: &TuiApp) {
     tabs(frame, app, navigation);
     detail(frame, app, view);
     footer(frame, app, bottom);
-    if app.show_help {
+    if app.is_help() {
         help(frame, area);
     }
 }

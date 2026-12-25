@@ -3,7 +3,7 @@ use tv_spec::{
     ArtifactState, CaseId, DataRights, HexDigest64, LinkConfidence, RevisionNumber, SnapshotId,
 };
 
-use super::{SqliteIndex, classification, str_to_link_conf, str_to_state};
+use super::{ReadOnlySqliteIndex, SqliteIndex, classification, str_to_link_conf, str_to_state};
 use crate::schema::EFFECTIVE_POLICY;
 use crate::{
     IndexError, IndexReader, IndexedCaseSummary, IndexedRevisionRecord, SearchHit, SearchQuery,
@@ -117,7 +117,7 @@ fn revision_record(row: &Row<'_>) -> Result<IndexedRevisionRecord, IndexError> {
     })
 }
 
-impl SqliteIndex {
+impl ReadOnlySqliteIndex {
     pub fn integrity_check(&self) -> Result<bool, IndexError> {
         let conn = self.lock_conn()?;
         let res: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -284,7 +284,7 @@ impl SqliteIndex {
     }
 }
 
-impl SearchableCardSource for SqliteIndex {
+impl SearchableCardSource for ReadOnlySqliteIndex {
     fn list_searchable_cards(
         &self,
         allowed_rights: Option<&[DataRights]>,
@@ -304,7 +304,25 @@ impl SearchableCardSource for SqliteIndex {
     }
 }
 
-impl IndexReader for SqliteIndex {
+impl SearchableCardSource for SqliteIndex {
+    fn list_searchable_cards(
+        &self,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        self.inner.list_searchable_cards(allowed_rights, repo_id)
+    }
+
+    fn get_searchable_card(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        self.inner.get_searchable_card(case_id, allowed_rights)
+    }
+}
+
+impl IndexReader for ReadOnlySqliteIndex {
     fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
         self.search(query)
     }
@@ -341,5 +359,23 @@ impl IndexReader for SqliteIndex {
             )?
             .next()
             .transpose()
+    }
+}
+
+impl IndexReader for SqliteIndex {
+    fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
+        self.inner.search_fts(query)
+    }
+
+    fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
+        self.inner.get_case(case_id)
+    }
+
+    fn get_revision(
+        &self,
+        case_id: &CaseId,
+        revision: Option<RevisionNumber>,
+    ) -> Result<Option<IndexedRevisionRecord>, IndexError> {
+        self.inner.get_revision(case_id, revision)
     }
 }

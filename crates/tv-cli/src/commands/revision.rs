@@ -4,8 +4,8 @@ use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use serde_json::json;
 use tv_adapters::hash::sha256_digest;
-use tv_index::{IndexReader, IndexedRevisionRecord, SqliteIndex};
-use tv_spec::{ArtifactState, CaseId, CaseManifest, RevisionNumber, SafeRelPath};
+use tv_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex, SqliteIndex};
+use tv_spec::{CaseId, CaseManifest, RevisionNumber, SafeRelPath};
 use tv_vault::{
     AgeRawKeyRing, AgeSanitizedKeyRing, SanitizedKeyRing, SanitizedVaultReader, UploadVerifyReport,
     VaultMeta, scrub_revision, upload_and_verify_revision_with_manifest_bytes,
@@ -25,7 +25,7 @@ pub(super) fn existing_index(paths: &VaultPaths) -> CommandResult<SqliteIndex> {
 }
 
 pub(super) fn indexed_revision(
-    index: &SqliteIndex,
+    index: &ReadOnlySqliteIndex,
     case_id: &CaseId,
     rev_opt: Option<u32>,
 ) -> Result<IndexedRevisionRecord, (u8, String)> {
@@ -191,13 +191,7 @@ pub(super) async fn upload(
     record: &IndexedRevisionRecord,
     purge: bool,
 ) -> CommandResult<UploadVerifyReport> {
-    if !matches!(
-        record.state,
-        ArtifactState::Distilled
-            | ArtifactState::UploadedPrimary
-            | ArtifactState::RestoredVerified
-            | ArtifactState::ReplicatedSecondary
-    ) {
+    if !record.state.is_uploadable() {
         return Err(failure(format!(
             "refusing upload-and-verify from revision state {}",
             record.state.as_str()
@@ -227,7 +221,7 @@ pub(super) async fn upload(
             &record.case_id,
             record.revision,
             &report.sanitized_objects,
-            proof.snapshot_id(),
+            &proof,
             &verified_at,
         )
         .map_err(failure)?;

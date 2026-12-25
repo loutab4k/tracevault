@@ -95,7 +95,7 @@ async fn authenticated_streamable_mcp_excludes_nda_and_wraps_open_case() -> Resu
         json!({"name":"read_case","arguments":{"case_id":NDA,"view":"card"}}),
     )
     .await?;
-    assert_eq!(denied["error"]["message"], "access denied");
+    assert_eq!(denied["error"]["message"], "case or object not found");
     assert!(denied.get("result").is_none());
     Ok(())
 }

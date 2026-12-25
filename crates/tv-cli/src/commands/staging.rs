@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use tv_adapters::hash::sha256_digest;
 use tv_index::directory::{MissingDirectory, checked_directory};
-use tv_index::{IndexReader, IndexedRevisionRecord, SqliteIndex};
+use tv_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex, SqliteIndex};
 use tv_spec::{
     ArtifactState, CaseId, CaseManifest, RevisionNumber, SafeRelPath, join_rel_components,
 };
@@ -16,14 +16,7 @@ use super::{CommandResult, failure, invalid_argument, json_output};
 use crate::paths::VaultPaths;
 
 pub(super) fn verified(state: ArtifactState) -> bool {
-    matches!(
-        state,
-        ArtifactState::RestoredVerified
-            | ArtifactState::ReplicatedSecondary
-            | ArtifactState::CleanupEligible
-            | ArtifactState::Quarantined
-            | ArtifactState::Cleaned
-    )
+    state.is_verified()
 }
 
 fn stage_path(paths: &VaultPaths, id: &CaseId, revision: RevisionNumber) -> PathBuf {
@@ -207,7 +200,7 @@ pub(super) fn rollback(
 
 pub(super) fn purge_one(
     paths: &VaultPaths,
-    index: &SqliteIndex,
+    index: &ReadOnlySqliteIndex,
     id: &CaseId,
     revision: RevisionNumber,
 ) -> CommandResult<bool> {

@@ -109,10 +109,15 @@ async fn router_admits_32_requests_total_across_routes_and_releases_cancelled_sl
         active.push(upload);
     }
     assert_eq!(entered.load(Ordering::SeqCst), 32);
-    let mut health = Box::pin(app.oneshot(request("GET", "/healthz", Body::empty())?));
-    assert!(health.as_mut().now_or_never().is_none());
+    let health = app
+        .clone()
+        .oneshot(request("GET", "/healthz", Body::empty())?)
+        .await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    let mut blocked = Box::pin(app.oneshot(request("GET", "/v1/refs", Body::empty())?));
+    assert!(blocked.as_mut().now_or_never().is_none());
     drop(active.pop());
-    let response = tokio::time::timeout(Duration::from_secs(2), health).await??;
+    let response = tokio::time::timeout(Duration::from_secs(2), blocked).await??;
     assert_eq!(response.status(), StatusCode::OK);
     Ok(())
 }

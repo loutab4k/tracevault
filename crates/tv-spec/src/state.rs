@@ -54,6 +54,42 @@ impl ArtifactState {
     }
 
     #[must_use]
+    pub const fn is_verified(self) -> bool {
+        matches!(
+            self,
+            Self::RestoredVerified
+                | Self::ReplicatedSecondary
+                | Self::CleanupEligible
+                | Self::Quarantined
+                | Self::Cleaned
+        )
+    }
+
+    #[must_use]
+    pub const fn is_replicated(self) -> bool {
+        matches!(
+            self,
+            Self::ReplicatedSecondary | Self::CleanupEligible | Self::Quarantined | Self::Cleaned
+        )
+    }
+
+    #[must_use]
+    pub const fn is_uploadable(self) -> bool {
+        matches!(
+            self,
+            Self::Distilled
+                | Self::UploadedPrimary
+                | Self::RestoredVerified
+                | Self::ReplicatedSecondary
+        )
+    }
+
+    #[must_use]
+    pub const fn is_replicable(self) -> bool {
+        matches!(self, Self::RestoredVerified | Self::ReplicatedSecondary)
+    }
+
+    #[must_use]
     pub const fn is_next_allowed(self, target: Self) -> bool {
         matches!(
             (self, target),
@@ -418,6 +454,26 @@ impl ArtifactLifecycle<Sanitized> {
 }
 
 impl ArtifactLifecycle<Distilled> {
+    pub fn resume(
+        state: ArtifactState,
+        artifact_id: impl Into<String>,
+        case_id: CaseId,
+        revision: RevisionNumber,
+    ) -> Result<Self, SpecError> {
+        if state != ArtifactState::Distilled {
+            return Err(SpecError::ForbiddenTransition {
+                from: state,
+                to: ArtifactState::UploadedPrimary,
+            });
+        }
+        Ok(Self {
+            artifact_id: artifact_id.into(),
+            case_id,
+            revision,
+            _state: PhantomData,
+        })
+    }
+
     #[must_use]
     pub fn upload_primary(self, _snapshot_id: &SnapshotId) -> ArtifactLifecycle<UploadedPrimary> {
         self.advance()
@@ -425,6 +481,26 @@ impl ArtifactLifecycle<Distilled> {
 }
 
 impl ArtifactLifecycle<UploadedPrimary> {
+    pub fn resume(
+        state: ArtifactState,
+        artifact_id: impl Into<String>,
+        case_id: CaseId,
+        revision: RevisionNumber,
+    ) -> Result<Self, SpecError> {
+        if state != ArtifactState::UploadedPrimary {
+            return Err(SpecError::ForbiddenTransition {
+                from: state,
+                to: ArtifactState::RestoredVerified,
+            });
+        }
+        Ok(Self {
+            artifact_id: artifact_id.into(),
+            case_id,
+            revision,
+            _state: PhantomData,
+        })
+    }
+
     pub fn verify_restore(
         self,
         proof: &RestoreProof,
@@ -435,6 +511,31 @@ impl ArtifactLifecycle<UploadedPrimary> {
 }
 
 impl ArtifactLifecycle<RestoredVerified> {
+    pub fn resume(
+        state: ArtifactState,
+        artifact_id: impl Into<String>,
+        case_id: CaseId,
+        revision: RevisionNumber,
+    ) -> Result<Self, SpecError> {
+        if state != ArtifactState::RestoredVerified {
+            return Err(SpecError::ForbiddenTransition {
+                from: state,
+                to: ArtifactState::ReplicatedSecondary,
+            });
+        }
+        Ok(Self {
+            artifact_id: artifact_id.into(),
+            case_id,
+            revision,
+            _state: PhantomData,
+        })
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> ArtifactState {
+        ArtifactState::RestoredVerified
+    }
+
     pub fn replicate_secondary(
         self,
         proof: &SecondaryReplicationProof,
@@ -445,6 +546,11 @@ impl ArtifactLifecycle<RestoredVerified> {
 }
 
 impl ArtifactLifecycle<ReplicatedSecondary> {
+    #[must_use]
+    pub const fn state(&self) -> ArtifactState {
+        ArtifactState::ReplicatedSecondary
+    }
+
     pub fn mark_cleanup_eligible(
         self,
         exact: &ExactLinkProof,

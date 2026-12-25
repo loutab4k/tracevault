@@ -203,7 +203,7 @@ Use a live-review layer while collaborating on in-progress code, and TraceVault 
 
 ## Server interfaces
 
-The [`tracevaultd` router](../crates/tv-daemon/src/server.rs) exposes a public health check, applies a shared concurrency cap of **`32`** active requests (`MAX_CONCURRENCY = 32`, shared with the blocking worker pool and streaming object transfers), and protects every other endpoint with constant-time Bearer authentication and same-origin checks.
+The [`tracevaultd` router](../crates/tv-daemon/src/server.rs) exposes a public `/healthz` endpoint outside the concurrency cap (returning `503` with `"draining": true` once shutdown begins), applies a shared concurrency cap of **`32`** active requests (`MAX_CONCURRENCY = 32`, shared with the blocking worker pool and streaming object transfers) to `/v1/*` and `/mcp`, and protects every authenticated endpoint with constant-time Bearer authentication and same-origin checks.
 
 - **Scoped tokens (recommended):** Configure `--write-token-file` / `--write-token-env` for `/v1/*` and `--mcp-read-token-file` / `--mcp-read-token-env` for `/mcp` (tokens must be distinct, `>= 32` bytes, with no whitespace or control characters). Presenting a valid token to the wrong route group (such as using an MCP read token against `/v1/*`) returns HTTP **`403 Forbidden`**; missing or unrecognized credentials return **`401 Unauthorized`**. Legacy combined `--auth-token-env` / `--auth-token-file` remains supported for single-token setups.
 - **Write-once CAS and age framing:** `OpaqueCasStore` enables no-clobber writes on objects and refs: replaying byte-for-byte identical ciphertext returns `204`, while different bytes for an existing digest or `(case_id, revision)` return **`409 Conflict`**. `PUT /v1/objects/...` and `PUT /v1/refs/...` also require non-empty payloads starting with the `age-encryption.org/v1\n` header.
@@ -212,7 +212,7 @@ The [`tracevaultd` router](../crates/tv-daemon/src/server.rs) exposes a public h
 
 | Method | Path | Auth scope | Max body | Purpose |
 | --- | --- | --- | --- | --- |
-| `GET` | `/healthz` | Public | — | Health and capability status (`ok`, `format_version`, `raw_custody`, `mcp_enabled`, `secondary_configured`). |
+| `GET` | `/healthz` | Public | — | Health and capability status (`ok`, `draining`, `format_version`, `raw_custody`, `mcp_enabled`, `secondary_configured`); returns `503` while draining. |
 | `GET`, `PUT` | `/v1/vault/meta` | Write (or legacy) | `1 MiB` | Read or write-once initialize `vault.meta.json`. |
 | `GET`, `HEAD`, `PUT` | `/v1/objects/{domain}/{digest}` | Write (or legacy) | `256 MiB` | Transfer opaque `age-encryption.org/v1` objects in `raw` or `sanitized` (`409` on differing overwrite). |
 | `GET` | `/v1/refs` | Write (or legacy) | — | List stored case IDs and revisions. |

@@ -8,7 +8,9 @@ use tv_cli::paths::VaultPaths;
 use tv_cli::run_from_args;
 use tv_cli::tui::{DetailTab, TuiApp, render_app};
 use tv_gateway::{AgentReadGateway, Gateway, GatewayDeps};
-use tv_index::{DEFAULT_CACHE_MAX_BYTES, SearchQuery, SecureCache, SqliteIndex};
+use tv_index::{
+    DEFAULT_CACHE_MAX_BYTES, ReadOnlySqliteIndex, SearchQuery, SecureCache, SqliteIndex,
+};
 use tv_vault::{AgeSanitizedKeyRing, LocalFsVault};
 #[tokio::test]
 async fn end_to_end_cli_pipeline_collect_upload_read_doctor_gc_and_headless_tui() -> TestResult {
@@ -166,7 +168,7 @@ async fn verify_reads_and_gc(home_s: &str) -> TestResult {
 
 pub(super) fn gateway(
     home: &std::path::Path,
-) -> super::TestValue<AgentReadGateway<SqliteIndex, LocalFsVault, AgeSanitizedKeyRing>> {
+) -> super::TestValue<AgentReadGateway<ReadOnlySqliteIndex, LocalFsVault, AgeSanitizedKeyRing>> {
     let paths = VaultPaths::resolve(Some(home), None);
     let idx = SqliteIndex::open_readonly(&paths.index_db)?;
     let vault = LocalFsVault::open_existing(&paths.vault_dir)?;
@@ -208,12 +210,12 @@ async fn verify_headless_tui(home: &std::path::Path) -> TestResult {
     assert!(gc_scrolled.contains("dry_run_mode_v0.2"));
 
     app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-    assert!(app.show_help);
+    assert!(app.is_help());
     term.draw(|f| render_app(f, &app))?;
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!app.show_help);
+    assert!(!app.is_help());
     app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-    assert!(app.should_quit);
+    assert!(app.should_quit());
     Ok(())
 }
 

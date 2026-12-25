@@ -243,25 +243,93 @@ fn initialized_shm(db: &Path) -> bool {
         && header == SQLITE_WAL_INDEX_VERSION.to_ne_bytes()
 }
 
-fn live_wal(db: &Path) -> bool {
-    initialized_shm(db) && nonempty_sidecar(db, "-wal") && !nonempty_sidecar(db, "-journal")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqliteSourceMode {
+    IdleClean,
+    IdleEmptyOrStaleWal,
+    LiveWal,
+    LiveRollbackJournal,
+    Inconsistent,
 }
 
-fn live_rollback_journal(db: &Path) -> bool {
+fn has_rollback_journal_header(db: &Path) -> bool {
     // A leftover journal beside a WAL database can cause a read-only open to create -shm.
     // SQLite file format bytes 18 and 19 are both 1 only in rollback mode.
     let mut header = [0; 20];
-    nonempty_sidecar(db, "-journal")
-        && open_regular_file(db)
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_ok()
+    open_regular_file(db)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
         && header[18..] == [1, 1]
 }
 
-fn needs_online_backup(db: &Path) -> bool {
-    live_wal(db)
-        || nonempty_sidecar(db, "-journal")
-        || (sidecar_exists(db, "-shm") && nonempty_sidecar(db, "-wal"))
+fn classify_source_mode(db: &Path) -> SqliteSourceMode {
+    let wal_exists = sidecar_exists(db, "-wal");
+    let shm_exists = sidecar_exists(db, "-shm");
+    let journal_exists = sidecar_exists(db, "-journal");
+
+    if !wal_exists && !shm_exists && !journal_exists {
+        return SqliteSourceMode::IdleClean;
+    }
+
+    if nonempty_sidecar(db, "-journal") {
+        return if has_rollback_journal_header(db) {
+            SqliteSourceMode::LiveRollbackJournal
+        } else {
+            SqliteSourceMode::Inconsistent
+        };
+    }
+
+    let wal_nonempty = nonempty_sidecar(db, "-wal");
+    let shm_initialized = initialized_shm(db);
+
+    // An empty -wal with an initialized -shm and no -journal is a valid live WAL.
+    // An empty -journal beside an idle/empty WAL must stay in IdleEmptyOrStaleWal
+    // so we never open the live DB directly.
+    if shm_initialized && wal_exists && (!journal_exists || wal_nonempty) {
+        return SqliteSourceMode::LiveWal;
+    }
+
+    if shm_exists && wal_nonempty {
+        return SqliteSourceMode::Inconsistent;
+    }
+
+    SqliteSourceMode::IdleEmptyOrStaleWal
+}
+
+fn is_idle_copy_safe(mode: SqliteSourceMode) -> bool {
+    matches!(
+        mode,
+        SqliteSourceMode::IdleClean | SqliteSourceMode::IdleEmptyOrStaleWal
+    )
+}
+
+struct TempSnapshotGuard<'a> {
+    snap_path: &'a Path,
+    snap_wal: PathBuf,
+    keep: bool,
+}
+
+impl<'a> TempSnapshotGuard<'a> {
+    fn new(snap_path: &'a Path) -> Self {
+        Self {
+            snap_path,
+            snap_wal: sidecar_path(snap_path, "-wal"),
+            keep: false,
+        }
+    }
+
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for TempSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(self.snap_path);
+            let _ = fs::remove_file(&self.snap_wal);
+        }
+    }
 }
 
 fn copy_regular_bounded(src: &Path, dst: &Path, max_bytes: u64) -> io::Result<()> {
@@ -290,7 +358,9 @@ fn copy_regular_bounded(src: &Path, dst: &Path, max_bytes: u64) -> io::Result<()
 }
 
 fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path, max_bytes: u64) -> bool {
-    if validate_sqlite_files(resolved).is_err() || needs_online_backup(resolved) {
+    if validate_sqlite_files(resolved).is_err()
+        || !is_idle_copy_safe(classify_source_mode(resolved))
+    {
         return false;
     }
 
@@ -302,43 +372,39 @@ fn try_consistent_idle_copy(resolved: &Path, snap_path: &Path, max_bytes: u64) -
         return false;
     };
 
-    let snap_wal = sidecar_path(snap_path, "-wal");
-    let copied = copy_regular_bounded(resolved, snap_path, max_bytes).is_ok()
-        && (before_wal.is_none() || copy_regular_bounded(&wal_path, &snap_wal, max_bytes).is_ok());
+    let guard = TempSnapshotGuard::new(snap_path);
+    let copied = copy_regular_bounded(resolved, guard.snap_path, max_bytes).is_ok()
+        && (before_wal.is_none()
+            || copy_regular_bounded(&wal_path, &guard.snap_wal, max_bytes).is_ok());
 
     if !copied {
-        let _ = fs::remove_file(snap_path);
-        let _ = fs::remove_file(&snap_wal);
         return false;
     }
 
     let Ok(Some(after_db)) = file_stamp(resolved) else {
-        let _ = fs::remove_file(snap_path);
-        let _ = fs::remove_file(&snap_wal);
         return false;
     };
     let Ok(after_wal) = file_stamp(&wal_path) else {
-        let _ = fs::remove_file(snap_path);
-        let _ = fs::remove_file(&snap_wal);
         return false;
     };
     if validate_sqlite_files(resolved).is_ok()
         && before_db == after_db
         && before_wal == after_wal
-        && !needs_online_backup(resolved)
+        && is_idle_copy_safe(classify_source_mode(resolved))
     {
+        guard.keep();
         return true;
     }
 
-    let _ = fs::remove_file(snap_path);
-    let _ = fs::remove_file(&snap_wal);
     false
 }
 
 fn backup_via_online_api(resolved: &Path, snap_path: &Path) -> Result<(), AdapterError> {
     let src = Connection::open_with_flags(
         resolved,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|e| sqlite_error("open readonly source failed", &e))?;
     src.busy_timeout(BUSY_TIMEOUT)
@@ -367,56 +433,61 @@ where
     F: FnOnce(&Connection) -> Result<T, AdapterError>,
 {
     let _ = validate_sqlite_files(resolved)?;
-    let wal_exists = sidecar_exists(resolved, "-wal");
-    let shm_exists = sidecar_exists(resolved, "-shm");
-    let journal_exists = sidecar_exists(resolved, "-journal");
+    match classify_source_mode(resolved) {
+        SqliteSourceMode::LiveWal => {
+            let conn = Connection::open_with_flags(
+                resolved,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|e| sqlite_error("open live wal db readonly failed", &e))?;
+            conn.busy_timeout(BUSY_TIMEOUT)
+                .map_err(|e| sqlite_error("set busy_timeout failed", &e))?;
+            conn.pragma_update(None, "query_only", "ON")
+                .map_err(|e| sqlite_error("set query_only failed", &e))?;
+            conn.execute_batch("BEGIN DEFERRED")
+                .map_err(|e| sqlite_error("begin readonly snapshot tx failed", &e))?;
+            let res = reader(&conn);
+            let _ = conn.execute_batch("ROLLBACK");
+            res
+        }
+        SqliteSourceMode::IdleClean => {
+            let before = file_stamp(resolved)?;
+            let uri = sqlite_immutable_uri(resolved)?;
+            let conn = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|e| sqlite_error("open large immutable db failed", &e))?;
+            let result = reader(&conn)?;
+            drop(conn);
 
-    if wal_exists && initialized_shm(resolved) && !journal_exists {
-        let conn = Connection::open_with_flags(
-            resolved,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| sqlite_error("open live wal db readonly failed", &e))?;
-        conn.busy_timeout(BUSY_TIMEOUT)
-            .map_err(|e| sqlite_error("set busy_timeout failed", &e))?;
-        conn.pragma_update(None, "query_only", "ON")
-            .map_err(|e| sqlite_error("set query_only failed", &e))?;
-        conn.execute_batch("BEGIN DEFERRED")
-            .map_err(|e| sqlite_error("begin readonly snapshot tx failed", &e))?;
-        let res = reader(&conn);
-        let _ = conn.execute_batch("ROLLBACK");
-        return res;
+            let after = file_stamp(resolved)?;
+            if before.is_none()
+                || before != after
+                || classify_source_mode(resolved) != SqliteSourceMode::IdleClean
+            {
+                return Err(AdapterError::SourceIo(
+                    "large sqlite db changed during immutable read; aborting torn snapshot"
+                        .to_owned(),
+                ));
+            }
+            Ok(result)
+        }
+        SqliteSourceMode::IdleEmptyOrStaleWal | SqliteSourceMode::LiveRollbackJournal => {
+            Err(AdapterError::SourceIo(
+                "refusing immutable read on large sqlite db with active sidecar without live -shm"
+                    .to_owned(),
+            ))
+        }
+        SqliteSourceMode::Inconsistent => Err(AdapterError::SourceIo(
+            "cannot safely open large SQLite source with inconsistent sidecars".to_owned(),
+        )),
     }
-
-    if wal_exists || shm_exists || journal_exists {
-        return Err(AdapterError::SourceIo(
-            "refusing immutable read on large sqlite db with active sidecar without live -shm"
-                .to_owned(),
-        ));
-    }
-
-    let before = file_stamp(resolved)?;
-    let uri = sqlite_immutable_uri(resolved)?;
-    let conn = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| sqlite_error("open large immutable db failed", &e))?;
-    let result = reader(&conn)?;
-    drop(conn);
-
-    let after = file_stamp(resolved)?;
-    let sidecars_appeared = sidecar_exists(resolved, "-wal")
-        || sidecar_exists(resolved, "-shm")
-        || sidecar_exists(resolved, "-journal");
-    if before.is_none() || before != after || sidecars_appeared {
-        return Err(AdapterError::SourceIo(
-            "large sqlite db changed during immutable read; aborting torn snapshot".to_owned(),
-        ));
-    }
-    Ok(result)
 }
 
 #[cfg(unix)]
@@ -473,19 +544,26 @@ where
             copied = true;
             break;
         }
-        if needs_online_backup(&resolved) {
+        if !is_idle_copy_safe(classify_source_mode(&resolved)) {
             break;
         }
     }
 
     if !copied {
         let _ = validate_sqlite_files(&resolved)?;
-        if !live_wal(&resolved) && !live_rollback_journal(&resolved) {
-            return Err(AdapterError::SourceIo(
-                "cannot safely open SQLite source with changing or inconsistent sidecars".into(),
-            ));
+        match classify_source_mode(&resolved) {
+            SqliteSourceMode::LiveWal | SqliteSourceMode::LiveRollbackJournal => {
+                backup_via_online_api(&resolved, &snap_path)?;
+            }
+            SqliteSourceMode::IdleClean
+            | SqliteSourceMode::IdleEmptyOrStaleWal
+            | SqliteSourceMode::Inconsistent => {
+                return Err(AdapterError::SourceIo(
+                    "cannot safely open SQLite source with changing or inconsistent sidecars"
+                        .into(),
+                ));
+            }
         }
-        backup_via_online_api(&resolved, &snap_path)?;
     }
 
     let conn = Connection::open_with_flags(
@@ -552,6 +630,119 @@ mod tests {
         let ok = super::try_consistent_idle_copy(&db, &snap, 1024 * 1024);
         let _ = std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600));
         assert!(!ok, "unreadable -wal must never be silently skipped");
+        Ok(())
+    }
+
+    #[test]
+    fn classify_source_mode_covers_all_five_states_and_agrees_across_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{SqliteSourceMode, classify_source_mode, with_readonly_sqlite_snapshot};
+
+        let dir = tempfile::TempDir::new()?;
+
+        // 1. IdleClean (no sidecars)
+        let clean_db = dir.path().join("clean.sqlite");
+        let conn = rusqlite::Connection::open(&clean_db)?;
+        conn.execute("CREATE TABLE t (x INTEGER)", [])?;
+        drop(conn);
+        assert_eq!(classify_source_mode(&clean_db), SqliteSourceMode::IdleClean);
+
+        // 2. IdleEmptyOrStaleWal (empty journal, stale zeroed shm + empty wal, orphaned nonempty wal)
+        let wal_db = dir.path().join("wal.sqlite");
+        let conn = rusqlite::Connection::open(&wal_db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute("CREATE TABLE t (x INTEGER)", [])?;
+        conn.execute("INSERT INTO t VALUES (7)", [])?;
+        drop(conn);
+        assert_eq!(classify_source_mode(&wal_db), SqliteSourceMode::IdleClean);
+
+        let journal = dir.path().join("wal.sqlite-journal");
+        let shm = dir.path().join("wal.sqlite-shm");
+        let wal = dir.path().join("wal.sqlite-wal");
+
+        std::fs::write(&journal, [])?;
+        assert_eq!(
+            classify_source_mode(&wal_db),
+            SqliteSourceMode::IdleEmptyOrStaleWal
+        );
+        std::fs::write(&shm, vec![0_u8; 32 * 1024])?;
+        std::fs::write(&wal, [])?;
+        assert_eq!(
+            classify_source_mode(&wal_db),
+            SqliteSourceMode::IdleEmptyOrStaleWal
+        );
+
+        // Non-empty journal beside WAL-header DB -> Inconsistent for BOTH small-DB and large-DB
+        std::fs::remove_file(&shm)?;
+        std::fs::remove_file(&wal)?;
+        std::fs::write(&journal, b"stale-hot-journal")?;
+        assert_eq!(
+            classify_source_mode(&wal_db),
+            SqliteSourceMode::Inconsistent
+        );
+        let small_err = with_readonly_sqlite_snapshot(&wal_db, 64 * 1024 * 1024, |_| Ok(()))
+            .err()
+            .ok_or("expected small-DB refusal on inconsistent journal")?
+            .to_string();
+        let large_err = with_readonly_sqlite_snapshot(&wal_db, 1, |_| Ok(()))
+            .err()
+            .ok_or("expected large-DB refusal on inconsistent journal")?
+            .to_string();
+        assert!(
+            small_err.contains("inconsistent sidecars"),
+            "unexpected small-DB error: {small_err}"
+        );
+        assert!(
+            large_err.contains("inconsistent sidecars"),
+            "unexpected large-DB error: {large_err}"
+        );
+        std::fs::remove_file(&journal)?;
+
+        // Uninitialized -shm + non-empty -wal -> Inconsistent
+        std::fs::write(&shm, vec![0_u8; 32 * 1024])?;
+        std::fs::write(&wal, b"wal-bytes")?;
+        assert_eq!(
+            classify_source_mode(&wal_db),
+            SqliteSourceMode::Inconsistent
+        );
+        std::fs::remove_file(&shm)?;
+        // Orphaned non-empty -wal without -shm -> IdleEmptyOrStaleWal
+        assert_eq!(
+            classify_source_mode(&wal_db),
+            SqliteSourceMode::IdleEmptyOrStaleWal
+        );
+        std::fs::remove_file(&wal)?;
+
+        // 3. LiveWal (non-empty wal, and also empty wal after TRUNCATE checkpoint, with initialized shm)
+        let live_wal_conn = rusqlite::Connection::open(&wal_db)?;
+        live_wal_conn.execute("INSERT INTO t VALUES (8)", [])?;
+        assert_eq!(classify_source_mode(&wal_db), SqliteSourceMode::LiveWal);
+        live_wal_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        assert_eq!(std::fs::metadata(&wal)?.len(), 0);
+        assert_eq!(classify_source_mode(&wal_db), SqliteSourceMode::LiveWal);
+        // Empty -journal beside empty -wal + initialized -shm must NOT open live DB directly
+        std::fs::write(&journal, [])?;
+        assert_eq!(
+            classify_source_mode(&wal_db),
+            SqliteSourceMode::IdleEmptyOrStaleWal
+        );
+        std::fs::remove_file(&journal)?;
+        drop(live_wal_conn);
+
+        // 4. LiveRollbackJournal (non-empty journal + rollback header [1, 1])
+        let rb_db = dir.path().join("rollback.sqlite");
+        let rb_conn = rusqlite::Connection::open(&rb_db)?;
+        rb_conn.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             CREATE TABLE t (x INTEGER);
+             BEGIN IMMEDIATE;
+             INSERT INTO t VALUES (42);",
+        )?;
+        assert_eq!(
+            classify_source_mode(&rb_db),
+            SqliteSourceMode::LiveRollbackJournal
+        );
+        drop(rb_conn);
         Ok(())
     }
 }

@@ -43,9 +43,9 @@ impl Context {
             {
                 return None;
             }
-            let range = self.value_range(text, m.end())?;
+            let (range, next) = self.value_range(text, m.end())?;
             let value = &text[range.clone()];
-            through = range.end;
+            through = next;
             if value.is_empty() || is_placeholder(value) {
                 return None;
             }
@@ -63,10 +63,10 @@ impl Context {
         replace_all_counted(text, matches, label, counts)
     }
 
-    fn value_range(self, text: &str, start: usize) -> Option<Range<usize>> {
+    fn value_range(self, text: &str, start: usize) -> Option<(Range<usize>, usize)> {
         let tail = &text[start..];
-        if let Some((contents, _)) = quoted_value(text, start) {
-            return Some(contents);
+        if let Some((contents, closing)) = quoted_value(text, start) {
+            return Some((contents, closing));
         }
         if self == Self::Json {
             return None;
@@ -86,38 +86,77 @@ impl Context {
         {
             end = closing;
         }
-        Some(start..end)
+        Some((start..end, end))
     }
 }
 
 #[derive(Default)]
-struct CurlScope {
-    active: bool,
-    quoted_until: usize,
+enum CurlScope {
+    #[default]
+    Inactive,
+    Active,
+    InQuoted {
+        until: usize,
+    },
 }
 
 impl CurlScope {
     fn is_user_option(&mut self, text: &str, item: regex::Match<'_>) -> bool {
+        let active = match *self {
+            Self::Inactive => false,
+            Self::Active => true,
+            Self::InQuoted { until } if item.start() < until => return false,
+            Self::InQuoted { .. } => {
+                *self = Self::Active;
+                true
+            }
+        };
         let token = item.as_str();
         if token.starts_with('-') {
-            return self.active;
+            return active;
         }
         let before = &text[..item.start()];
         if token.eq_ignore_ascii_case("curl") {
-            self.active |= option_boundary(before) || before.ends_with('/');
-        } else if self.active && item.start() >= self.quoted_until {
+            if !active && (option_boundary(before) || before.ends_with('/')) {
+                *self = Self::Active;
+            }
+        } else if active {
             if token.ends_with(['"', '\'']) {
-                if (option_boundary(before) || before.ends_with('='))
+                let posix_escaped_single = token.starts_with('\\') && token.ends_with('\'');
+                if !posix_escaped_single
+                    && (option_boundary(before)
+                        || before.ends_with('=')
+                        || short_flag_prefix(before))
                     && let Some((_, end)) = quoted_value(text, item.start())
                 {
-                    self.quoted_until = end;
+                    *self = Self::InQuoted { until: end };
                 }
-            } else {
-                self.active = false;
+            } else if !is_escaped_shell_separator(before, token) {
+                *self = Self::Inactive;
             }
         }
         false
     }
+}
+
+fn short_flag_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    bytes.len() >= 2
+        && bytes[bytes.len() - 2] == b'-'
+        && bytes[bytes.len() - 1].is_ascii_alphabetic()
+        && option_boundary(&prefix[..bytes.len() - 2])
+}
+
+fn is_escaped_shell_separator(prefix: &str, token: &str) -> bool {
+    matches!(token, ";" | "|" | "&")
+        && prefix
+            .as_bytes()
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            % 2
+            == 1
 }
 
 fn quoted_value(text: &str, start: usize) -> Option<(Range<usize>, usize)> {
@@ -127,6 +166,19 @@ fn quoted_value(text: &str, start: usize) -> Option<(Range<usize>, usize)> {
         return None;
     }
     let from = start + opening_slashes + 1;
+    // POSIX single-quoted strings have no backslash escapes; the first `'` closes them.
+    if quote == b'\'' && opening_slashes == 0 {
+        for (offset, byte) in text[from..].bytes().enumerate() {
+            if byte == b'\'' {
+                let closing = from + offset;
+                return Some((from..closing, closing + 1));
+            }
+            if matches!(byte, b'\r' | b'\n') {
+                return Some((from..from + offset, from + offset));
+            }
+        }
+        return Some((from..text.len(), text.len()));
+    }
     let mut slashes = 0;
     for (offset, byte) in text[from..].bytes().enumerate() {
         if byte == b'\\' {

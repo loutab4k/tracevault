@@ -2,12 +2,12 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::fmt::Write;
 use tv_gateway::{ReadCaseRequest, ReadCaseResponse};
-use tv_index::{IndexReader, IndexedRevisionRecord, SqliteIndex};
+use tv_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex};
 use tv_spec::{Actor, CaseCard, EventSpan, EventType, HexDigest64, ReadView, RevisionNumber};
 use tv_vault::SanitizedVaultReader;
 
 use super::render::{ACCENT, ALERT, DIM, GOOD, TEXT};
-use super::{Detail, DetailTab, ONBOARDING, Reader, TuiApp};
+use super::{DetailState, DetailTab, Reader, TuiApp};
 use crate::commands::classification_label;
 use crate::gc::visible_gc;
 use crate::terminal_field as clean;
@@ -168,7 +168,7 @@ fn timeline(body: &str, compact: bool) -> Result<Vec<Line<'static>>, String> {
     Ok(lines)
 }
 
-fn gc(index: &SqliteIndex) -> Result<Detail, String> {
+fn gc(index: &ReadOnlySqliteIndex) -> Result<DetailState, String> {
     let report = visible_gc(index)?;
     let mut lines = vec![
         Line::from(tag("Dry run · deletion locked", ALERT)),
@@ -186,11 +186,7 @@ fn gc(index: &SqliteIndex) -> Result<Detail, String> {
         lines.push(row("State", &item.state));
         lines.push(row("Blockers", &item.block_reasons.join(" · ")));
     }
-    Ok(Detail {
-        lines,
-        caption: "GC preview".into(),
-        ..Detail::default()
-    })
+    Ok(DetailState::GcPreview(lines))
 }
 
 fn blobs(record: &IndexedRevisionRecord) -> Vec<HexDigest64> {
@@ -213,7 +209,7 @@ fn page_detail(
     record: &IndexedRevisionRecord,
     blob: usize,
     refs: &[HexDigest64],
-) -> Result<Detail, String> {
+) -> Result<DetailState, String> {
     let mut caption = format!("r{}", response.revision.get());
     let lines = match tab {
         DetailTab::Card => card(&response.content, record)?,
@@ -250,27 +246,39 @@ fn page_detail(
             caption.push_str(" · ← →");
         }
     }
-    Ok(Detail {
-        lines,
-        caption,
-        page: response.page,
-        blob_count: refs.len(),
-    })
+    match (tab, response.page) {
+        (DetailTab::Blob, Some(page)) => Ok(DetailState::Blob {
+            caption,
+            lines,
+            page,
+            blob_count: refs.len(),
+        }),
+        (DetailTab::Blob, None) => Err("Blob view response is missing pagination metadata.".into()),
+        (_, Some(page)) => Ok(DetailState::Paged {
+            caption,
+            lines,
+            page,
+        }),
+        (_, None) => Ok(DetailState::Card { caption, lines }),
+    }
 }
 
 pub(super) async fn load<V: SanitizedVaultReader + 'static>(
     app: &TuiApp,
     reader: &Reader<V>,
-) -> Result<Detail, String> {
-    if app.tab == DetailTab::GcDryRun {
-        return gc(reader.index());
-    }
+) -> Result<DetailState, String> {
+    let view = match app.tab {
+        DetailTab::GcDryRun => return gc(reader.index()),
+        DetailTab::Card => ReadView::Card,
+        DetailTab::Outline | DetailTab::Events => ReadView::Events,
+        DetailTab::Blob => ReadView::Blob,
+    };
     let Some(hit) = app.selected_hit() else {
-        return Ok(Detail::message(if app.stats.total_cases == 0 {
-            ONBOARDING
+        return Ok(if app.stats.total_cases == 0 {
+            DetailState::Onboarding
         } else {
-            "No matching searchable cases."
-        }));
+            DetailState::EmptySearch
+        });
     };
     let case = reader
         .index()
@@ -279,7 +287,7 @@ pub(super) async fn load<V: SanitizedVaultReader + 'static>(
         .filter(|case| !case.classification.is_vault_only())
         .ok_or("Case is no longer searchable. Press r to reload.")?;
     let Some(number) = case.latest_verified_revision else {
-        return Ok(Detail::message(format!(
+        return Ok(DetailState::StagedOnly(format!(
             "Staged only. Run tracevault upload-and-verify {} to read this case.",
             hit.case_id
         )));
@@ -291,18 +299,17 @@ pub(super) async fn load<V: SanitizedVaultReader + 'static>(
         .map_err(|_| "Cannot read revision metadata.")?
         .filter(|r| !r.classification.is_vault_only())
         .ok_or("This revision is unavailable.")?;
-    let mut refs = Vec::new();
-    let view = match app.tab {
-        DetailTab::Card => ReadView::Card,
-        DetailTab::Outline | DetailTab::Events => ReadView::Events,
-        DetailTab::Blob => {
-            refs = blobs(&record);
-            if refs.is_empty() {
-                return Ok(Detail::message("No offloaded text blobs in this revision."));
-            }
-            ReadView::Blob
+    let refs = if view == ReadView::Blob {
+        let refs = blobs(&record);
+        if refs.is_empty() {
+            return Ok(DetailState::Card {
+                caption: String::new(),
+                lines: vec![Line::from("No offloaded text blobs in this revision.")],
+            });
         }
-        DetailTab::GcDryRun => return gc(reader.index()),
+        refs
+    } else {
+        Vec::new()
     };
     let blob = app.blob.min(refs.len().saturating_sub(1));
     let response = reader

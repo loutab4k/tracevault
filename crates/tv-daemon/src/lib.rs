@@ -8,7 +8,7 @@ pub mod server;
 
 pub use auth::BearerAuth;
 pub use cas_store::OpaqueCasStore;
-pub use config::DaemonConfig;
+pub use config::{DaemonAuthMode, DaemonConfig};
 pub use error::DaemonError;
 pub use replicator::{ReplicationReport, replicate_revision_opaque};
 pub use server::{DaemonState, build_router};

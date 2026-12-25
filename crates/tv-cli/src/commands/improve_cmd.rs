@@ -6,29 +6,30 @@ use tv_improve::{
     CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ProposalEngine,
     write_proposal_atomic,
 };
-use tv_index::{IndexError, SearchableCardRecord, SearchableCardSource, SqliteIndex};
+use tv_index::{
+    IndexError, ReadOnlySqliteIndex, SearchableCardRecord, SearchableCardSource, SqliteIndex,
+};
 use tv_spec::{ArchivePolicy, CaseCard, CaseId, DataRights};
 
 use super::{CliDataRights, CommandResult, failure, invalid_argument, json_output};
 use crate::paths::VaultPaths;
 
 struct PolicyFilteredCardSource<'a> {
-    inner: &'a SqliteIndex,
+    inner: &'a ReadOnlySqliteIndex,
     policy: &'a ArchivePolicy,
     rules: &'a CompiledPolicyRules,
     effective_rights: Vec<DataRights>,
 }
 
 impl PolicyFilteredCardSource<'_> {
-    fn allows(&self, record: &SearchableCardRecord) -> bool {
-        let Ok(card) = serde_json::from_str::<CaseCard>(&record.card_json) else {
-            return true;
-        };
-        !self.rules.vetoes_repo_read_for_rights(
+    fn allows(&self, record: &SearchableCardRecord) -> Result<bool, IndexError> {
+        let card = serde_json::from_str::<CaseCard>(&record.card_json)
+            .map_err(|_| IndexError::Storage("invalid indexed card JSON".into()))?;
+        Ok(!self.rules.vetoes_repo_read_for_rights(
             self.policy,
             card.repo_id.as_deref(),
             &self.effective_rights,
-        )
+        ))
     }
 }
 
@@ -39,7 +40,13 @@ impl SearchableCardSource for PolicyFilteredCardSource<'_> {
         repo_id: Option<&str>,
     ) -> Result<Vec<SearchableCardRecord>, IndexError> {
         let rows = self.inner.list_searchable_cards(allowed_rights, repo_id)?;
-        Ok(rows.into_iter().filter(|r| self.allows(r)).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if self.allows(&row)? {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     fn get_searchable_card(
@@ -47,10 +54,10 @@ impl SearchableCardSource for PolicyFilteredCardSource<'_> {
         case_id: &CaseId,
         allowed_rights: Option<&[DataRights]>,
     ) -> Result<Option<SearchableCardRecord>, IndexError> {
-        Ok(self
-            .inner
-            .get_searchable_card(case_id, allowed_rights)?
-            .filter(|r| self.allows(r)))
+        let Some(row) = self.inner.get_searchable_card(case_id, allowed_rights)? else {
+            return Ok(None);
+        };
+        Ok(self.allows(&row)?.then_some(row))
     }
 }
 
