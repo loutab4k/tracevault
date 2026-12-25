@@ -178,6 +178,7 @@ async fn ui_mode_keeps_help_search_and_gc_tab_isolated() -> TestResult {
     assert!(!empty_screen.contains(" Error "), "{empty_screen}");
 
     // Removing the index DB forces a search/reload error and must render the Error state distinctly.
+    drop(reader);
     std::fs::remove_file(cli.path("home/index.sqlite"))?;
     let broken_reader = gateway(&cli.path("home"));
     assert!(broken_reader.is_err());
