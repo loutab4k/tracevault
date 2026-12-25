@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use tv_spec::{
-    ArtifactState, Blake3Digest, CaseId, Classification, LinkConfidence, RevisionNumber,
-    SafeRelPath, SnapshotId, SpecError, TransitionGuards, check_state_transition,
+    ArtifactLifecycle, ArtifactState, Blake3Digest, CaseId, Classification, Distilled,
+    LinkConfidence, RestoreProof, RestoredVerified, RevisionNumber, SafeRelPath,
+    SecondaryReplicationProof, SnapshotId, SpecError, TransitionGuards, UploadedPrimary,
+    check_state_transition,
 };
 
 use super::{
@@ -207,6 +209,8 @@ struct Revision<'a> {
     number: RevisionNumber,
     state: ArtifactState,
     confidence: LinkConfidence,
+    snapshot_id: Option<SnapshotId>,
+    sanitized_objects: BTreeMap<SafeRelPath, Blake3Digest>,
 }
 
 impl<'a> Revision<'a> {
@@ -215,11 +219,17 @@ impl<'a> Revision<'a> {
         id: &'a CaseId,
         number: RevisionNumber,
     ) -> Result<Self, IndexError> {
-        let (state, confidence): (String, String) = tx
+        let (state, confidence, snapshot_id, sanitized_json): (
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = tx
             .query_row(
-                "SELECT state, link_confidence FROM revisions WHERE case_id = ?1 AND revision = ?2",
+                "SELECT state, link_confidence, snapshot_id, sanitized_objects_json
+                 FROM revisions WHERE case_id = ?1 AND revision = ?2",
                 params![id.as_str(), number.get()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| IndexError::NotFound(format!("{id} {number}")))?;
@@ -228,6 +238,8 @@ impl<'a> Revision<'a> {
             number,
             state: str_to_state(&state)?,
             confidence: str_to_link_conf(&confidence)?,
+            snapshot_id: snapshot_id.map(SnapshotId::parse).transpose()?,
+            sanitized_objects: serde_json::from_str(&sanitized_json)?,
         })
     }
 
@@ -284,10 +296,32 @@ impl<'a> Revision<'a> {
             "UPDATE artifacts SET state = ?1 WHERE case_id = ?2 AND revision = ?3",
             key,
         )?;
-        if matches!(
-            target,
-            ArtifactState::RestoredVerified | ArtifactState::ReplicatedSecondary
-        ) {
+        if target.is_verified() {
+            tx.execute(
+                "UPDATE cases SET latest_verified_revision = MAX(COALESCE(latest_verified_revision, 0), ?2)
+                 WHERE case_id = ?1",
+                params![self.id.as_str(), self.number.get()],
+            )?;
+        }
+        self.state = target;
+        Ok(())
+    }
+
+    fn persist_state(
+        &mut self,
+        tx: &Transaction<'_>,
+        target: ArtifactState,
+    ) -> Result<(), IndexError> {
+        let key = params![target.as_str(), self.id.as_str(), self.number.get()];
+        tx.execute(
+            "UPDATE revisions SET state = ?1 WHERE case_id = ?2 AND revision = ?3",
+            key,
+        )?;
+        tx.execute(
+            "UPDATE artifacts SET state = ?1 WHERE case_id = ?2 AND revision = ?3",
+            key,
+        )?;
+        if target.is_verified() {
             tx.execute(
                 "UPDATE cases SET latest_verified_revision = MAX(COALESCE(latest_verified_revision, 0), ?2)
                  WHERE case_id = ?1",
@@ -321,41 +355,118 @@ impl SqliteIndex {
         })
     }
 
-    /// Call after verifying the restored bytes. Retries keep any completed replication.
+    /// Call after verifying the restored bytes using a bound `RestoreProof`.
+    /// Advances via `ArtifactLifecycle<S>`; retries preserve completed verification/replication
+    /// and refuse conflicting digests or snapshot IDs.
     pub fn complete_primary_verification(
         &self,
         case_id: &CaseId,
         revision: RevisionNumber,
         sanitized_objects: &BTreeMap<SafeRelPath, Blake3Digest>,
-        snapshot_id: &SnapshotId,
+        proof: &RestoreProof,
         verified_at: &str,
     ) -> Result<(), IndexError> {
+        if proof.case_id() != case_id || proof.revision() != revision {
+            return Err(SpecError::ProofMismatch(
+                "restore proof (case_id, revision) does not match target revision",
+            )
+            .into());
+        }
         self.write(|tx| {
             let mut rev = Revision::load(tx, case_id, revision)?;
-            let guards = TransitionGuards {
-                link_confidence: rev.confidence,
-                restore_verified: true,
-                replicated_secondary: false,
-                native_delete_supported: false,
-            };
-            rev.update_objects(tx, sanitized_objects)?;
-            if rev.state == ArtifactState::Distilled {
-                rev.advance(tx, ArtifactState::UploadedPrimary, guards)?;
-            }
             match rev.state {
+                ArtifactState::Distilled => {
+                    rev.update_objects(tx, sanitized_objects)?;
+                    let uploaded = ArtifactLifecycle::<Distilled>::resume(
+                        rev.state,
+                        rev.id.as_str(),
+                        rev.id.clone(),
+                        rev.number,
+                    )?
+                    .upload_primary(proof.snapshot_id());
+                    rev.persist_state(tx, ArtifactState::UploadedPrimary)?;
+                    let verified = uploaded.verify_restore(proof)?;
+                    rev.persist_state(tx, verified.state())?;
+                    rev.record_metadata(tx, proof.snapshot_id(), verified_at)
+                }
                 ArtifactState::UploadedPrimary => {
-                    rev.advance(tx, ArtifactState::RestoredVerified, guards)?;
+                    rev.update_objects(tx, sanitized_objects)?;
+                    let verified = ArtifactLifecycle::<UploadedPrimary>::resume(
+                        rev.state,
+                        rev.id.as_str(),
+                        rev.id.clone(),
+                        rev.number,
+                    )?
+                    .verify_restore(proof)?;
+                    rev.persist_state(tx, verified.state())?;
+                    rev.record_metadata(tx, proof.snapshot_id(), verified_at)
                 }
-                ArtifactState::RestoredVerified | ArtifactState::ReplicatedSecondary => {}
-                from => {
-                    return Err(SpecError::ForbiddenTransition {
-                        from,
-                        to: ArtifactState::RestoredVerified,
+                ArtifactState::RestoredVerified | ArtifactState::ReplicatedSecondary => {
+                    if let Some(existing_snap) = &rev.snapshot_id
+                        && existing_snap != proof.snapshot_id()
+                    {
+                        return Err(IndexError::ImmutableRevision(
+                            "verified revision snapshot_id mismatch".into(),
+                        ));
                     }
-                    .into());
+                    if !rev.sanitized_objects.is_empty()
+                        && &rev.sanitized_objects != sanitized_objects
+                    {
+                        return Err(IndexError::ImmutableRevision(
+                            "verified revision sanitized_objects mismatch".into(),
+                        ));
+                    }
+                    if rev.sanitized_objects.is_empty() && !sanitized_objects.is_empty() {
+                        rev.update_objects(tx, sanitized_objects)?;
+                    }
+                    if rev.snapshot_id.is_none() {
+                        rev.record_metadata(tx, proof.snapshot_id(), verified_at)?;
+                    }
+                    Ok(())
                 }
+                from => Err(SpecError::ForbiddenTransition {
+                    from,
+                    to: ArtifactState::RestoredVerified,
+                }
+                .into()),
             }
-            rev.record_metadata(tx, snapshot_id, verified_at)
+        })
+    }
+
+    /// Advance a verified revision to `ReplicatedSecondary` using a bound proof.
+    /// Re-applying a matching proof on an already-replicated revision is idempotent.
+    pub fn complete_secondary_replication(
+        &self,
+        case_id: &CaseId,
+        revision: RevisionNumber,
+        proof: &SecondaryReplicationProof,
+    ) -> Result<(), IndexError> {
+        if proof.case_id() != case_id || proof.revision() != revision {
+            return Err(SpecError::ProofMismatch(
+                "secondary replication proof (case_id, revision) does not match target revision",
+            )
+            .into());
+        }
+        self.write(|tx| {
+            let mut rev = Revision::load(tx, case_id, revision)?;
+            match rev.state {
+                ArtifactState::RestoredVerified => {
+                    let replicated = ArtifactLifecycle::<RestoredVerified>::resume(
+                        rev.state,
+                        rev.id.as_str(),
+                        rev.id.clone(),
+                        rev.number,
+                    )?
+                    .replicate_secondary(proof)?;
+                    rev.persist_state(tx, replicated.state())
+                }
+                ArtifactState::ReplicatedSecondary => Ok(()),
+                from => Err(SpecError::ForbiddenTransition {
+                    from,
+                    to: ArtifactState::ReplicatedSecondary,
+                }
+                .into()),
+            }
         })
     }
 
@@ -428,6 +539,23 @@ impl IndexWriter for SqliteIndex {
         target: ArtifactState,
         guards: TransitionGuards,
     ) -> Result<(), IndexError> {
+        match target {
+            ArtifactState::RestoredVerified => {
+                return Err(SpecError::MissingProof {
+                    target,
+                    requirement: "use complete_primary_verification with a bound RestoreProof",
+                }
+                .into());
+            }
+            ArtifactState::ReplicatedSecondary => {
+                return Err(SpecError::MissingProof {
+                    target,
+                    requirement: "use complete_secondary_replication with a bound SecondaryReplicationProof",
+                }
+                .into());
+            }
+            _ => {}
+        }
         self.write(|tx| Revision::load(tx, case_id, revision)?.advance(tx, target, guards))
     }
 }

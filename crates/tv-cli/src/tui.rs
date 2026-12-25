@@ -2,6 +2,7 @@ mod detail;
 mod input;
 mod render;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
@@ -12,18 +13,34 @@ use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use tv_gateway::{AgentReadGateway, Gateway};
-use tv_index::{IndexStats, SearchHit, SearchQuery, SqliteIndex};
+use tv_index::{IndexStats, ReadOnlySqliteIndex, SearchHit, SearchQuery};
 use tv_spec::UntrustedFramePage;
 use tv_vault::{AgeSanitizedKeyRing, SanitizedVaultReader};
 
 pub use input::Refresh;
 pub use render::render_app;
 
-type Reader<V> = AgentReadGateway<SqliteIndex, V, AgeSanitizedKeyRing>;
+use crate::terminal_field as clean;
+use render::ALERT;
+
+type Reader<V> = AgentReadGateway<ReadOnlySqliteIndex, V, AgeSanitizedKeyRing>;
 const ONBOARDING: &str =
     "No cases indexed yet. Run tracevault collect or tracevault sync to add a case.";
+
+/// Exclusive interaction mode for the terminal explorer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiMode {
+    Normal,
+    Searching {
+        previous_query: String,
+        previous_selected: usize,
+        previous_tab: DetailTab,
+    },
+    Help,
+    Quitting,
+}
 
 /// Available detail views. GC is evaluated only while its tab is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,20 +72,82 @@ impl DetailTab {
     }
 }
 
-#[derive(Default, Debug)]
-struct Detail {
-    lines: Vec<Line<'static>>,
-    caption: String,
-    page: Option<UntrustedFramePage>,
-    blob_count: usize,
+#[derive(Debug)]
+enum DetailState {
+    Onboarding,
+    EmptySearch,
+    Error(String),
+    StagedOnly(String),
+    GcPreview(Vec<Line<'static>>),
+    Card {
+        caption: String,
+        lines: Vec<Line<'static>>,
+    },
+    Paged {
+        caption: String,
+        lines: Vec<Line<'static>>,
+        page: UntrustedFramePage,
+    },
+    Blob {
+        caption: String,
+        lines: Vec<Line<'static>>,
+        page: UntrustedFramePage,
+        blob_count: usize,
+    },
 }
 
-impl Detail {
-    fn message(message: impl Into<String>) -> Self {
-        Self {
-            lines: vec![Line::from(message.into())],
-            ..Self::default()
+impl DetailState {
+    fn lines(&self) -> Cow<'_, [Line<'static>]> {
+        match self {
+            Self::Onboarding => Cow::Owned(vec![Line::from(ONBOARDING)]),
+            Self::EmptySearch => Cow::Owned(vec![Line::from("No matching searchable cases.")]),
+            Self::Error(msg) => Cow::Owned(vec![Line::from(Span::styled(clean(msg), ALERT))]),
+            Self::StagedOnly(msg) => Cow::Owned(vec![Line::from(msg.clone())]),
+            Self::GcPreview(lines)
+            | Self::Card { lines, .. }
+            | Self::Paged { lines, .. }
+            | Self::Blob { lines, .. } => Cow::Borrowed(lines),
         }
+    }
+
+    fn caption(&self) -> &str {
+        match self {
+            Self::Error(_) => "Error",
+            Self::GcPreview(_) => "GC preview",
+            Self::Card { caption, .. }
+            | Self::Paged { caption, .. }
+            | Self::Blob { caption, .. } => caption,
+            Self::Onboarding | Self::EmptySearch | Self::StagedOnly(_) => "",
+        }
+    }
+
+    fn page(&self) -> Option<&UntrustedFramePage> {
+        match self {
+            Self::Paged { page, .. } | Self::Blob { page, .. } => Some(page),
+            Self::Onboarding
+            | Self::EmptySearch
+            | Self::Error(_)
+            | Self::StagedOnly(_)
+            | Self::GcPreview(_)
+            | Self::Card { .. } => None,
+        }
+    }
+
+    fn blob_count(&self) -> usize {
+        match self {
+            Self::Blob { blob_count, .. } => *blob_count,
+            Self::Onboarding
+            | Self::EmptySearch
+            | Self::Error(_)
+            | Self::StagedOnly(_)
+            | Self::GcPreview(_)
+            | Self::Card { .. }
+            | Self::Paged { .. } => 0,
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
     }
 }
 
@@ -76,15 +155,12 @@ impl Detail {
 #[derive(Debug)]
 pub struct TuiApp {
     pub query: String,
-    pub searching: bool,
-    pub show_help: bool,
-    pub should_quit: bool,
+    pub mode: UiMode,
     pub tab: DetailTab,
     pub selected: usize,
     pub hits: Vec<SearchHit>,
     pub stats: IndexStats,
-    previous_search: (String, usize),
-    detail: Detail,
+    detail: DetailState,
     scroll: Cell<usize>,
     max_scroll: Cell<usize>,
     viewport: Cell<usize>,
@@ -98,21 +174,36 @@ impl TuiApp {
     pub fn new(stats: IndexStats, hits: Vec<SearchHit>) -> Self {
         Self {
             query: String::new(),
-            searching: false,
-            show_help: false,
-            should_quit: false,
+            mode: UiMode::Normal,
             tab: DetailTab::Card,
             selected: 0,
             hits,
             stats,
-            previous_search: (String::new(), 0),
-            detail: Detail::message(ONBOARDING),
+            detail: DetailState::Onboarding,
             scroll: Cell::new(0),
             max_scroll: Cell::new(0),
             viewport: Cell::new(1),
             offset: 0,
             blob: 0,
         }
+    }
+
+    /// True while typing into the search bar.
+    #[must_use]
+    pub fn is_searching(&self) -> bool {
+        matches!(self.mode, UiMode::Searching { .. })
+    }
+
+    /// True while the help overlay is visible.
+    #[must_use]
+    pub fn is_help(&self) -> bool {
+        matches!(self.mode, UiMode::Help)
+    }
+
+    /// True once the user requested exit.
+    #[must_use]
+    pub fn should_quit(&self) -> bool {
+        matches!(self.mode, UiMode::Quitting)
     }
 
     /// The visible case under the cursor.
@@ -140,7 +231,7 @@ impl TuiApp {
             Refresh::Reload => {
                 let Ok(stats) = reader.index().stats() else {
                     self.hits.clear();
-                    self.detail = Detail::message("Unable to reload archive statistics.");
+                    self.detail = DetailState::Error("Unable to reload archive statistics.".into());
                     return;
                 };
                 self.stats = stats;
@@ -165,7 +256,8 @@ impl TuiApp {
             self.refresh_detail(reader).await;
         } else {
             self.hits.clear();
-            self.detail = Detail::message("Search failed. Edit the query or press Esc to cancel.");
+            self.detail =
+                DetailState::Error("Search failed. Edit the query or press Esc to cancel.".into());
         }
     }
 
@@ -175,7 +267,7 @@ impl TuiApp {
         self.max_scroll.set(0);
         self.detail = detail::load(self, reader)
             .await
-            .unwrap_or_else(Detail::message);
+            .unwrap_or_else(DetailState::Error);
     }
 }
 
@@ -234,7 +326,7 @@ pub async fn run_interactive_tui<V: SanitizedVaultReader + 'static>(
     execute!(stdout, EnterAlternateScreen).map_err(|e| format!("enter alternate screen: {e}"))?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(stdout)).map_err(|e| format!("init terminal: {e}"))?;
-    while !app.should_quit {
+    while !app.should_quit() {
         terminal
             .draw(|frame| render_app(frame, &app))
             .map_err(|e| format!("draw terminal: {e}"))?;

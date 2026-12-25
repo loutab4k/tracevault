@@ -1,9 +1,10 @@
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -21,6 +22,64 @@ const PLUGIN_PREFIX: &str = "tracevault-adapter-";
 const MAX_PLUGIN_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PLUGIN_STDERR_BYTES: u64 = 64 * 1024;
 const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const PIPE_JOIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Terminates the child process group on Drop only if the child has not yet been reaped.
+/// Once `try_wait()` reaps the child, the zombie no longer pins its PID/PGID on Unix.
+struct PluginProcessGuard<'a> {
+    child: &'a mut Child,
+    reaped: bool,
+}
+
+impl<'a> PluginProcessGuard<'a> {
+    fn new(child: &'a mut Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.reaped = true;
+    }
+}
+
+impl Drop for PluginProcessGuard<'_> {
+    fn drop(&mut self) {
+        if !self.reaped {
+            terminate_plugin(self.child);
+        }
+    }
+}
+
+struct PipeTask {
+    handle: JoinHandle<()>,
+    done: Receiver<()>,
+}
+
+impl PipeTask {
+    fn join_bounded(self, timeout: Duration) {
+        if self.done.recv_timeout(timeout).is_ok() {
+            let _ = self.handle.join();
+        }
+    }
+}
+
+struct PipeHandles {
+    stdout: Option<PipeTask>,
+    stderr: Option<PipeTask>,
+}
+
+impl PipeHandles {
+    fn join_bounded(&mut self, timeout: Duration) {
+        if let Some(task) = self.stdout.take() {
+            task.join_bounded(timeout);
+        }
+        if let Some(task) = self.stderr.take() {
+            task.join_bounded(timeout);
+        }
+    }
+}
 
 fn is_valid_plugin_name(name: &str) -> bool {
     !name.is_empty()
@@ -85,9 +144,17 @@ impl PluginAdapter {
             .spawn()
             .map_err(|e| AdapterError::PluginProtocol(format!("spawn plugin failed: {e}")))?;
 
-        let (status, stdout, stderr) = self
-            .collect_output(&mut child, deadline)
-            .inspect_err(|_| terminate_plugin(&mut child))?;
+        let mut handles = PipeHandles {
+            stdout: None,
+            stderr: None,
+        };
+        let result = {
+            let mut guard = PluginProcessGuard::new(&mut child);
+            self.collect_output(&mut guard, deadline, &mut handles)
+        };
+        // Bounded join avoids deadlocking if an escaped setsid grandchild kept an inherited pipe open.
+        handles.join_bounded(PIPE_JOIN_GRACE);
+        let (status, stdout, stderr) = result?;
         if !status.success() {
             return Err(AdapterError::PluginProtocol(format!(
                 "plugin {} exited with {}: {}",
@@ -108,12 +175,25 @@ impl PluginAdapter {
 
     fn collect_output(
         &self,
-        child: &mut Child,
+        guard: &mut PluginProcessGuard<'_>,
         deadline: Instant,
+        handles: &mut PipeHandles,
     ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), AdapterError> {
-        let stdout = read_pipe(child.stdout.take(), "stdout", MAX_PLUGIN_STDOUT_BYTES + 1)?;
-        let stderr = read_pipe(child.stderr.take(), "stderr", MAX_PLUGIN_STDERR_BYTES)?;
-        let receive = |pipe: Receiver<std::io::Result<Vec<u8>>>| {
+        let (stdout, stdout_task) = read_pipe(
+            guard.child.stdout.take(),
+            "stdout",
+            MAX_PLUGIN_STDOUT_BYTES + 1,
+            false,
+        )?;
+        handles.stdout = Some(stdout_task);
+        let (stderr, stderr_task) = read_pipe(
+            guard.child.stderr.take(),
+            "stderr",
+            MAX_PLUGIN_STDERR_BYTES,
+            true,
+        )?;
+        handles.stderr = Some(stderr_task);
+        let receive = |pipe: Receiver<io::Result<Vec<u8>>>| {
             pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|error| match error {
                     RecvTimeoutError::Timeout => self.timeout_error(),
@@ -131,10 +211,12 @@ impl PluginAdapter {
         }
         let err = receive(stderr)?;
         loop {
-            let status = child
+            let status = guard
+                .child
                 .try_wait()
                 .map_err(|e| AdapterError::PluginProtocol(format!("wait plugin failed: {e}")))?;
             if let Some(status) = status {
+                guard.disarm();
                 return Ok((status, out, err));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -146,22 +228,41 @@ impl PluginAdapter {
     }
 }
 
+type PipeReader = (Receiver<io::Result<Vec<u8>>>, PipeTask);
+
 fn read_pipe(
     pipe: Option<impl Read + Send + 'static>,
     name: &'static str,
-    limit: u64,
-) -> Result<Receiver<std::io::Result<Vec<u8>>>, AdapterError> {
-    let pipe =
+    capture_limit: u64,
+    drain_to_eof: bool,
+) -> Result<PipeReader, AdapterError> {
+    let mut pipe =
         pipe.ok_or_else(|| AdapterError::PluginProtocol(format!("plugin {name} unavailable")))?;
     let (sender, receiver) = mpsc::channel();
-    std::thread::Builder::new()
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
         .spawn(move || {
             let mut buf = Vec::new();
-            let result = pipe.take(limit).read_to_end(&mut buf).map(|_| buf);
+            let result = (&mut pipe)
+                .take(capture_limit)
+                .read_to_end(&mut buf)
+                .and_then(|read| {
+                    if read as u64 == capture_limit && drain_to_eof {
+                        io::copy(&mut pipe, &mut io::sink())?;
+                    }
+                    Ok(buf)
+                });
             let _ = sender.send(result);
+            let _ = done_tx.send(());
         })
         .map_err(|e| AdapterError::PluginProtocol(format!("spawn {name} reader failed: {e}")))?;
-    Ok(receiver)
+    Ok((
+        receiver,
+        PipeTask {
+            handle,
+            done: done_rx,
+        },
+    ))
 }
 
 fn terminate_plugin(child: &mut Child) {

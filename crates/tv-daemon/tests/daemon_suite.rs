@@ -6,7 +6,9 @@ use std::fs;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tv_daemon::{BearerAuth, DaemonConfig, OpaqueCasStore};
+use tv_daemon::{
+    BearerAuth, DaemonAuthMode, DaemonConfig, DaemonError, DaemonState, OpaqueCasStore,
+};
 use tv_index::{DistilledRevisionWrite, IndexWriter, SqliteIndex};
 use tv_spec::{CaseCard, CaseId, CaseManifest, HexDigest64, KeyDomain, RevisionNumber};
 use tv_vault::{
@@ -44,8 +46,75 @@ fn auth_rejects_malformed_credentials_and_redacts_debug() -> Result {
         assert!(BearerAuth::new(&SecretString::from(weak)).is_err());
     }
     let cfg = config(&TempDir::new()?)?;
-    let auth = BearerAuth::new(&cfg.auth_token)?;
+    let auth = match &cfg.auth {
+        DaemonAuthMode::Legacy(token) => BearerAuth::new(token)?,
+        DaemonAuthMode::Scoped { .. } => return Err("expected legacy auth mode".into()),
+    };
     assert!(!format!("{cfg:?} {auth:?}").contains(TOKEN));
+    Ok(())
+}
+
+#[test]
+fn scoped_auth_without_tokens_is_rejected() -> Result {
+    let tmp = TempDir::new()?;
+    let cfg = config(&tmp)?.with_scoped_tokens(None, None);
+    assert!(matches!(
+        DaemonState::from_config(&cfg),
+        Err(DaemonError::Token)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_transitions_healthz_to_draining_503() -> Result {
+    use axum::{body::Body, extract::Request, http::StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new()?;
+    let state = std::sync::Arc::new(DaemonState::from_config(&config(&tmp)?)?);
+    let app = tv_daemon::build_router(std::sync::Arc::clone(&state));
+    let before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(before.status(), StatusCode::OK);
+    let before_body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(before.into_body(), 64 * 1024).await?)?;
+    assert_eq!(before_body["ok"], true);
+    assert_eq!(before_body["draining"], false);
+
+    state.shutdown();
+
+    let after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(after.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let after_body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(after.into_body(), 64 * 1024).await?)?;
+    assert_eq!(after_body["ok"], false);
+    assert_eq!(after_body["draining"], true);
+
+    let drained_api = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/refs")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(drained_api.status(), StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
 
@@ -57,7 +126,7 @@ async fn only_health_is_public() -> Result {
     assert_eq!(health.status, 200);
     assert_eq!(
         health.json()?,
-        json!({"ok":true,"raw_custody":false,"secondary_configured":false,"mcp_enabled":false,"format_version":"0.2"})
+        json!({"ok":true,"draining":false,"raw_custody":false,"secondary_configured":false,"mcp_enabled":false,"format_version":"0.2"})
     );
     for (method, path) in [
         ("GET", "/v1/refs"),
@@ -286,7 +355,7 @@ async fn replacement_index_revokes_cached_mcp_access_in_the_same_session() -> Re
     assert_eq!(fs::metadata(&next)?.modified()?, original_time);
     fs::rename(&next, &cfg.index_db)?;
     let after = support::rpc(&server, &headers, 3, "tools/call", read).await?;
-    assert_eq!(after["error"]["message"], "access denied");
+    assert_eq!(after["error"]["message"], "case or object not found");
     assert!(after.get("result").is_none());
     let search = json!({"name":"search_cases","arguments":{"query":"provenance"}});
     let result = support::rpc(&server, &headers, 4, "tools/call", search).await?;

@@ -159,11 +159,17 @@ impl Fixture {
         };
         self.index.record_distilled_revision(&write)?;
         if verified {
+            let proof = tv_spec::RestoreProof::new(
+                write.manifest.case_id().clone(),
+                write.manifest.revision(),
+                SnapshotId::parse("1234abcd")?,
+                write.manifest.files_blake3().len().max(1),
+            )?;
             self.index.complete_primary_verification(
                 write.manifest.case_id(),
                 write.manifest.revision(),
                 write.manifest.files_blake3(),
-                &SnapshotId::parse("1234abcd")?,
+                &proof,
                 "2026-12-03T09:02:00Z",
             )?;
         }

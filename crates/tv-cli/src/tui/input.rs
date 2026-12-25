@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{DetailTab, TuiApp};
+use super::{DetailTab, TuiApp, UiMode};
 
 /// Requested I/O, kept explicit so cursor movement cannot trigger a search.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,37 +19,72 @@ impl TuiApp {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
-        } else if self.show_help {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
-                self.show_help = false;
-            }
-        } else if control && key.code == KeyCode::Char('u') {
-            if !self.query.is_empty() {
-                self.query.clear();
-                self.selected = 0;
-                return self.reset(Refresh::Search);
-            }
-        } else if self.searching {
-            return self.edit_query(key);
-        } else if !control {
-            return self.navigate(key.code);
+            self.mode = UiMode::Quitting;
+            return Refresh::None;
         }
-        Refresh::None
+        match &self.mode {
+            UiMode::Quitting => Refresh::None,
+            UiMode::Help => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                    self.mode = UiMode::Normal;
+                }
+                Refresh::None
+            }
+            UiMode::Searching { .. } => {
+                if control && key.code == KeyCode::Char('u') {
+                    if !self.query.is_empty() {
+                        self.query.clear();
+                        self.selected = 0;
+                        return self.reset(Refresh::Search);
+                    }
+                    return Refresh::None;
+                }
+                self.edit_query(key)
+            }
+            UiMode::Normal => {
+                if control && key.code == KeyCode::Char('u') {
+                    if !self.query.is_empty() && self.tab != DetailTab::GcDryRun {
+                        self.query.clear();
+                        self.selected = 0;
+                        return self.reset(Refresh::Search);
+                    }
+                    return Refresh::None;
+                }
+                if !control {
+                    return self.navigate(key.code);
+                }
+                Refresh::None
+            }
+        }
     }
 
     fn edit_query(&mut self, key: KeyEvent) -> Refresh {
         match key.code {
             KeyCode::Esc => {
-                self.searching = false;
-                if self.query == self.previous_search.0 && self.selected == self.previous_search.1 {
-                    return Refresh::None;
+                let previous = std::mem::replace(&mut self.mode, UiMode::Normal);
+                if let UiMode::Searching {
+                    previous_query,
+                    previous_selected,
+                    previous_tab,
+                } = previous
+                {
+                    let query_changed =
+                        self.query != previous_query || self.selected != previous_selected;
+                    let tab_changed = self.tab != previous_tab;
+                    self.query = previous_query;
+                    self.selected = previous_selected;
+                    self.tab = previous_tab;
+                    if query_changed {
+                        return self.reset(Refresh::Search);
+                    }
+                    if tab_changed {
+                        return self.reset(Refresh::Detail);
+                    }
                 }
-                (self.query, self.selected) = std::mem::take(&mut self.previous_search);
-                return self.reset(Refresh::Search);
+                return Refresh::None;
             }
             KeyCode::Enter => {
-                self.searching = false;
+                self.mode = UiMode::Normal;
                 return Refresh::None;
             }
             KeyCode::Backspace if self.query.pop().is_some() => {}
@@ -92,7 +127,7 @@ impl TuiApp {
     }
 
     fn page(&mut self, next: bool) -> Refresh {
-        let Some(page) = &self.detail.page else {
+        let Some(page) = self.detail.page() else {
             return Refresh::None;
         };
         let offset = if next && page.has_more {
@@ -113,11 +148,14 @@ impl TuiApp {
         let top = self.scroll.get();
         let step = (self.viewport.get() / 2).max(1);
         match key {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('q') => self.mode = UiMode::Quitting,
+            KeyCode::Char('?') => self.mode = UiMode::Help,
             KeyCode::Char('/') => {
-                self.searching = true;
-                self.previous_search = (self.query.clone(), self.selected);
+                self.mode = UiMode::Searching {
+                    previous_query: self.query.clone(),
+                    previous_selected: self.selected,
+                    previous_tab: self.tab,
+                };
                 if self.tab == DetailTab::GcDryRun {
                     return self.switch_to(0);
                 }
@@ -141,9 +179,9 @@ impl TuiApp {
             KeyCode::Char('l') | KeyCode::Right => return self.page(true),
             KeyCode::Char('h') | KeyCode::Left => return self.page(false),
             KeyCode::Char(ch @ ('n' | 'p'))
-                if self.tab == DetailTab::Blob && self.detail.blob_count > 1 =>
+                if self.tab == DetailTab::Blob && self.detail.blob_count() > 1 =>
             {
-                let count = self.detail.blob_count;
+                let count = self.detail.blob_count();
                 self.blob = (self.blob + if ch == 'n' { 1 } else { count - 1 }) % count;
                 self.offset = 0;
                 return Refresh::Detail;

@@ -258,7 +258,7 @@ fn stale_restricted_history_cannot_expose_an_open_latest_revision_before_or_afte
         let index = if read_only {
             SqliteIndex::open_readonly(&path)?
         } else {
-            SqliteIndex::open(&path)?
+            SqliteIndex::open(&path)?.into_readonly()
         };
         assert!(index.get_searchable_card_json(&id)?.is_none());
         let case = index.get_case(&id)?.ok_or("missing case")?;

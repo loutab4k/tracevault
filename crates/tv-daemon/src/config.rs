@@ -12,6 +12,18 @@ pub const DEFAULT_BIND: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8787));
 pub const DEFAULT_SECONDARY_ID: &str = "secondary";
 
+/// Explicit credential mode for `/v1/*` and `/mcp`.
+#[derive(Debug, Clone)]
+pub enum DaemonAuthMode {
+    /// Combined legacy bearer token accepted on both `/v1/*` and `/mcp`.
+    Legacy(SecretString),
+    /// Distinct optional bearer tokens scoped to `/v1/*` and `/mcp`.
+    Scoped {
+        write: Option<SecretString>,
+        mcp_read: Option<SecretString>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub bind: SocketAddr,
@@ -22,21 +34,16 @@ pub struct DaemonConfig {
     pub sanitized_key: PathBuf,
     pub secondary_dir: Option<PathBuf>,
     pub secondary_backend_id: String,
-    /// Ignored whenever either scoped credential is set.
-    pub auth_token: SecretString,
-    pub write_token: Option<SecretString>,
-    pub mcp_read_token: Option<SecretString>,
+    pub auth: DaemonAuthMode,
     pub max_object_bytes: usize,
 }
 
 impl DaemonConfig {
     pub(crate) fn scoped(&self) -> bool {
-        self.write_token.is_some() || self.mcp_read_token.is_some()
+        matches!(self.auth, DaemonAuthMode::Scoped { .. })
     }
 
-    /// Use the combined legacy token with default storage paths.
-    #[must_use]
-    pub fn new(vault_home: PathBuf, auth_token: SecretString) -> Self {
+    pub(crate) fn with_auth(vault_home: PathBuf, auth: DaemonAuthMode) -> Self {
         Self {
             bind: DEFAULT_BIND,
             vault_dir: vault_home.join("vault"),
@@ -46,11 +53,26 @@ impl DaemonConfig {
             vault_home,
             secondary_dir: None,
             secondary_backend_id: DEFAULT_SECONDARY_ID.to_owned(),
-            auth_token,
-            write_token: None,
-            mcp_read_token: None,
+            auth,
             max_object_bytes: 256 * 1024 * 1024,
         }
+    }
+
+    /// Use the combined legacy token with default storage paths.
+    #[must_use]
+    pub fn new(vault_home: PathBuf, auth_token: SecretString) -> Self {
+        Self::with_auth(vault_home, DaemonAuthMode::Legacy(auth_token))
+    }
+
+    /// Switch this configuration to explicit scoped bearer tokens.
+    #[must_use]
+    pub fn with_scoped_tokens(
+        mut self,
+        write: Option<SecretString>,
+        mcp_read: Option<SecretString>,
+    ) -> Self {
+        self.auth = DaemonAuthMode::Scoped { write, mcp_read };
+        self
     }
 }
 
@@ -122,12 +144,15 @@ impl DaemonArgs {
             self.mcp_read_token_env.as_deref(),
             self.mcp_read_token_file.as_deref(),
         )?;
-        let legacy = if write.is_some() || read.is_some() {
-            SecretString::default()
+        let auth = if write.is_some() || read.is_some() {
+            DaemonAuthMode::Scoped {
+                write,
+                mcp_read: read,
+            }
         } else if let Some(path) = self.auth_token_file {
-            load_token_file(&path)?
+            DaemonAuthMode::Legacy(load_token_file(&path)?)
         } else {
-            read_env(&self.auth_token_env)?
+            DaemonAuthMode::Legacy(read_env(&self.auth_token_env)?)
         };
         let home = self
             .vault_home
@@ -135,9 +160,7 @@ impl DaemonArgs {
             .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
             .or_else(|| env::home_dir().map(|p| p.join(".local").join("share").join("tracevault")))
             .ok_or(DaemonError::Path)?;
-        let mut cfg = DaemonConfig::new(home, legacy);
-        cfg.write_token = write;
-        cfg.mcp_read_token = read;
+        let mut cfg = DaemonConfig::with_auth(home, auth);
         cfg.bind = self.bind;
         if let Some(dir) = self.vault_dir {
             cfg.vault_dir = dir;

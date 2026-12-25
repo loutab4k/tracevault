@@ -5,7 +5,7 @@ use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use subtle::{Choice, ConstantTimeEq};
 
 use crate::{
-    DaemonConfig, DaemonError,
+    DaemonAuthMode, DaemonConfig, DaemonError,
     paths::{open_checked, resolve_config_path},
 };
 
@@ -100,25 +100,28 @@ pub(crate) enum Access {
 
 impl RouteAuth {
     pub(crate) fn new(cfg: &DaemonConfig) -> Result<Self, DaemonError> {
-        if !cfg.scoped() {
-            let combined = BearerAuth::new(&cfg.auth_token)?;
-            return Ok(Self {
-                write: Some(combined.clone()),
-                mcp_read: Some(combined),
-            });
+        match &cfg.auth {
+            DaemonAuthMode::Legacy(token) => {
+                let combined = BearerAuth::new(token)?;
+                Ok(Self {
+                    write: Some(combined.clone()),
+                    mcp_read: Some(combined),
+                })
+            }
+            DaemonAuthMode::Scoped { write, mcp_read } => {
+                if write.is_none() && mcp_read.is_none() {
+                    return Err(DaemonError::Token);
+                }
+                let write = write.as_ref().map(BearerAuth::new).transpose()?;
+                let mcp_read = mcp_read.as_ref().map(BearerAuth::new).transpose()?;
+                if let (Some(a), Some(b)) = (&write, &mcp_read)
+                    && bool::from(a.matches(b))
+                {
+                    return Err(DaemonError::Token);
+                }
+                Ok(Self { write, mcp_read })
+            }
         }
-        let write = cfg.write_token.as_ref().map(BearerAuth::new).transpose()?;
-        let mcp_read = cfg
-            .mcp_read_token
-            .as_ref()
-            .map(BearerAuth::new)
-            .transpose()?;
-        if let (Some(a), Some(b)) = (&write, &mcp_read)
-            && bool::from(a.matches(b))
-        {
-            return Err(DaemonError::Token);
-        }
-        Ok(Self { write, mcp_read })
     }
 
     pub(crate) fn mcp_configured(&self) -> bool {

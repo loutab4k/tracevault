@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, Transaction, params, params_from_iter, types::
 use tv_spec::{CaseId, RevisionNumber};
 
 use super::reader::SEARCHABLE;
-use super::{SqliteIndex, str_to_link_conf};
+use super::{ReadOnlySqliteIndex, str_to_link_conf};
 use crate::{DistilledRevisionWrite, IndexError, SearchHit, SearchQuery};
 
 fn build_fts_match_expr(raw: &str) -> Option<String> {
@@ -124,7 +124,7 @@ fn search_statement(query: &SearchQuery) -> (String, Vec<Value>) {
     (sql, values)
 }
 
-impl SqliteIndex {
+impl ReadOnlySqliteIndex {
     pub(super) fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
         let (sql, values) = search_statement(query);
         self.lock_conn()?

@@ -78,6 +78,7 @@ impl<'a> ParquetWriter<'a> {
             self.group_bytes += bytes;
             if self.inner.in_progress_rows() + batch.len() >= MAX_ROWS {
                 self.write_batch(data, &mut batch)?;
+                self.inner.flush()?;
                 self.group_bytes = 0;
             }
             Ok(())

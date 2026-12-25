@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
-use tv_index::{IndexError, IndexReader, IndexWriter, SqliteIndex};
+use tv_index::{IndexError, IndexReader, IndexWriter, MigrationState, SqliteIndex};
 use tv_spec::{
     ArtifactState, Blake3Digest, CaseId, CaseManifest, CaseManifestInit, DataRights,
-    LinkConfidence, ManifestArtifactEntry, RevisionNumber, SafeRelPath, Sensitivity, SnapshotId,
-    TransitionGuards,
+    LinkConfidence, ManifestArtifactEntry, RestoreProof, RevisionNumber, SafeRelPath,
+    SecondaryReplicationProof, Sensitivity, SnapshotId, TransitionGuards,
 };
 
 use super::{TestResult, sample_write};
@@ -65,14 +65,13 @@ fn verification_commits_objects_both_transitions_artifacts_and_metadata_together
         SafeRelPath::parse("sanitized/events")?,
         Blake3Digest::parse("a".repeat(64))?,
     )]);
-    let complete = |index: &SqliteIndex| {
-        index.complete_primary_verification(&id, rev, &objects, &snapshot, when)
-    };
+    let proof = RestoreProof::new(id.clone(), rev, snapshot.clone(), 1)?;
+    let complete =
+        |index: &SqliteIndex| index.complete_primary_verification(&id, rev, &objects, &proof, when);
     let initial = reader.get_revision(&id, None)?.ok_or("missing revision")?;
     let artifacts = reader.list_artifacts(&id, rev)?;
     assert_eq!(artifacts.len(), 1);
     assert_eq!(artifacts[0].state, ArtifactState::Distilled);
-    assert!(matches!(complete(&reader), Err(IndexError::ReadOnly)));
     assert!(
         matches!(complete(&writer), Err(IndexError::Storage(message)) if message.contains("metadata fault"))
     );
@@ -119,8 +118,10 @@ fn older_verification_does_not_replace_newer_verified_or_latest_distilled_revisi
     }
     let snapshot = SnapshotId::parse("0123abcd")?;
     let objects = BTreeMap::new();
-    let complete =
-        |rev| index.complete_primary_verification(&id, rev, &objects, &snapshot, "verified");
+    let complete = |rev| -> Result<(), IndexError> {
+        let proof = RestoreProof::new(id.clone(), rev, snapshot.clone(), 1)?;
+        index.complete_primary_verification(&id, rev, &objects, &proof, "verified")
+    };
     let current = || {
         index
             .get_case(&id)?
@@ -128,9 +129,18 @@ fn older_verification_does_not_replace_newer_verified_or_latest_distilled_revisi
     };
     index.transition_revision_state(&id, second, ArtifactState::UploadedPrimary, GUARDS)?;
     assert_eq!(current()?.latest_verified_revision, None);
-    index.transition_revision_state(&id, second, ArtifactState::RestoredVerified, GUARDS)?;
+    assert!(matches!(
+        index.transition_revision_state(&id, second, ArtifactState::RestoredVerified, GUARDS),
+        Err(IndexError::Spec(tv_spec::SpecError::MissingProof { .. }))
+    ));
+    complete(second)?;
     assert_eq!(current()?.latest_verified_revision, Some(2));
-    index.transition_revision_state(&id, second, ArtifactState::ReplicatedSecondary, GUARDS)?;
+    assert!(matches!(
+        index.transition_revision_state(&id, second, ArtifactState::ReplicatedSecondary, GUARDS),
+        Err(IndexError::Spec(tv_spec::SpecError::MissingProof { .. }))
+    ));
+    let sec_proof = SecondaryReplicationProof::new(id.clone(), second, "primary", "secondary", 1)?;
+    index.complete_secondary_replication(&id, second, &sec_proof)?;
     complete(second)?;
     assert_eq!(current()?.state, ArtifactState::ReplicatedSecondary);
     insert(&index, &id, 3)?;
@@ -172,12 +182,127 @@ fn verification_cannot_publish_raw_object_paths() -> TestResult {
         Blake3Digest::parse("0".repeat(64))?,
     )]);
     let snapshot = SnapshotId::parse("1234abcd")?;
+    let proof = RestoreProof::new(id.clone(), rev, snapshot, 1)?;
     assert!(
         index
-            .complete_primary_verification(&id, rev, &objects, &snapshot, "verified")
+            .complete_primary_verification(&id, rev, &objects, &proof, "verified")
             .is_err()
     );
     assert!(index.update_sanitized_objects(&id, rev, &objects).is_err());
     assert_eq!(index.get_revision(&id, None)?, initial);
+    Ok(())
+}
+
+#[test]
+fn migration_state_detects_all_schema_phases_and_rejects_corrupt_readonly() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let raw = Connection::open(&path)?;
+    assert_eq!(MigrationState::detect(&raw)?, MigrationState::Fresh);
+    raw.pragma_update(None, "user_version", 2)?;
+    assert_eq!(
+        MigrationState::detect(&raw)?,
+        MigrationState::InterruptedMigration
+    );
+    raw.pragma_update(None, "user_version", 0)?;
+    raw.execute_batch("CREATE TABLE cases(case_id TEXT PRIMARY KEY);")?;
+    assert_eq!(MigrationState::detect(&raw)?, MigrationState::LegacyV0);
+    raw.execute_batch("DROP TABLE cases;")?;
+    drop(raw);
+
+    let _index = SqliteIndex::open(&path)?;
+    let raw = Connection::open(&path)?;
+    assert_eq!(MigrationState::detect(&raw)?, MigrationState::CurrentV2);
+    raw.pragma_update(None, "user_version", 0)?;
+    assert_eq!(
+        MigrationState::detect(&raw)?,
+        MigrationState::InterruptedMigration
+    );
+    raw.pragma_update(None, "user_version", 1)?;
+    assert_eq!(MigrationState::detect(&raw)?, MigrationState::LegacyV1);
+    raw.pragma_update(None, "user_version", 99)?;
+    assert_eq!(
+        MigrationState::detect(&raw)?,
+        MigrationState::Unsupported(99)
+    );
+    raw.pragma_update(None, "user_version", 2)?;
+    drop(raw);
+
+    let corrupt_path = dir.path().join("corrupt.sqlite");
+    let corrupt_db = Connection::open(&corrupt_path)?;
+    corrupt_db.pragma_update(None, "user_version", 2)?;
+    corrupt_db.execute_batch("CREATE TABLE cases(case_id TEXT PRIMARY KEY);")?;
+    drop(corrupt_db);
+    assert!(SqliteIndex::open_readonly(&corrupt_path).is_err());
+    Ok(())
+}
+
+#[test]
+fn proof_bound_verification_and_replication_enforce_binding_and_immutability() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let id = CaseId::parse("replicated")?;
+    let other_id = CaseId::parse("other-case")?;
+    let rev = RevisionNumber::new(1)?;
+    let rev2 = RevisionNumber::new(2)?;
+    insert(&index, &id, 1)?;
+    let wrong_restore = RestoreProof::new(other_id, rev, SnapshotId::parse("deadbeef")?, 1)?;
+    assert!(matches!(
+        index.complete_primary_verification(
+            &id,
+            rev,
+            &BTreeMap::new(),
+            &wrong_restore,
+            "2026-12-25T00:00:00Z"
+        ),
+        Err(IndexError::Spec(tv_spec::SpecError::ProofMismatch(_)))
+    ));
+    let sec = SecondaryReplicationProof::new(id.clone(), rev, "primary", "secondary", 1)?;
+    let wrong_sec = SecondaryReplicationProof::new(id.clone(), rev2, "primary", "secondary", 1)?;
+    assert!(matches!(
+        index.complete_secondary_replication(&id, rev, &wrong_sec),
+        Err(IndexError::Spec(tv_spec::SpecError::ProofMismatch(_)))
+    ));
+    assert!(matches!(
+        index.complete_secondary_replication(&id, rev, &sec),
+        Err(IndexError::Spec(_))
+    ));
+    let objects = BTreeMap::from([(
+        SafeRelPath::parse("sanitized/events.jsonl")?,
+        Blake3Digest::parse("a".repeat(64))?,
+    )]);
+    let other_objects = BTreeMap::from([(
+        SafeRelPath::parse("sanitized/events.jsonl")?,
+        Blake3Digest::parse("b".repeat(64))?,
+    )]);
+    let restore = RestoreProof::new(id.clone(), rev, SnapshotId::parse("deadbeef")?, 1)?;
+    let other_snap_restore = RestoreProof::new(id.clone(), rev, SnapshotId::parse("cafebabe")?, 1)?;
+    index.complete_primary_verification(&id, rev, &objects, &restore, "2026-12-25T00:00:00Z")?;
+    assert!(matches!(
+        index.complete_primary_verification(
+            &id,
+            rev,
+            &other_objects,
+            &restore,
+            "2026-12-25T00:00:01Z"
+        ),
+        Err(IndexError::ImmutableRevision(_))
+    ));
+    assert!(matches!(
+        index.complete_primary_verification(
+            &id,
+            rev,
+            &objects,
+            &other_snap_restore,
+            "2026-12-25T00:00:01Z"
+        ),
+        Err(IndexError::ImmutableRevision(_))
+    ));
+    index.complete_secondary_replication(&id, rev, &sec)?;
+    index.complete_secondary_replication(&id, rev, &sec)?;
+    assert_eq!(
+        index.get_revision_state(&id, rev)?,
+        Some(ArtifactState::ReplicatedSecondary)
+    );
     Ok(())
 }

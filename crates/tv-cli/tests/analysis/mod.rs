@@ -322,3 +322,23 @@ fn improve_filters_apply_to_clusters_proposals_and_evaluation() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn improve_cli_fails_closed_on_corrupt_card_json_under_repo_policy() -> TestResult {
+    let cli = CliFixture::new()?;
+    let id = collect_failure(&cli, "corrupt-card", "own-open", "normal")?;
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\n\n[[repo_rules]]\npattern = \"github.com/secret/*\"\ndata_rights = \"client_nda\"\n",
+    )?;
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    let updated = conn.execute(
+        "UPDATE cases SET card_json = '{corrupt' WHERE case_id = ?1",
+        [id.as_str()],
+    )?;
+    assert_eq!(updated, 1);
+    drop(conn);
+    let err = cli.run(&["improve", "cluster", "--min-cases", "1"], 1)?;
+    assert!(err.contains("cannot list searchable cards"), "{err}");
+    Ok(())
+}

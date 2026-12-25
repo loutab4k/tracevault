@@ -1,7 +1,10 @@
 mod cas;
 mod gateway;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use axum::{
     Json, Router,
@@ -69,6 +72,7 @@ pub struct DaemonState {
     gateway: Option<Gateway>,
     sanitized_keys: Option<Arc<AgeSanitizedKeyRing>>,
     mcp_config: StreamableHttpServerConfig,
+    draining: Arc<AtomicBool>,
 }
 
 impl DaemonState {
@@ -142,6 +146,7 @@ impl DaemonState {
             gateway,
             sanitized_keys,
             mcp_config,
+            draining: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -171,8 +176,9 @@ impl DaemonState {
         self.token_mode
     }
 
-    /// Signal the MCP service to stop existing sessions.
+    /// Signal draining for health checks and stop existing MCP sessions.
     pub fn shutdown(&self) {
+        self.draining.store(true, Ordering::Release);
         self.mcp_config.cancellation_token.cancel();
     }
 }
@@ -196,10 +202,12 @@ pub fn build_router(state: Shared) -> Router {
             Arc::clone(&state),
             authenticate,
         ))
+        .with_state(Arc::clone(&state));
+    // Limit authenticated routes together while keeping /healthz outside the permit pool.
+    Router::new()
         .route("/healthz", get(health))
-        .with_state(state);
-    // Apply one limit to the whole router so routes share a single permit pool.
-    Router::new().fallback_service(ConcurrencyLimitLayer::new(MAX_CONCURRENCY).layer(routes))
+        .with_state(state)
+        .fallback_service(ConcurrencyLimitLayer::new(MAX_CONCURRENCY).layer(routes))
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
@@ -223,6 +231,9 @@ fn same_origin(headers: &HeaderMap) -> bool {
 }
 
 async fn authenticate(State(state): State<Shared>, mut request: Request, next: Next) -> Response {
+    if state.draining.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     match state
         .auth
         .authorize(request.headers(), request.uri().path() == "/mcp")
@@ -248,14 +259,24 @@ async fn authenticate(State(state): State<Shared>, mut request: Request, next: N
     response
 }
 
-async fn health(State(state): State<Shared>) -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "raw_custody": false,
-        "secondary_configured": state.secondary_configured(),
-        "mcp_enabled": state.mcp_enabled(),
-        "format_version": crate::DAEMON_SCHEMA_VERSION
-    }))
+async fn health(State(state): State<Shared>) -> (StatusCode, Json<Value>) {
+    let draining = state.draining.load(Ordering::Acquire);
+    let status = if draining {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "ok": !draining,
+            "draining": draining,
+            "raw_custody": false,
+            "secondary_configured": state.secondary_configured(),
+            "mcp_enabled": state.mcp_enabled(),
+            "format_version": crate::DAEMON_SCHEMA_VERSION
+        })),
+    )
 }
 
 #[cfg(test)]

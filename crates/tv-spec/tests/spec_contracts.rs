@@ -833,3 +833,71 @@ fn safe_filename_policy_entries_and_proof_bindings_fail_closed() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn artifact_state_predicates_and_lifecycle_resume_enforce_invariants() -> TestResult {
+    for state in ArtifactState::ALL {
+        let verified = matches!(
+            state,
+            ArtifactState::RestoredVerified
+                | ArtifactState::ReplicatedSecondary
+                | ArtifactState::CleanupEligible
+                | ArtifactState::Quarantined
+                | ArtifactState::Cleaned
+        );
+        let replicated = matches!(
+            state,
+            ArtifactState::ReplicatedSecondary
+                | ArtifactState::CleanupEligible
+                | ArtifactState::Quarantined
+                | ArtifactState::Cleaned
+        );
+        assert_eq!(state.is_verified(), verified, "{state:?}");
+        assert_eq!(state.is_replicated(), replicated, "{state:?}");
+    }
+    assert!(ArtifactState::Distilled.is_uploadable());
+    assert!(ArtifactState::ReplicatedSecondary.is_uploadable());
+    assert!(!ArtifactState::CleanupEligible.is_uploadable());
+    assert!(ArtifactState::RestoredVerified.is_replicable());
+    assert!(ArtifactState::ReplicatedSecondary.is_replicable());
+    assert!(!ArtifactState::Distilled.is_replicable());
+
+    let cid = CaseId::parse("2026-12-03_t3_abcd1234")?;
+    let rev1 = RevisionNumber::new(1)?;
+    let snap = SnapshotId::parse("0123456789abcdef")?;
+    let restore = RestoreProof::new(cid.clone(), rev1, snap, 2)?;
+    let sec = SecondaryReplicationProof::new(cid.clone(), rev1, "primary", "secondary", 2)?;
+
+    assert!(matches!(
+        ArtifactLifecycle::<tv_spec::Distilled>::resume(
+            ArtifactState::RestoredVerified,
+            cid.as_str(),
+            cid.clone(),
+            rev1,
+        ),
+        Err(SpecError::ForbiddenTransition {
+            from: ArtifactState::RestoredVerified,
+            to: ArtifactState::UploadedPrimary,
+        })
+    ));
+
+    let verified = ArtifactLifecycle::<tv_spec::Distilled>::resume(
+        ArtifactState::Distilled,
+        cid.as_str(),
+        cid.clone(),
+        rev1,
+    )?
+    .upload_primary(restore.snapshot_id())
+    .verify_restore(&restore)?;
+    assert_eq!(verified.state(), ArtifactState::RestoredVerified);
+
+    let replicated = ArtifactLifecycle::<tv_spec::RestoredVerified>::resume(
+        verified.state(),
+        cid.as_str().to_owned(),
+        cid,
+        rev1,
+    )?
+    .replicate_secondary(&sec)?;
+    assert_eq!(replicated.state(), ArtifactState::ReplicatedSecondary);
+    Ok(())
+}

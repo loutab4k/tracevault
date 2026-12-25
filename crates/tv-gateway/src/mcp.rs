@@ -43,7 +43,7 @@ struct ReadCaseArgs {
     #[serde(default)]
     revision: Option<u32>,
     #[serde(default)]
-    view: Option<String>,
+    view: Option<ReadView>,
     #[serde(default)]
     offset: Option<u32>,
     #[serde(default)]
@@ -60,24 +60,9 @@ fn schema_object<T: JsonSchema>() -> Arc<Map<String, Value>> {
     }
 }
 
-fn parse_view(raw: Option<&str>) -> Result<ReadView, GatewayError> {
-    match raw.unwrap_or("card") {
-        "card" => Ok(ReadView::Card),
-        "outline" => Ok(ReadView::Outline),
-        "events" => Ok(ReadView::Events),
-        "blob" => Ok(ReadView::Blob),
-        _ => Err(GatewayError::InvalidRequest(
-            "unsupported read view".to_owned(),
-        )),
-    }
-}
-
 fn fixed_mcp_error(err: &GatewayError) -> ErrorData {
     match err {
-        GatewayError::AccessDenied(_) => {
-            ErrorData::new(ErrorCode::INVALID_PARAMS, "access denied", None)
-        }
-        GatewayError::NotFound(_) => ErrorData::new(
+        GatewayError::AccessDenied(_) | GatewayError::NotFound(_) => ErrorData::new(
             ErrorCode::RESOURCE_NOT_FOUND,
             "case or object not found",
             None,
@@ -218,7 +203,7 @@ impl<G: Gateway + 'static> ServerHandler for TraceVaultMcpServer<G> {
                     .map(RevisionNumber::new)
                     .transpose()
                     .map_err(|e| fixed_mcp_error(&GatewayError::Spec(e)))?;
-                let view = parse_view(parsed.view.as_deref()).map_err(|e| fixed_mcp_error(&e))?;
+                let view = parsed.view.unwrap_or(ReadView::Card);
                 let blob_ref = parsed
                     .blob_ref
                     .map(|b| HexDigest64::parse("sha256", b))

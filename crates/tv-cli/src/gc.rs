@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
-use tv_index::{IndexReader, SqliteIndex};
-use tv_spec::{ArtifactState, LinkConfidence};
+use tv_index::{IndexReader, ReadOnlySqliteIndex};
+use tv_spec::LinkConfidence;
 
 /// Eligibility and blockers for a single source artifact.
 #[derive(Debug, Clone, Serialize)]
@@ -33,26 +33,16 @@ pub struct GcDryRunReport {
     pub candidates: Vec<GcCandidate>,
 }
 
-fn is_replicated_or_beyond(state: ArtifactState) -> bool {
-    matches!(
-        state,
-        ArtifactState::ReplicatedSecondary
-            | ArtifactState::CleanupEligible
-            | ArtifactState::Quarantined
-            | ArtifactState::Cleaned
-    )
-}
-
 /// Inspect all indexed artifacts for the owner-facing dry run.
-pub fn evaluate_gc_dry_run(index: &SqliteIndex) -> Result<GcDryRunReport, String> {
+pub fn evaluate_gc_dry_run(index: &ReadOnlySqliteIndex) -> Result<GcDryRunReport, String> {
     evaluate(index, false)
 }
 
-pub(crate) fn visible_gc(index: &SqliteIndex) -> Result<GcDryRunReport, String> {
+pub(crate) fn visible_gc(index: &ReadOnlySqliteIndex) -> Result<GcDryRunReport, String> {
     evaluate(index, true)
 }
 
-fn evaluate(index: &SqliteIndex, searchable_only: bool) -> Result<GcDryRunReport, String> {
+fn evaluate(index: &ReadOnlySqliteIndex, searchable_only: bool) -> Result<GcDryRunReport, String> {
     let revisions = index.list_all_revisions().map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
     let mut total_bytes_inspected = 0u64;
@@ -74,7 +64,7 @@ fn evaluate(index: &SqliteIndex, searchable_only: bool) -> Result<GcDryRunReport
             if summary.link_confidence != LinkConfidence::Exact {
                 reasons.push("link_confidence_not_exact");
             }
-            if !is_replicated_or_beyond(art.state) {
+            if !art.state.is_replicated() {
                 reasons.push("missing_replicated_secondary");
             }
             if art.storage_kind == "sqlite_export" || art.storage_kind == "plugin_export" {

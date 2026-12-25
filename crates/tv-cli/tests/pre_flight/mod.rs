@@ -325,6 +325,14 @@ fn sync_enforces_min_idle_minutes_and_exclusive_sync_lock() -> TestResult {
     let old_ts = (now - Duration::minutes(45)).to_rfc3339_opts(SecondsFormat::Secs, true);
     write_claude_session(&cli, "active-now", &work, &recent_ts, "Active session")?;
     write_claude_session(&cli, "idle-old", &work, &old_ts, "Idle session")?;
+    write_claude_session(&cli, "missing-ts", &work, "", "Missing timestamp")?;
+    write_claude_session(
+        &cli,
+        "bad-ts",
+        &work,
+        "not-a-timestamp",
+        "Malformed timestamp",
+    )?;
 
     cli.run(
         &[
@@ -348,8 +356,8 @@ fn sync_enforces_min_idle_minutes_and_exclusive_sync_lock() -> TestResult {
         "--min-idle-minutes",
         "15",
     ])?;
-    assert_eq!(summary["discovered"], 2);
-    assert_eq!(summary["filtered"], 1);
+    assert_eq!(summary["discovered"], 4);
+    assert_eq!(summary["filtered"], 3);
     assert_eq!(summary["collected"], 1);
 
     let zero_summary = cli.json(&[
@@ -361,9 +369,9 @@ fn sync_enforces_min_idle_minutes_and_exclusive_sync_lock() -> TestResult {
         "--min-idle-minutes",
         "0",
     ])?;
-    assert_eq!(zero_summary["discovered"], 2);
+    assert_eq!(zero_summary["discovered"], 4);
     assert_eq!(zero_summary["filtered"], 0);
-    assert_eq!(zero_summary["collected"], 1);
+    assert_eq!(zero_summary["collected"], 3);
     assert_eq!(zero_summary["skipped"], 1);
 
     let lock_path = cli.path("home/sync.lock");

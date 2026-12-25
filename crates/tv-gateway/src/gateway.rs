@@ -84,17 +84,17 @@ where
 
     async fn verified_payload(
         &self,
-        request: &ReadCaseRequest,
         record: &IndexedRevisionRecord,
+        rel: &SafeRelPath,
+        expected_sha: Option<&HexDigest64>,
     ) -> Result<(Bytes, FetchSource), GatewayError> {
-        let (rel, expected_sha) = target_rel_path(request)?;
         if !rel.is_agent_readable_layer() {
             return Err(GatewayError::AccessDenied(
                 "path outside agent-readable sanitized/distilled layers is forbidden",
             ));
         }
 
-        let Some(expected_b3) = record.sanitized_objects.get(&rel) else {
+        let Some(expected_b3) = record.sanitized_objects.get(rel) else {
             return Err(GatewayError::NotFound(format!(
                 "{} missing {}",
                 record.case_id.as_str(),
@@ -105,7 +105,7 @@ where
         if let Some(cached) = self.cache.read_verified(
             &record.case_id,
             record.revision,
-            &rel,
+            rel,
             Some(expected_b3),
             expected_sha,
         )? {
@@ -122,7 +122,7 @@ where
         self.cache.write_verified_atomic(
             &record.case_id,
             record.revision,
-            &rel,
+            rel,
             &plain,
             Some(expected_b3),
             expected_sha,
@@ -135,8 +135,9 @@ where
         &self,
         request: &ReadCaseRequest,
     ) -> Result<ReadCaseResponse, GatewayError> {
+        let (rel, expected_sha) = target_rel_path(request)?;
         let record = self.authorized_revision(request)?;
-        let (payload, fetch_source) = self.verified_payload(request, &record).await?;
+        let (payload, fetch_source) = self.verified_payload(&record, &rel, expected_sha).await?;
         let (content, page) = render_view(request, &payload)?;
 
         Ok(ReadCaseResponse {
@@ -154,6 +155,11 @@ where
 fn target_rel_path(
     req: &ReadCaseRequest,
 ) -> Result<(SafeRelPath, Option<&HexDigest64>), GatewayError> {
+    if !matches!(req.view, ReadView::Blob) && req.blob_ref.is_some() {
+        return Err(GatewayError::InvalidRequest(
+            "blob_ref is only valid for blob view".to_owned(),
+        ));
+    }
     match req.view {
         ReadView::Card => Ok((SafeRelPath::parse("distilled/card.json")?, None)),
         ReadView::Outline | ReadView::Events => {

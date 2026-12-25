@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
-use tv_cli::tui::{Refresh, TuiApp, render_app};
+use tv_cli::tui::{DetailTab, Refresh, TuiApp, render_app};
 use tv_gateway::Gateway;
 use tv_index::SearchQuery;
 
@@ -123,5 +123,72 @@ async fn timelines_blobs_and_gc_show_only_authorized_human_content() -> TestResu
     assert_eq!(press(&mut app, 'h'), Refresh::Detail);
     app.refresh_detail(&reader).await;
     assert_eq!(screen(&app, 86, 13)?, initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ui_mode_keeps_help_search_and_gc_tab_isolated() -> TestResult {
+    let cli = CliFixture::uploaded()?;
+    let reader = gateway(&cli.path("home"))?;
+    let mut app = TuiApp::new(
+        reader.index().stats()?,
+        reader.search_cases(&SearchQuery::default())?,
+    );
+    app.query = "TLS".into();
+
+    assert_eq!(press(&mut app, '4'), Refresh::Detail);
+    assert_eq!(app.tab, DetailTab::GcDryRun);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+        Refresh::None
+    );
+    assert_eq!(app.query, "TLS");
+
+    assert_eq!(press(&mut app, '/'), Refresh::Detail);
+    assert!(app.is_searching());
+    assert!(!app.is_help());
+    assert_eq!(app.tab, DetailTab::Card);
+
+    assert_eq!(press(&mut app, '?'), Refresh::Search);
+    assert!(app.is_searching());
+    assert!(!app.is_help());
+    assert_eq!(app.query, "TLS?");
+
+    let cancel = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(cancel, Refresh::Search);
+    assert!(!app.is_searching());
+    assert_eq!(app.query, "TLS");
+    assert_eq!(app.tab, DetailTab::GcDryRun);
+
+    assert_eq!(press(&mut app, '/'), Refresh::Detail);
+    assert_eq!(app.tab, DetailTab::Card);
+    let cancel_tab_only = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(cancel_tab_only, Refresh::Detail);
+    assert!(!app.is_searching());
+    assert_eq!(app.tab, DetailTab::GcDryRun);
+
+    assert_eq!(press(&mut app, '1'), Refresh::Detail);
+    app.query = "no_such_matching_case_xyz".into();
+    app.refresh(&reader, Refresh::Search).await;
+    let empty_screen = screen(&app, 120, 24)?;
+    assert!(
+        empty_screen.contains("No matching searchable cases."),
+        "{empty_screen}"
+    );
+    assert!(!empty_screen.contains(" Error "), "{empty_screen}");
+
+    // Removing the index DB forces a search/reload error and must render the Error state distinctly.
+    drop(reader);
+    std::fs::remove_file(cli.path("home/index.sqlite"))?;
+    let broken_reader = gateway(&cli.path("home"));
+    assert!(broken_reader.is_err());
+    app.query = "still_empty".into();
+    let corrupt = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    corrupt.execute_batch("CREATE TABLE not_cases(x INT);")?;
+    drop(corrupt);
+    let broken = gateway(&cli.path("home"))?;
+    app.refresh(&broken, Refresh::Reload).await;
+    let error_screen = screen(&app, 120, 24)?;
+    assert!(error_screen.contains(" Error "), "{error_screen}");
     Ok(())
 }

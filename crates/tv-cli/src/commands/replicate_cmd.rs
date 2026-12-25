@@ -6,8 +6,8 @@ use bytes::Bytes;
 use clap::Args;
 use tv_adapters::hash::sha256_digest;
 use tv_index::directory::{MissingDirectory, checked_directory};
-use tv_index::{IndexError, IndexWriter, IndexedRevisionRecord, SqliteIndex};
-use tv_spec::{ArtifactState, CaseId, HexDigest64, SpecError, TransitionGuards};
+use tv_index::{IndexedRevisionRecord, SqliteIndex};
+use tv_spec::{ArtifactState, CaseId, HexDigest64};
 use tv_vault::{
     AgeSanitizedKeyRing, LocalFsVault, ReplicationReport, SanitizedKeyRing, VaultBackend,
     VaultError, replicate_revision_opaque,
@@ -159,10 +159,7 @@ pub(super) async fn replicate(
     record: &IndexedRevisionRecord,
     args: &SecondaryArgs,
 ) -> CommandResult<ReplicationReport> {
-    if !matches!(
-        record.state,
-        ArtifactState::RestoredVerified | ArtifactState::ReplicatedSecondary
-    ) {
+    if !record.state.is_replicable() {
         return Err(failure(format!(
             "refusing replication from revision state {}",
             record.state.as_str()
@@ -184,27 +181,9 @@ pub(super) async fn replicate(
     )
     .await
     .map_err(replication_error)?;
-    let proof = outcome.proof;
-    if record.state == ArtifactState::RestoredVerified {
-        match index.transition_revision_state(
-            proof.case_id(),
-            proof.revision(),
-            ArtifactState::ReplicatedSecondary,
-            TransitionGuards {
-                link_confidence: record.link_confidence,
-                restore_verified: true,
-                replicated_secondary: true,
-                native_delete_supported: false,
-            },
-        ) {
-            Ok(())
-            | Err(IndexError::Spec(SpecError::ForbiddenTransition {
-                from: ArtifactState::ReplicatedSecondary,
-                to: ArtifactState::ReplicatedSecondary,
-            })) => {}
-            Err(error) => return Err(failure(error)),
-        }
-    }
+    index
+        .complete_secondary_replication(&record.case_id, record.revision, &outcome.proof)
+        .map_err(failure)?;
     Ok(outcome.report)
 }
 

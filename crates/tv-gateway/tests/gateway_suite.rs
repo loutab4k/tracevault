@@ -420,7 +420,27 @@ async fn rmcp_server_handles_initialize_list_tools_search_and_read_over_duplex()
             serde_json::json!({ "case_id": nda_cid.as_str(), "view": "card" }),
         )
         .await?;
-    assert_eq!(denied["error"]["message"], "access denied");
+    let missing = client
+        .call_tool(
+            41,
+            "read_case",
+            serde_json::json!({ "case_id": "2026-12-03_t3_00000000", "view": "card" }),
+        )
+        .await?;
+    assert_eq!(denied["error"]["message"], "case or object not found");
+    assert_eq!(denied["error"]["code"], missing["error"]["code"]);
+    assert_eq!(denied["error"]["message"], missing["error"]["message"]);
+
+    for (id, case_id) in [
+        (42, ok_cid.as_str()),
+        (43, nda_cid.as_str()),
+        (44, "2026-12-03_t3_00000000"),
+    ] {
+        let req =
+            serde_json::json!({ "case_id": case_id, "view": "card", "blob_ref": BLOB_SHA256 });
+        let bad = client.call_tool(id, "read_case", req).await?;
+        assert_eq!(bad["error"]["message"], "invalid tool arguments");
+    }
 
     let bypass = client
         .call_tool(
@@ -619,11 +639,17 @@ fn verify_first_and_stage_second(
     let first = index
         .get_revision(id, Some(rev1))?
         .ok_or("missing revision 1")?;
+    let proof = tv_spec::RestoreProof::new(
+        id.clone(),
+        rev1,
+        SnapshotId::parse("0123abcd")?,
+        first.sanitized_objects.len().max(1),
+    )?;
     index.complete_primary_verification(
         id,
         rev1,
         &first.sanitized_objects,
-        &SnapshotId::parse("0123abcd")?,
+        &proof,
         "2026-12-03T09:05:00Z",
     )?;
     stage_second(index, id, rights)?;

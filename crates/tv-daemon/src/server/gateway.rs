@@ -17,7 +17,7 @@ use tokio::runtime::Handle;
 use tv_gateway::{AgentReadGateway, GatewayDeps, TraceVaultMcpServer};
 use tv_index::{
     DEFAULT_CACHE_MAX_BYTES, IndexError, IndexReader, IndexedCaseSummary, IndexedRevisionRecord,
-    SearchHit, SearchQuery, SecureCache, SqliteIndex,
+    ReadOnlySqliteIndex, SearchHit, SearchQuery, SecureCache,
 };
 use tv_spec::{CaseId, RevisionNumber};
 use tv_vault::{AgeSanitizedKeyRing, LocalFsVault, SanitizedKeyRing, VaultError};
@@ -63,13 +63,13 @@ impl FileStamp {
 #[derive(Debug)]
 struct Snapshot {
     stamp: FileStamp,
-    index: SqliteIndex,
+    index: ReadOnlySqliteIndex,
 }
 
 #[cfg(unix)]
 impl Snapshot {
     fn open(path: &Path, stamp: FileStamp) -> Result<Self, IndexError> {
-        let index = SqliteIndex::open_readonly(path)?;
+        let index = ReadOnlySqliteIndex::open(path)?;
         stamp.verify(path)?;
         Ok(Self { stamp, index })
     }
@@ -97,7 +97,7 @@ impl ReloadingIndex {
         }
         #[cfg(not(unix))]
         {
-            let index = SqliteIndex::open_readonly(path)?;
+            let index = ReadOnlySqliteIndex::open(path)?;
             stamp.verify(path)?;
             drop(index);
             Ok(Self {
@@ -109,7 +109,7 @@ impl ReloadingIndex {
 
     fn read<T>(
         &self,
-        query: impl FnOnce(&SqliteIndex) -> Result<T, IndexError>,
+        query: impl FnOnce(&ReadOnlySqliteIndex) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         #[cfg(unix)]
         {
@@ -135,7 +135,7 @@ impl ReloadingIndex {
                 .lock()
                 .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
             let stamp = FileStamp::read(&self.path)?;
-            let index = SqliteIndex::open_readonly(&self.path)?;
+            let index = ReadOnlySqliteIndex::open(&self.path)?;
             stamp.verify(&self.path)?;
             let value = query(&index)?;
             drop(index);

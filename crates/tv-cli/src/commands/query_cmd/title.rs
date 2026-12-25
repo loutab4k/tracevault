@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use serde::Deserialize;
-use tv_index::{IndexedCaseSummary, SqliteIndex};
+use tv_index::{IndexedCaseSummary, ReadOnlySqliteIndex};
 use tv_spec::{CaseId, SafeRelPath};
 use tv_vault::{
     AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedVaultReader,
@@ -27,7 +27,7 @@ impl RestrictedTitles {
     pub(super) async fn read(
         &mut self,
         paths: &VaultPaths,
-        index: &SqliteIndex,
+        index: &ReadOnlySqliteIndex,
         case: &IndexedCaseSummary,
     ) -> CommandResult {
         let record = indexed_revision(index, &case.case_id, Some(case.latest_revision.get()))?;

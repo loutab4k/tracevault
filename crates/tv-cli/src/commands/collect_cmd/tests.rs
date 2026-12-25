@@ -34,7 +34,7 @@ fn omissions_are_neutral_and_explicit_vetoes_win_in_either_order()
 }
 
 #[tokio::test]
-async fn read_only_index_failure_leaves_the_same_revision_available_for_retry()
+async fn index_write_failure_leaves_the_same_revision_available_for_retry()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::{
         CollectError, LoadCaseError, SourcePaths, T3Adapter, collect_linked, load_linked_case,
@@ -63,18 +63,22 @@ async fn read_only_index_failure_leaves_the_same_revision_available_for_retry()
         .join("cases")
         .join(linked.case_id.as_str())
         .join("rev-1");
-    let index = SqliteIndex::open_readonly(&paths.index_db)?;
-    let (_, reason) = collect_linked(&paths, &index, &linked, None, None)
+    let conn = rusqlite::Connection::open(&paths.index_db)?;
+    conn.execute_batch(
+        "CREATE TRIGGER block_case_insert BEFORE INSERT ON cases
+         BEGIN SELECT RAISE(ABORT, 'simulated read-only index failure'); END;",
+    )?;
+    drop(conn);
+    let writable = SqliteIndex::open(&paths.index_db)?;
+    let (_, reason) = collect_linked(&paths, &writable, &linked, None, None)
         .err()
         .map(CollectError::into_command)
         .ok_or("write unexpectedly succeeded")?;
-    assert!(
-        reason.contains("readonly") || reason.contains("read-only"),
-        "{reason}"
-    );
+    assert!(reason.contains("simulated read-only"), "{reason}");
     assert!(!dir.exists());
-    drop(index);
-    let writable = SqliteIndex::open(&paths.index_db)?;
+    let conn = rusqlite::Connection::open(&paths.index_db)?;
+    conn.execute_batch("DROP TRIGGER block_case_insert;")?;
+    drop(conn);
     let (staged, _) =
         collect_linked(&paths, &writable, &linked, None, None).map_err(|e| e.into_command().1)?;
     assert_eq!(staged.manifest.revision().get(), 1);

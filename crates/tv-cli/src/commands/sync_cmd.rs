@@ -6,7 +6,7 @@ use clap::Args;
 use serde::Serialize;
 use tv_adapters::{DiscoveredSession, LinkedCase, SourceAdapter, hash::sha256_hex_string};
 use tv_index::{IndexReader, SqliteIndex};
-use tv_spec::{ArtifactState, CaseId};
+use tv_spec::CaseId;
 
 use super::collect_cmd::{CollectError, LoadCaseError, collect_linked, load_linked_case};
 use super::discover_cmd::discover;
@@ -207,12 +207,7 @@ async fn backup(
             }
             record = indexed_revision(index, id, Some(revision))?;
         }
-        if args.secondary.selected()
-            && matches!(
-                record.state,
-                ArtifactState::RestoredVerified | ArtifactState::ReplicatedSecondary
-            )
-        {
+        if args.secondary.selected() && record.state.is_replicable() {
             replicate(paths, index, &record, &args.secondary).await?;
             summary.replicated += 1;
             if !as_json {
@@ -286,7 +281,7 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
                 continue;
             }
             if min_idle_cutoff.is_some_and(|idle_before| {
-                strict_rfc3339(&session.updated_at).is_some_and(|t| t > idle_before)
+                strict_rfc3339(&session.updated_at).is_none_or(|t| t > idle_before)
             }) {
                 summary.filtered += 1;
                 continue;
