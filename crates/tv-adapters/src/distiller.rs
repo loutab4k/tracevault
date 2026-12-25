@@ -7,6 +7,7 @@ use tv_spec::{Actor, CaseCard, CaseId, CaseMetrics, EventSpan, EventType};
 use crate::hash::{parse_iso_epoch_ms, truncate_chars};
 
 const EVENT_SCAN_CHARS: usize = 4096;
+const MAX_JSON_COMMAND_DEPTH: usize = 32;
 
 struct DistillerPatterns {
     stack_hints: Vec<(&'static str, Regex)>,
@@ -88,23 +89,34 @@ pub trait CardDistiller: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeterministicCardDistiller;
 
+enum DurationSpan {
+    Empty,
+    Single(i64),
+    Range { min: i64, max: i64 },
+}
+
 fn calc_duration_sec(events: &[EventSpan]) -> u64 {
-    let mut min_ms: Option<i64> = None;
-    let mut max_ms: Option<i64> = None;
-    let mut count = 0usize;
+    let mut span = DurationSpan::Empty;
     for ev in events {
         if let Some(ms) = parse_iso_epoch_ms(&ev.ts) {
-            min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
-            max_ms = Some(max_ms.map_or(ms, |cur| cur.max(ms)));
-            count += 1;
+            span = match span {
+                DurationSpan::Empty => DurationSpan::Single(ms),
+                DurationSpan::Single(only) => DurationSpan::Range {
+                    min: only.min(ms),
+                    max: only.max(ms),
+                },
+                DurationSpan::Range { min, max } => DurationSpan::Range {
+                    min: min.min(ms),
+                    max: max.max(ms),
+                },
+            };
         }
     }
-    if count < 2 {
-        return 0;
-    }
-    match (min_ms, max_ms) {
-        (Some(lo), Some(hi)) if hi > lo => u64::try_from((hi - lo) / 1000).unwrap_or(0),
-        _ => 0,
+    match span {
+        DurationSpan::Range { min, max } if max > min => {
+            u64::try_from(max.saturating_sub(min) / 1000).unwrap_or(0)
+        }
+        DurationSpan::Empty | DurationSpan::Single(_) | DurationSpan::Range { .. } => 0,
     }
 }
 
@@ -178,6 +190,13 @@ fn push_unique_command(cmds: &mut Vec<String>, raw: &str) -> bool {
 }
 
 fn extract_json_command_str(value: &Value) -> Option<&str> {
+    extract_json_command_str_at(value, 0)
+}
+
+fn extract_json_command_str_at(value: &Value, depth: usize) -> Option<&str> {
+    if depth > MAX_JSON_COMMAND_DEPTH {
+        return None;
+    }
     let obj = value.as_object()?;
     for key in ["command", "cmd", "CommandLine", "command_line"] {
         if let Some(s) = obj.get(key).and_then(Value::as_str)
@@ -188,7 +207,7 @@ fn extract_json_command_str(value: &Value) -> Option<&str> {
     }
     for nested_key in ["input", "arguments", "params"] {
         if let Some(nested) = obj.get(nested_key)
-            && let Some(found) = extract_json_command_str(nested)
+            && let Some(found) = extract_json_command_str_at(nested, depth + 1)
         {
             return Some(found);
         }
@@ -241,15 +260,13 @@ fn failed_rust_tool(event: &EventSpan) -> bool {
 }
 
 fn sum_tokens(events: &[EventSpan]) -> Option<u64> {
-    let mut total = 0_u64;
-    let mut seen = false;
+    let mut total: Option<u64> = None;
     for ev in events {
         if let Some(tokens) = ev.tokens {
-            total = total.saturating_add(tokens);
-            seen = true;
+            total = Some(total.map_or(tokens, |acc| acc.saturating_add(tokens)));
         }
     }
-    seen.then_some(total)
+    total
 }
 
 impl CardDistiller for DeterministicCardDistiller {

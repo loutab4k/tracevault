@@ -1,5 +1,7 @@
 use std::fs;
+use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tv_adapters::{
@@ -247,4 +249,143 @@ fn unrelated_json_lines_remain_visible_and_plaintext_commands_cannot_leak() -> T
         linked.sessions[0].events[2].raw_content
     );
     Ok(())
+}
+
+#[test]
+fn apostrophes_inside_double_quotes_do_not_bypass_path_exclusions() -> TestResult {
+    let mut sample = sample_session()?;
+    sample.events = [
+        r#"cat "don't touch" "secrets/my key.pem""#,
+        r#"grep "it's" secrets/key.pem"#,
+        r#"python3 -c "print('don't')" .env"#,
+        r#"cat "a \"b\"" "secrets/my key.pem""#,
+        r#"cat 'a\' "secrets/my key.pem""#,
+        r#"cat "don't touch" "src/public file.rs""#,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, content)| tool_event(&format!("q-{i}"), content))
+    .collect();
+    let tmp = TempDir::new()?;
+    let policy =
+        ArchivePolicy::parse_toml("exclude_paths = ['secrets/**', 'secrets/my key.pem', '.env*']")?;
+    let opts = StageOptions {
+        repo_policy: Some(&policy),
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
+    for event in &staged.events[..5] {
+        assert_eq!(
+            event.content, "[REDACTED:EXCLUDED_PATH]",
+            "{}",
+            event.span_id
+        );
+    }
+    assert_eq!(
+        staged.events[5].content,
+        r#"cat "don't touch" "src/public file.rs""#
+    );
+    Ok(())
+}
+
+#[test]
+fn posix_escapes_and_windows_verbatim_paths_do_not_bypass_exclusions() -> TestResult {
+    let mut sample = sample_session()?;
+    sample.events = [
+        r#"echo don\'t && cat "secrets/my key.pem""#,
+        r#"cat a\"b "secrets/my key.pem""#,
+        r"cat my\ secrets/key.pem",
+        r"cat s\ecrets/key.pem",
+        r"cat .e\nv",
+        "cat \"secrets/\\\nkey.pem\"",
+        r#"{"command":"cat \"secrets/\\\nkey.pem\""}"#,
+        r#"type "\\?\C:\secrets\key.pem""#,
+        r"type C:\secrets\key.pem",
+        r#"echo don\'t && cat "src/public file.rs""#,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, content)| tool_event(&format!("esc-{i}"), content))
+    .collect();
+    let tmp = TempDir::new()?;
+    let policy = ArchivePolicy::parse_toml(
+        "exclude_paths = ['secrets/**', 'my secrets/**', 'C:/secrets/**', '.env*']",
+    )?;
+    let opts = StageOptions {
+        repo_policy: Some(&policy),
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
+    for event in &staged.events[..9] {
+        assert_eq!(
+            event.content, "[REDACTED:EXCLUDED_PATH]",
+            "{}",
+            event.span_id
+        );
+    }
+    assert_eq!(
+        staged.events[9].content,
+        r#"echo don\'t && cat "src/public file.rs""#
+    );
+    Ok(())
+}
+
+#[test]
+fn exclusion_command_lexer_scales_linearly_on_100kb_quotes_and_backslashes() -> TestResult {
+    let mut sample = sample_session()?;
+    let noise = r#"echo "don't" 'a\' \\ "#.repeat(5000);
+    let mut payload = String::with_capacity(noise.len() + 32);
+    payload.push_str(&noise);
+    payload.push_str(r#" && cat "secrets/key.pem""#);
+    assert!(payload.len() >= 100_000);
+    sample.events = vec![tool_event("big", &payload)];
+    let tmp = TempDir::new()?;
+    let policy = ArchivePolicy::parse_toml("exclude_paths = ['secrets/**']")?;
+    let opts = StageOptions {
+        repo_policy: Some(&policy),
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let engine = RedactionEngine::default_engine()?;
+    let start = Instant::now();
+    let staged = stage_case(&linked, &engine, None, &opts)?;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(staged.events[0].content, "[REDACTED:EXCLUDED_PATH]");
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn escaped_prefix_words_never_mask_excluded_paths(
+        word in r"[a-zA-Z0-9_]{1,12}",
+        escape_style in 0_u8..4,
+    ) {
+        let prefix = match escape_style {
+            0 => format!(r"echo {word}\'s"),
+            1 => format!(r#"echo {word}\"x"#),
+            2 => format!(r#"echo "{word}'s""#),
+            _ => format!(r"echo '{word}\'"),
+        };
+        let command = format!(r#"{prefix} && cat "secrets/my key.pem""#);
+        let mut sample = sample_session().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        sample.events = vec![tool_event("prop-1", &command)];
+        let tmp = TempDir::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let policy = ArchivePolicy::parse_toml("exclude_paths = ['secrets/**']")
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let opts = StageOptions {
+            repo_policy: Some(&policy),
+            ..StageOptions::new(tmp.path(), RevisionNumber::new(1)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?)
+        };
+        let linked = link_sessions(sample, vec![], LinkConfidence::Exact)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let engine = RedactionEngine::default_engine()
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let staged = stage_case(&linked, &engine, None, &opts)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert_eq!(staged.events[0].content.as_str(), "[REDACTED:EXCLUDED_PATH]");
+    }
 }

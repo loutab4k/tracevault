@@ -414,7 +414,10 @@ impl SourceAdapter for ClaudeAdapter {
                 cwd = Some(PathBuf::from(c));
             }
             if branch.is_none()
-                && let Some(b) = rec.get("gitBranch").and_then(Value::as_str)
+                && let Some(b) = rec
+                    .get("gitBranch")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
             {
                 branch = Some(b.to_owned());
             }

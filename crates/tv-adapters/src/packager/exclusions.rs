@@ -203,18 +203,195 @@ impl ExcludedPaths {
         self.matches(Path::new(value), cwd, false)
     }
 
+    fn command_token_matches(&self, token: &str, cwd: Option<&Path>) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        if self.path_matches(token, cwd) {
+            return true;
+        }
+        if let Some((_, value)) = token.split_once('=')
+            && self.path_matches(value.trim_matches(['\'', '"']), cwd)
+        {
+            return true;
+        }
+        token
+            .split(|ch: char| ch.is_whitespace() || "|;><&()".contains(ch))
+            .filter(|part| !part.is_empty())
+            .any(|part| {
+                let path = part.split_once('=').map_or(part, |(_, value)| value);
+                self.path_matches(path.trim_matches(['\'', '"']), cwd)
+            })
+    }
+
     fn command_matches(&self, command: &str, cwd: Option<&Path>) -> bool {
-        command.split(['\'', '"']).enumerate().any(|(i, part)| {
-            if i % 2 == 1 && self.path_matches(part, cwd) {
-                return true;
+        self.command_matches_posix(command, cwd) || self.command_matches_literal(command, cwd)
+    }
+
+    fn command_matches_posix(&self, command: &str, cwd: Option<&Path>) -> bool {
+        enum PosixState {
+            Unquoted { escaped: bool },
+            Single,
+            Double { escaped: bool },
+        }
+
+        let mut state = PosixState::Unquoted { escaped: false };
+        let mut token = String::new();
+        let mut quoted = String::new();
+        for ch in command.chars() {
+            match state {
+                PosixState::Unquoted { escaped: true } => {
+                    if ch != '\n' {
+                        token.push(ch);
+                    }
+                    state = PosixState::Unquoted { escaped: false };
+                }
+                PosixState::Unquoted { escaped: false } => match ch {
+                    '\\' => state = PosixState::Unquoted { escaped: true },
+                    '\'' => {
+                        quoted.clear();
+                        state = PosixState::Single;
+                    }
+                    '"' => {
+                        quoted.clear();
+                        state = PosixState::Double { escaped: false };
+                    }
+                    c if c.is_whitespace() || "|;><&()".contains(c) => {
+                        if self.command_token_matches(&token, cwd) {
+                            return true;
+                        }
+                        token.clear();
+                    }
+                    c => token.push(c),
+                },
+                PosixState::Single => {
+                    if ch == '\'' {
+                        if self.command_token_matches(&quoted, cwd) {
+                            return true;
+                        }
+                        quoted.clear();
+                        state = PosixState::Unquoted { escaped: false };
+                    } else {
+                        quoted.push(ch);
+                        token.push(ch);
+                    }
+                }
+                PosixState::Double { escaped: true } => {
+                    if ch != '\n' {
+                        if !matches!(ch, '"' | '\\' | '$' | '`') {
+                            quoted.push('\\');
+                            token.push('\\');
+                        }
+                        quoted.push(ch);
+                        token.push(ch);
+                    }
+                    state = PosixState::Double { escaped: false };
+                }
+                PosixState::Double { escaped: false } => match ch {
+                    '\\' => state = PosixState::Double { escaped: true },
+                    '"' => {
+                        if self.command_token_matches(&quoted, cwd) {
+                            return true;
+                        }
+                        quoted.clear();
+                        state = PosixState::Unquoted { escaped: false };
+                    }
+                    c => {
+                        quoted.push(c);
+                        token.push(c);
+                    }
+                },
             }
-            part.split(|ch: char| ch.is_whitespace() || "|;><&()".contains(ch))
-                .filter(|token| !token.is_empty())
-                .any(|token| {
-                    let path = token.split_once('=').map_or(token, |(_, value)| value);
-                    self.path_matches(path, cwd)
-                })
-        })
+        }
+        match state {
+            PosixState::Unquoted { escaped: true } => token.push('\\'),
+            PosixState::Double { escaped: true } => {
+                quoted.push('\\');
+                token.push('\\');
+            }
+            _ => {}
+        }
+        if !matches!(state, PosixState::Unquoted { .. }) && self.command_token_matches(&quoted, cwd)
+        {
+            return true;
+        }
+        self.command_token_matches(&token, cwd)
+    }
+
+    fn command_matches_literal(&self, command: &str, cwd: Option<&Path>) -> bool {
+        enum LiteralState {
+            Unquoted,
+            Single,
+            Double { escaped: bool },
+        }
+
+        let mut state = LiteralState::Unquoted;
+        let mut token = String::new();
+        let mut quoted = String::new();
+        for ch in command.chars() {
+            match state {
+                LiteralState::Unquoted => match ch {
+                    '\'' => {
+                        quoted.clear();
+                        state = LiteralState::Single;
+                    }
+                    '"' => {
+                        quoted.clear();
+                        state = LiteralState::Double { escaped: false };
+                    }
+                    c if c.is_whitespace() || "|;><&()".contains(c) => {
+                        if self.command_token_matches(&token, cwd) {
+                            return true;
+                        }
+                        token.clear();
+                    }
+                    c => token.push(c),
+                },
+                LiteralState::Single => {
+                    if ch == '\'' {
+                        if self.command_token_matches(&quoted, cwd) {
+                            return true;
+                        }
+                        quoted.clear();
+                        state = LiteralState::Unquoted;
+                    } else {
+                        quoted.push(ch);
+                        token.push(ch);
+                    }
+                }
+                LiteralState::Double { escaped: true } => {
+                    if ch != '"' {
+                        quoted.push('\\');
+                        token.push('\\');
+                    }
+                    quoted.push(ch);
+                    token.push(ch);
+                    state = LiteralState::Double { escaped: false };
+                }
+                LiteralState::Double { escaped: false } => match ch {
+                    '\\' => state = LiteralState::Double { escaped: true },
+                    '"' => {
+                        if self.command_token_matches(&quoted, cwd) {
+                            return true;
+                        }
+                        quoted.clear();
+                        state = LiteralState::Unquoted;
+                    }
+                    c => {
+                        quoted.push(c);
+                        token.push(c);
+                    }
+                },
+            }
+        }
+        if matches!(state, LiteralState::Double { escaped: true }) {
+            quoted.push('\\');
+            token.push('\\');
+        }
+        if !matches!(state, LiteralState::Unquoted) && self.command_token_matches(&quoted, cwd) {
+            return true;
+        }
+        self.command_token_matches(&token, cwd)
     }
 
     fn diff_matches(&self, line: &str, cwd: Option<&Path>) -> bool {
@@ -259,6 +436,9 @@ impl ExcludedPaths {
                 Err(_) if text[1..].trim_start().starts_with(['"', '{', '[']) => return true,
                 Err(_) => {}
             }
+        }
+        if depth == 0 && text.contains("\\\n") && self.command_matches(text, cwd) {
+            return true;
         }
         text.lines().any(|line| {
             let line = line.trim_start();

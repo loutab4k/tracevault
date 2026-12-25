@@ -10,7 +10,7 @@ use tv_vault::{
 
 use crate::paths::VaultPaths;
 pub use config::VaultOptions;
-pub(crate) use config::http_backend;
+pub(crate) use config::{TokenSource, http_backend};
 
 pub(crate) struct Backend(Box<dyn VaultBackend>);
 

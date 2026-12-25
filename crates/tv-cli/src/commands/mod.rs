@@ -33,7 +33,7 @@ pub use self::replicate_cmd::{ReplicateArgs, SecondaryArgs};
 use self::revision::{cmd_scrub, cmd_upload_and_verify};
 pub use self::skills_cmd::{SkillsArgs, SkillsCommand};
 pub use self::sync_cmd::SyncArgs;
-use crate::doctor::run_with_sources;
+use crate::doctor::{CheckStatus, run_with_sources};
 use crate::paths::{VaultPaths, initialize};
 use crate::tui::run_interactive_tui;
 pub(crate) use discover_cmd::adapter_error;
@@ -371,12 +371,12 @@ async fn execute(paths: &VaultPaths, command: Command, as_json: bool) -> Command
                     .checks
                     .iter()
                     .map(|c| {
-                        format!(
-                            "[{}] {}: {}",
-                            if c.ok { "OK" } else { "FAIL" },
-                            c.name,
-                            c.detail
-                        )
+                        let tag = match c.status {
+                            CheckStatus::Pass => "OK",
+                            CheckStatus::Fail => "FAIL",
+                            CheckStatus::Skip => "SKIP",
+                        };
+                        format!("[{tag}] {}: {}", c.name, c.detail)
                     })
                     .collect::<Vec<_>>()
                     .join("\n")

@@ -265,6 +265,22 @@ fn reinitializing_an_existing_vault_never_replaces_offline_keys() -> TestResult 
 }
 
 #[test]
+fn init_refuses_half_initialized_sanitized_only_key_state() -> TestResult {
+    let cli = CliFixture::new()?;
+    let keys_dir = cli.path("home/keys");
+    fs::create_dir_all(&keys_dir)?;
+    let san_key = keys_dir.join("sanitized.agekey");
+    let raw_key = keys_dir.join("raw.agekey");
+    tv_vault::AgeSanitizedKeyRing::generate().save_file_0600(&san_key)?;
+    assert!(!cli.path("home/vault/vault.meta.json").exists());
+    assert!(!cli.path("home/index.sqlite").exists());
+    let error = cli.run(&["init"], 1)?;
+    assert!(error.contains("missing keys/raw.agekey"), "{error}");
+    assert!(!raw_key.exists(), "raw.agekey must not be created");
+    Ok(())
+}
+
+#[test]
 fn owner_listing_refuses_a_tampered_staged_title() -> TestResult {
     let cli = CliFixture::new()?;
     let id = collect_failure(&cli, "private", "client-nda", "secret")?;
@@ -352,6 +368,33 @@ fn staged_purge_rejects_unexpected_files_and_bad_manifests_before_removing_any_f
     fs::write(manifest, original)?;
     assert_eq!(cli.json(&["purge-staging"])?["purged"], 1);
     assert_eq!(fs::read_to_string(cli.path("moved"))?, "keep");
+    Ok(())
+}
+
+#[test]
+fn staged_purge_sweeps_orphaned_tombstones_and_rejects_unverified_ones() -> TestResult {
+    let cli = CliFixture::uploaded()?;
+    let case_dir = cli.path(&format!("home/staging/cases/{CASE}"));
+    let rev_dir = case_dir.join("rev-1");
+    let crashed_mid_unlink = case_dir.join(".removing-rev-1-99999-0");
+    fs::rename(&rev_dir, &crashed_mid_unlink)?;
+    assert_eq!(cli.json(&["purge-staging"])?["purged"], 1);
+    assert!(!crashed_mid_unlink.exists());
+
+    let crashed_after_manifest = case_dir.join(".removing-rev-1-99999-1");
+    fs::create_dir_all(crashed_after_manifest.join("raw"))?;
+    assert_eq!(cli.json(&["purge-staging"])?["purged"], 1);
+    assert!(!crashed_after_manifest.exists());
+
+    let unverified = case_dir.join(".removing-rev-1-99999-2");
+    fs::create_dir_all(&unverified)?;
+    let stray = unverified.join("stray.txt");
+    fs::write(&stray, "keep")?;
+    assert!(
+        cli.run(&["purge-staging"], 1)?
+            .contains("missing manifest.json")
+    );
+    assert_eq!(fs::read_to_string(&stray)?, "keep");
     Ok(())
 }
 

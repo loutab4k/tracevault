@@ -69,6 +69,22 @@ impl Trajectory {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionMode {
+    Bulk,
+    ExplicitIds,
+}
+
+impl SelectionMode {
+    fn from_filter(filter: &ExportFilter) -> Self {
+        if filter.case_ids.is_empty() {
+            Self::Bulk
+        } else {
+            Self::ExplicitIds
+        }
+    }
+}
+
 #[derive(Default)]
 struct SelectedCases {
     cases: Vec<Selection>,
@@ -235,12 +251,13 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         &self,
         request: &ExportRequest,
         filter: &ExportFilter,
+        mode: SelectionMode,
         case: &IndexedCaseSummary,
         selected: &mut SelectedCases,
     ) -> Result<(), ExportError> {
         let rev = match self.verified_revision(request, filter, case) {
             Err(ExportError::RightsViolation | ExportError::UnverifiedRevision(_))
-                if filter.case_ids.is_empty() =>
+                if mode == SelectionMode::Bulk =>
             {
                 selected.skipped += 1;
                 return Ok(());
@@ -264,17 +281,23 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         filter: &ExportFilter,
         ids: impl Iterator<Item = &'a CaseId>,
     ) -> Result<SelectedCases, ExportError> {
+        let mode = SelectionMode::from_filter(filter);
         let mut requested: HashSet<_> = filter.case_ids.iter().collect();
         let mut seen = HashSet::new();
         let mut selected = SelectedCases::default();
         for id in ids {
-            let include = if filter.case_ids.is_empty() {
-                seen.insert(id)
-            } else {
-                requested.remove(id)
+            let include = match mode {
+                SelectionMode::Bulk => seen.insert(id),
+                SelectionMode::ExplicitIds => requested.remove(id),
             };
             if include {
-                self.select(request, filter, &self.current_case(id)?, &mut selected)?;
+                self.select(
+                    request,
+                    filter,
+                    mode,
+                    &self.current_case(id)?,
+                    &mut selected,
+                )?;
             }
         }
         if let Some(id) = filter.case_ids.iter().find(|id| requested.contains(*id)) {
@@ -312,6 +335,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         filter: &ExportFilter,
         selected: SelectedCases,
     ) -> Result<ExportReport, ExportError> {
+        let mode = SelectionMode::from_filter(filter);
         let mut skipped_cases = selected.skipped;
         let parent = output_parent(&request.output_path)?;
         let mut temp = NamedTempFile::new_in(&parent)?;
@@ -327,12 +351,15 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             }
             let data = self.load(&case).await?;
             if self.is_repo_vetoed(data.card.repo_id.as_deref()) {
-                if filter.case_ids.is_empty() {
-                    skipped_cases += 1;
-                    continue;
+                match mode {
+                    SelectionMode::Bulk => {
+                        skipped_cases += 1;
+                        continue;
+                    }
+                    SelectionMode::ExplicitIds => return Err(ExportError::RightsViolation),
                 }
-                return Err(ExportError::RightsViolation);
             }
+            // Match select(): filter-excluded cases are omitted, not counted as skipped.
             if !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome) {
                 continue;
             }
@@ -357,6 +384,8 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             return Err(ExportError::Io("output directory changed".into()));
         }
         temp.persist(&request.output_path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        fs::File::open(&parent)?.sync_all()?;
         Ok(ExportReport {
             format: request.format,
             output_path: request.output_path.clone(),
@@ -380,10 +409,11 @@ where
         request: &ExportRequest,
     ) -> Result<ExportReport, ExportError> {
         validate(request, &self.filter)?;
-        let selected = if self.filter.case_ids.is_empty() {
-            self.select_all(request)?
-        } else {
-            self.select_ids(request, &self.filter, self.filter.case_ids.iter())?
+        let selected = match SelectionMode::from_filter(&self.filter) {
+            SelectionMode::Bulk => self.select_all(request)?,
+            SelectionMode::ExplicitIds => {
+                self.select_ids(request, &self.filter, self.filter.case_ids.iter())?
+            }
         };
         self.write_cases(request, &self.filter, selected).await
     }
@@ -398,7 +428,13 @@ where
             let last = page.len() < PAGE as usize;
             for case in page {
                 if seen.insert(case.case_id.clone()) {
-                    self.select(request, &self.filter, &case, &mut selected)?;
+                    self.select(
+                        request,
+                        &self.filter,
+                        SelectionMode::Bulk,
+                        &case,
+                        &mut selected,
+                    )?;
                 }
             }
             if last {

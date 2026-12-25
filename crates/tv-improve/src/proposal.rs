@@ -122,11 +122,15 @@ fn list<'a>(values: impl Iterator<Item = &'a String>) -> String {
     text
 }
 
-fn markdown(draft: &ProposalDraft, cards: &[CaseCard]) -> String {
-    let title = code(&draft.error_tag);
-    let id = &draft.proposal_id;
-    let level = draft.fix_ladder_level;
-    let repo = code(&draft.target_repo);
+fn markdown(
+    id: &str,
+    tag: &str,
+    level: FixLadderLevel,
+    target_repo: &str,
+    cards: &[CaseCard],
+) -> String {
+    let title = code(tag);
+    let repo = code(target_repo);
     let evidence = cards
         .iter()
         .map(|card| format!("- `{}`", card.case_id))
@@ -198,13 +202,15 @@ pub fn draft_proposal(
             "evidence does not support the selected tag".into(),
         ));
     }
-    let mut draft = ProposalDraft {
-        proposal_id: proposal_id(tag, &cards),
+    let proposal_id = proposal_id(tag, &cards);
+    let fix_ladder_level = ladder(tag);
+    let target_repo = target(&cards);
+    let markdown = markdown(&proposal_id, tag, fix_ladder_level, &target_repo, &cards);
+    Ok(ProposalDraft {
+        proposal_id,
         error_tag: tag.into(),
-        fix_ladder_level: ladder(tag),
-        target_repo: target(&cards),
-        markdown: String::new(),
-    };
-    draft.markdown = markdown(&draft, &cards);
-    Ok(draft)
+        fix_ladder_level,
+        target_repo,
+        markdown,
+    })
 }

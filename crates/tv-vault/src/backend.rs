@@ -246,15 +246,22 @@ impl Store for OpenDalVault {
             Storage::Local(vault) => return vault.health().await,
             Storage::Operator(op) => op.exists(VAULT_META_PATH).await,
         };
-        Ok(BackendHealth {
-            backend_id: self.backend_id.clone(),
-            scheme: self.scheme.to_owned(),
-            reachable: status.is_ok(),
-            detail: match status {
-                Ok(true) => "vault.meta.json present".to_owned(),
-                Ok(false) => "reachable (uninitialized)".to_owned(),
-                Err(e) => format!("unreachable: {}", e.kind()),
-            },
+        Ok(match status {
+            Ok(true) => BackendHealth::ready(
+                self.backend_id.clone(),
+                self.scheme,
+                "vault.meta.json present",
+            ),
+            Ok(false) => BackendHealth::uninitialized(
+                self.backend_id.clone(),
+                self.scheme,
+                "reachable (uninitialized)",
+            ),
+            Err(e) => BackendHealth::unreachable(
+                self.backend_id.clone(),
+                self.scheme,
+                format!("unreachable: {}", e.kind()),
+            ),
         })
     }
 }

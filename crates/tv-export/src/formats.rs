@@ -9,22 +9,36 @@ use crate::exporter::Trajectory;
 use crate::parquet_writer::ParquetWriter;
 use crate::{ATIF_SCHEMA_VERSION, ExportError, ExportFormat};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JsonFormat {
+    AtifJson,
+    SftJsonl,
+    DpoJsonl,
+    RlvrJsonl,
+    SweBench,
+}
+
 pub(super) enum Writer<'a> {
     Parquet(Box<ParquetWriter<'a>>),
     Json {
         output: BufWriter<&'a mut File>,
-        format: ExportFormat,
+        format: JsonFormat,
         first: bool,
     },
 }
 
 impl<'a> Writer<'a> {
     pub fn new(format: ExportFormat, file: &'a mut File) -> Result<Self, ExportError> {
-        if format == ExportFormat::Parquet {
-            return Ok(Self::Parquet(Box::new(ParquetWriter::new(file)?)));
-        }
+        let format = match format {
+            ExportFormat::Parquet => return Ok(Self::Parquet(Box::new(ParquetWriter::new(file)?))),
+            ExportFormat::AtifJson => JsonFormat::AtifJson,
+            ExportFormat::SftJsonl => JsonFormat::SftJsonl,
+            ExportFormat::DpoJsonl => JsonFormat::DpoJsonl,
+            ExportFormat::RlvrJsonl => JsonFormat::RlvrJsonl,
+            ExportFormat::SweBench => JsonFormat::SweBench,
+        };
         let mut output = BufWriter::new(file);
-        if format == ExportFormat::AtifJson {
+        if format == JsonFormat::AtifJson {
             output.write_all(b"[")?;
         }
         Ok(Self::Json {
@@ -38,7 +52,7 @@ impl<'a> Writer<'a> {
         if matches!(
             self,
             Self::Json {
-                format: ExportFormat::DpoJsonl,
+                format: JsonFormat::DpoJsonl,
                 ..
             }
         ) {
@@ -57,7 +71,7 @@ impl<'a> Writer<'a> {
                 format,
                 first,
             } => {
-                if *format == ExportFormat::AtifJson && !*first {
+                if *format == JsonFormat::AtifJson && !*first {
                     output.write_all(b",")?;
                 }
                 let count = write_row(output, *format, data, reader)?;
@@ -74,7 +88,7 @@ impl<'a> Writer<'a> {
             Self::Json {
                 mut output, format, ..
             } => {
-                if format == ExportFormat::AtifJson {
+                if format == JsonFormat::AtifJson {
                     output.write_all(b"]")?;
                 }
                 output.flush()?;
@@ -91,13 +105,13 @@ fn write_json(output: &mut impl Write, value: &impl Serialize) -> Result<(), Exp
 
 fn write_row(
     output: &mut impl Write,
-    format: ExportFormat,
+    format: JsonFormat,
     data: &Trajectory,
     reader: impl BufRead,
 ) -> Result<usize, ExportError> {
     let card = &data.card;
     let fields = match format {
-        ExportFormat::AtifJson => json!({
+        JsonFormat::AtifJson => json!({
             "schema_version": ATIF_SCHEMA_VERSION,
             "case_id": card.case_id,
             "revision": data.revision,
@@ -106,14 +120,14 @@ fn write_row(
             "outcome": card.outcome,
             "title": card.title,
         }),
-        ExportFormat::SftJsonl => json!({
+        JsonFormat::SftJsonl => json!({
             "case_id": card.case_id,
             "revision": data.revision,
             "data_rights": data.rights,
             "repo_id": card.repo_id,
             "outcome": card.outcome,
         }),
-        ExportFormat::DpoJsonl => json!({
+        JsonFormat::DpoJsonl => json!({
             "case_id": card.case_id,
             "revision": data.revision,
             "prompt": card.goal,
@@ -121,7 +135,7 @@ fn write_row(
             "rejected": card.dead_ends.join("\n"),
             "outcome": card.outcome,
         }),
-        ExportFormat::RlvrJsonl => json!({
+        JsonFormat::RlvrJsonl => json!({
             "case_id": card.case_id,
             "revision": data.revision,
             "prompt": card.goal,
@@ -129,7 +143,7 @@ fn write_row(
             "reward": if card.outcome == "success" { 1.0 } else { 0.0 },
             "error_tags": card.error_tags,
         }),
-        ExportFormat::SweBench => json!({
+        JsonFormat::SweBench => json!({
             "instance_id": card.case_id,
             "repo": card.repo_id,
             "problem_statement": card.goal,
@@ -138,9 +152,8 @@ fn write_row(
             "patch_hints": card.what_worked,
             "error_tags": card.error_tags,
         }),
-        ExportFormat::Parquet => return Err(ExportError::Io("expected JSON format".into())),
     };
-    if matches!(format, ExportFormat::DpoJsonl | ExportFormat::SweBench) {
+    if matches!(format, JsonFormat::DpoJsonl | JsonFormat::SweBench) {
         let count = data.events(reader, |_| Ok(()))?;
         write_json(output, &fields)?;
         return Ok(count);
@@ -155,7 +168,7 @@ fn write_row(
         write_json(output, &value)?;
         output.write_all(b",")?;
     }
-    let messages = format == ExportFormat::SftJsonl;
+    let messages = format == JsonFormat::SftJsonl;
     output.write_all(if messages {
         b"\"messages\":["
     } else {

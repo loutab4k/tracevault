@@ -233,6 +233,22 @@ async fn doctor_and_init_reject_uninitialized_broad_perms_corrupt_meta_and_dupli
         run_from_args(["tracevault", "--vault-home", &uninit_s, "--json", "doctor"]).await;
     assert_ne!(doc_uninit.exit_code, 0);
     assert!(!uninit.exists());
+    let doc_report: serde_json::Value = serde_json::from_str(&doc_uninit.stdout)?;
+    let status_of = |name: &str| {
+        doc_report["checks"]
+            .as_array()
+            .and_then(|checks| checks.iter().find(|c| c["name"] == name))
+            .map(|c| (c["ok"].as_bool(), c["status"].as_str()))
+    };
+    assert_eq!(
+        status_of("vault_home_dir"),
+        Some((Some(false), Some("fail")))
+    );
+    assert_eq!(status_of("sqlite_index"), Some((Some(false), Some("skip"))));
+    assert_eq!(
+        status_of("split_key_cas_vault"),
+        Some((Some(false), Some("skip")))
+    );
 
     let home = tmp.path().join("vault-home");
     let home_s = home.to_string_lossy().into_owned();

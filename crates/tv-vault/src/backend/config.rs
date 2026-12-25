@@ -106,22 +106,27 @@ impl BackendConfig {
                 token_env,
                 ..
             } => {
-                if token_env.is_some() && (username.is_some() || password_env.is_some())
-                    || password_env.is_some() && username.is_none()
-                    || username.as_ref().is_some_and(|s| s.trim().is_empty())
-                {
-                    return Err(VaultError::Backend(
-                        "invalid or conflicting WebDAV authentication settings".into(),
-                    ));
-                }
+                let auth = resolve_webdav_auth(
+                    username.as_deref(),
+                    password_env.as_deref(),
+                    token_env.as_deref(),
+                )?;
                 let mut options = vec![("endpoint", endpoint.clone())];
                 options.extend(root.clone().map(|value| ("root", value)));
-                options.extend(username.clone().map(|value| ("username", value)));
-                if let Some(name) = password_env {
-                    options.push(("password", credential(name)?));
-                }
-                if let Some(name) = token_env {
-                    options.push(("token", credential(name)?));
+                match auth {
+                    WebDavAuth::Anonymous => {}
+                    WebDavAuth::Basic {
+                        username,
+                        password_env,
+                    } => {
+                        options.push(("username", username.to_owned()));
+                        if let Some(name) = password_env {
+                            options.push(("password", credential(name)?));
+                        }
+                    }
+                    WebDavAuth::Bearer { token_env } => {
+                        options.push(("token", credential(token_env)?));
+                    }
                 }
                 (cloud_operator(self.scheme(), options)?, 4)
             }
@@ -169,6 +174,40 @@ impl BackendConfig {
         };
         let location = format!("{}\0{}\0{}", self.scheme(), scope, info.root());
         blake3::hash(location.as_bytes()).into()
+    }
+}
+
+#[cfg(feature = "cloud-backends")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebDavAuth<'a> {
+    Anonymous,
+    Basic {
+        username: &'a str,
+        password_env: Option<&'a str>,
+    },
+    Bearer {
+        token_env: &'a str,
+    },
+}
+
+#[cfg(feature = "cloud-backends")]
+fn resolve_webdav_auth<'a>(
+    username: Option<&'a str>,
+    password_env: Option<&'a str>,
+    token_env: Option<&'a str>,
+) -> Result<WebDavAuth<'a>, VaultError> {
+    match (username, password_env, token_env) {
+        (None, None, None) => Ok(WebDavAuth::Anonymous),
+        (Some(username), password_env, None) if !username.trim().is_empty() => {
+            Ok(WebDavAuth::Basic {
+                username,
+                password_env,
+            })
+        }
+        (None, None, Some(token_env)) => Ok(WebDavAuth::Bearer { token_env }),
+        _ => Err(VaultError::Backend(
+            "invalid or conflicting WebDAV authentication settings".into(),
+        )),
     }
 }
 

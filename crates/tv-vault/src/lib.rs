@@ -98,12 +98,68 @@ impl VaultMeta {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendHealthStatus {
+    Ready,
+    Uninitialized,
+    Unreachable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendHealth {
     pub backend_id: String,
     pub scheme: String,
+    pub status: BackendHealthStatus,
     pub reachable: bool,
     pub detail: String,
+}
+
+impl BackendHealth {
+    #[must_use]
+    pub fn ready(
+        backend_id: impl Into<String>,
+        scheme: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend_id: backend_id.into(),
+            scheme: scheme.into(),
+            status: BackendHealthStatus::Ready,
+            reachable: true,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn uninitialized(
+        backend_id: impl Into<String>,
+        scheme: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend_id: backend_id.into(),
+            scheme: scheme.into(),
+            status: BackendHealthStatus::Uninitialized,
+            reachable: true,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn unreachable(
+        backend_id: impl Into<String>,
+        scheme: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend_id: backend_id.into(),
+            scheme: scheme.into(),
+            status: BackendHealthStatus::Unreachable,
+            reachable: false,
+            detail: detail.into(),
+        }
+    }
 }
 
 pub trait SanitizedKeyRing: Send + Sync {

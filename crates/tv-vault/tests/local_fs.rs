@@ -8,8 +8,8 @@ use bytes::Bytes;
 use tempfile::TempDir;
 use tv_spec::{CaseId, KeyDomain, RevisionNumber};
 use tv_vault::{
-    LocalFsVault, OpenDalVault, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
-    blake3_of, object_rel_path, proof_rel_path, ref_rel_path,
+    BackendHealthStatus, LocalFsVault, OpenDalVault, SanitizedVaultReader, VaultBackend,
+    VaultError, VaultMeta, blake3_of, object_rel_path, proof_rel_path, ref_rel_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -77,7 +77,9 @@ async fn existing_defers_all_directory_creation_and_checks_each_parent() -> Test
         Err(VaultError::NotFound(_))
     ));
     assert_eq!(vault.list_refs(None).await?, Vec::new());
-    assert!(vault.health_check().await?.reachable);
+    let health = vault.health_check().await?;
+    assert!(health.reachable);
+    assert_eq!(health.status, BackendHealthStatus::Uninitialized);
     assert_eq!(fs::read_dir(&root)?.count(), 0);
 
     let domain = KeyDomain::Sanitized;
@@ -481,6 +483,40 @@ async fn legacy_opendal_fs_concurrent_writes_and_reads_stay_synchronized() -> Te
         while let Some(res) = tasks.join_next().await {
             res??;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_fs_writes_reject_empty_payloads_and_oversized_meta() -> TestResult {
+    let dir = TempDir::new()?;
+    let vault = OpenDalVault::fs("legacy", dir.path().to_path_buf())?;
+    let domain = KeyDomain::Sanitized;
+    let digest = blake3_of(b"legacy-empty-check")?;
+    assert!(
+        vault
+            .put_object(domain, &digest, Bytes::new())
+            .await
+            .is_err()
+    );
+    let oversized_meta = VaultMeta {
+        raw_recipient: "x".repeat(1024 * 1024 + 1),
+        ..meta()
+    };
+    assert!(vault.put_vault_meta(&oversized_meta).await.is_err());
+    #[cfg(unix)]
+    {
+        let payload = Bytes::from_static(b"opaque-ciphertext");
+        let rel = tv_vault::object_rel_path(domain, &digest);
+        let entry = dir.path().join(rel);
+        if let Some(parent) = entry.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let external = dir.path().join("external");
+        fs::write(&external, b"outside")?;
+        symlink(&external, &entry)?;
+        assert!(vault.put_object(domain, &digest, payload).await.is_err());
+        assert_eq!(fs::read(&external)?, b"outside");
     }
     Ok(())
 }

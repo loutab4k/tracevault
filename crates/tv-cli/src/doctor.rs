@@ -10,12 +10,33 @@ use crate::backend::Backend;
 use crate::commands::SourcePaths;
 use crate::paths::VaultPaths;
 
+/// Outcome of a single health check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    Skip,
+}
+
 /// One named health check without credential material.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
     pub name: &'static str,
     pub ok: bool,
+    pub status: CheckStatus,
     pub detail: String,
+}
+
+impl DoctorCheck {
+    fn new(name: &'static str, status: CheckStatus, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            ok: matches!(status, CheckStatus::Pass),
+            status,
+            detail: detail.into(),
+        }
+    }
 }
 
 /// Health of the local archive, key binding and detected adapters.
@@ -27,85 +48,73 @@ pub struct DoctorReport {
 
 fn check_dir_private(name: &'static str, path: &Path) -> DoctorCheck {
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return DoctorCheck {
+        return DoctorCheck::new(
             name,
-            ok: false,
-            detail: format!("missing: {}", path.display()),
-        };
+            CheckStatus::Fail,
+            format!("missing: {}", path.display()),
+        );
     };
     if !meta.is_dir() || checked_directory(path, MissingDirectory::Reject).is_err() {
-        return DoctorCheck {
+        return DoctorCheck::new(
             name,
-            ok: false,
-            detail: format!("not a non-symlink directory: {}", path.display()),
-        };
+            CheckStatus::Fail,
+            format!("not a non-symlink directory: {}", path.display()),
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
-            return DoctorCheck {
+            return DoctorCheck::new(
                 name,
-                ok: false,
-                detail: format!("mode {mode:04o} too broad (expected 0700)"),
-            };
+                CheckStatus::Fail,
+                format!("mode {mode:04o} too broad (expected 0700)"),
+            );
         }
-        DoctorCheck {
-            name,
-            ok: true,
-            detail: format!("mode {mode:04o} ok"),
-        }
+        DoctorCheck::new(name, CheckStatus::Pass, format!("mode {mode:04o} ok"))
     }
     #[cfg(not(unix))]
     {
-        DoctorCheck {
-            name,
-            ok: true,
-            detail: "present".to_owned(),
-        }
+        DoctorCheck::new(name, CheckStatus::Pass, "present")
     }
 }
 
 fn check_private_file_stat(name: &'static str, path: &Path, ok_suffix: &str) -> DoctorCheck {
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return DoctorCheck {
+        return DoctorCheck::new(
             name,
-            ok: false,
-            detail: format!("missing: {}", path.display()),
-        };
+            CheckStatus::Fail,
+            format!("missing: {}", path.display()),
+        );
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return DoctorCheck {
+        return DoctorCheck::new(
             name,
-            ok: false,
-            detail: "must be a regular non-symlink file".to_owned(),
-        };
+            CheckStatus::Fail,
+            "must be a regular non-symlink file",
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
-            return DoctorCheck {
+            return DoctorCheck::new(
                 name,
-                ok: false,
-                detail: format!("mode {mode:04o} too broad (expected 0600)"),
-            };
+                CheckStatus::Fail,
+                format!("mode {mode:04o} too broad (expected 0600)"),
+            );
         }
-        DoctorCheck {
+        DoctorCheck::new(
             name,
-            ok: true,
-            detail: format!("mode {mode:04o} {ok_suffix}"),
-        }
+            CheckStatus::Pass,
+            format!("mode {mode:04o} {ok_suffix}"),
+        )
     }
     #[cfg(not(unix))]
     {
-        DoctorCheck {
-            name,
-            ok: true,
-            detail: format!("present ({ok_suffix})"),
-        }
+        DoctorCheck::new(name, CheckStatus::Pass, format!("present ({ok_suffix})"))
     }
 }
 
@@ -142,70 +151,75 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
             sources.push(name.to_owned());
         }
     }
-    DoctorCheck {
-        name: "local_sources_detected",
-        ok,
-        detail: if sources.is_empty() {
+    let status = if ok {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
+    };
+    DoctorCheck::new(
+        "local_sources_detected",
+        status,
+        if sources.is_empty() {
             "none detected".into()
         } else {
             sources.join(", ")
         },
-    }
+    )
 }
 
 fn check_sqlite_index(paths: &VaultPaths, index_stat_ok: bool) -> DoctorCheck {
     if !index_stat_ok {
-        return DoctorCheck {
-            name: "sqlite_index",
-            ok: false,
-            detail: "skipped: index_db_perms check failed".to_owned(),
-        };
+        return DoctorCheck::new(
+            "sqlite_index",
+            CheckStatus::Skip,
+            "skipped: index_db_perms check failed",
+        );
     }
     match SqliteIndex::open_readonly(&paths.index_db) {
         Ok(idx) => match (idx.integrity_check(), idx.stats()) {
-            (Ok(true), Ok(stats)) => DoctorCheck {
-                name: "sqlite_index",
-                ok: true,
-                detail: format!(
+            (Ok(true), Ok(stats)) => DoctorCheck::new(
+                "sqlite_index",
+                CheckStatus::Pass,
+                format!(
                     "integrity_check=ok (cases={}, searchable={}, vault_only={}, verified_revs={})",
                     stats.total_cases,
                     stats.searchable_cases,
                     stats.vault_only_cases,
                     stats.verified_revisions
                 ),
-            },
-            (Ok(false), _) => DoctorCheck {
-                name: "sqlite_index",
-                ok: false,
-                detail: "PRAGMA integrity_check failed".to_owned(),
-            },
-            (Err(e), _) | (_, Err(e)) => DoctorCheck {
-                name: "sqlite_index",
-                ok: false,
-                detail: e.to_string(),
-            },
+            ),
+            (Ok(false), _) => DoctorCheck::new(
+                "sqlite_index",
+                CheckStatus::Fail,
+                "PRAGMA integrity_check failed",
+            ),
+            (Err(e), _) | (_, Err(e)) => {
+                DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string())
+            }
         },
-        Err(e) => DoctorCheck {
-            name: "sqlite_index",
-            ok: false,
-            detail: e.to_string(),
-        },
+        Err(e) => DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
     }
 }
 
 fn check(name: &'static str, result: Result<String, String>) -> DoctorCheck {
-    let ok = result.is_ok();
-    DoctorCheck {
-        name,
-        ok,
-        detail: result.unwrap_or_else(|message| message),
+    match result {
+        Ok(detail) => DoctorCheck::new(name, CheckStatus::Pass, detail),
+        Err(message) => DoctorCheck::new(name, CheckStatus::Fail, message),
     }
 }
 
-async fn check_binding(paths: &VaultPaths, ready: bool) -> Result<String, String> {
+async fn check_binding(paths: &VaultPaths, ready: bool) -> DoctorCheck {
     if !ready {
-        return Err("skipped because key or vault path checks failed".into());
+        return DoctorCheck::new(
+            "split_key_cas_vault",
+            CheckStatus::Skip,
+            "skipped because key or vault path checks failed",
+        );
     }
+    check("split_key_cas_vault", verify_binding(paths).await)
+}
+
+async fn verify_binding(paths: &VaultPaths) -> Result<String, String> {
     let sanitized = AgeSanitizedKeyRing::load_file(&paths.sanitized_key)
         .map_err(|_| "invalid keys/sanitized.agekey")?;
     let raw = AgeRawKeyRing::load_file(&paths.raw_key).map_err(|_| "invalid keys/raw.agekey")?;
@@ -263,7 +277,7 @@ pub(crate) async fn run_with_sources(paths: &VaultPaths, inputs: &SourcePaths) -
         sanitized,
         raw,
         sqlite,
-        check("split_key_cas_vault", check_binding(paths, ready).await),
+        check_binding(paths, ready).await,
         check("policy", check_policy(paths)),
         check_local_sources(inputs),
     ];

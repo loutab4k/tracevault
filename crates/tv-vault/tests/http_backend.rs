@@ -10,7 +10,8 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tv_spec::{CaseId, KeyDomain, RevisionNumber};
 use tv_vault::{
-    HttpVaultBackend, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta, blake3_of,
+    BackendHealthStatus, HttpVaultBackend, SanitizedVaultReader, VaultBackend, VaultError,
+    VaultMeta, blake3_of,
 };
 use url::Url;
 
@@ -126,6 +127,7 @@ async fn authenticated_health_and_metadata_preserve_the_base_path() -> TestResul
         .await?;
     let health = health?;
     assert!(health.reachable);
+    assert_eq!(health.status, BackendHealthStatus::Ready);
     assert_eq!(health.backend_id, "remote");
     let meta = VaultMeta {
         format_version: "0.2".into(),

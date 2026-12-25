@@ -1,6 +1,6 @@
 mod events;
 
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -160,6 +160,9 @@ fn query_thread(conn: &Connection, id: &str) -> Result<(ThreadRow, Value), Adapt
     let parent = columns.optional("parent_id");
     let mut statement = conn.prepare(&format!(
         "SELECT {fields}, {parent}, data_type,
+                CASE WHEN (data_type = 'zstd' AND octet_length(data) > {MAX_ZSTD_BLOB_BYTES})
+                       OR (data_type = 'json' AND octet_length(data) > {DEFAULT_MAX_DECOMPRESSED_BYTES})
+                     THEN 1 ELSE 0 END,
                 CASE WHEN (data_type = 'zstd' AND octet_length(data) <= {MAX_ZSTD_BLOB_BYTES})
                        OR (data_type = 'json' AND octet_length(data) <= {DEFAULT_MAX_DECOMPRESSED_BYTES})
                      THEN data END
@@ -174,11 +177,12 @@ fn query_thread(conn: &Connection, id: &str) -> Result<(ThreadRow, Value), Adapt
         parent_id: row.get(6)?,
         data_type: row.get(7)?,
     };
+    let oversized: bool = row.get(8)?;
     let bytes = row
-        .get_ref(8)?
+        .get_ref(9)?
         .as_bytes_or_null()
         .map_err(|_| malformed("invalid thread blob"))?;
-    let data = decode(&thread.data_type, bytes)?;
+    let data = decode(&thread.data_type, bytes, oversized)?;
     Ok((thread, data))
 }
 
@@ -188,35 +192,40 @@ fn too_large() -> AdapterError {
 
 fn decompress(data: &[u8]) -> Result<Vec<u8>, AdapterError> {
     let invalid = |_| malformed("invalid zstd stream");
-    let stream = || -> io::Result<_> {
-        let mut decoder = zstd::stream::read::Decoder::new(data)?;
-        decoder.window_log_max(DEFAULT_MAX_DECOMPRESSED_BYTES.ilog2())?;
-        Ok(decoder.take(DEFAULT_MAX_DECOMPRESSED_BYTES + 1))
-    };
-    // Validate the immutable blob before reserving any space for its expanded contents.
-    let size = io::copy(&mut stream().map_err(invalid)?, &mut io::sink()).map_err(invalid)?;
-    if size > DEFAULT_MAX_DECOMPRESSED_BYTES {
+    let mut decoder = zstd::stream::read::Decoder::new(data).map_err(invalid)?;
+    decoder
+        .window_log_max(DEFAULT_MAX_DECOMPRESSED_BYTES.ilog2())
+        .map_err(invalid)?;
+    let mut buffer = Vec::new();
+    decoder
+        .take(DEFAULT_MAX_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .map_err(invalid)?;
+    if buffer.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
         return Err(too_large());
     }
-    let mut buffer = vec![0; usize::try_from(size).map_err(|_| too_large())?];
-    stream()
-        .map_err(invalid)?
-        .read_exact(&mut buffer)
-        .map_err(invalid)?;
     Ok(buffer)
 }
 
-fn decode(kind: &str, data: Option<&[u8]>) -> Result<Value, AdapterError> {
+fn decode(kind: &str, data: Option<&[u8]>, oversized: bool) -> Result<Value, AdapterError> {
+    if oversized {
+        return Err(too_large());
+    }
     let buffer;
     let bytes = match kind {
-        "json" => data
-            .filter(|data| data.len() as u64 <= DEFAULT_MAX_DECOMPRESSED_BYTES)
-            .ok_or_else(too_large)?,
+        "json" => {
+            let data = data.ok_or_else(|| malformed("missing thread blob"))?;
+            if data.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                return Err(too_large());
+            }
+            data
+        }
         "zstd" => {
-            buffer = decompress(
-                data.filter(|data| data.len() as u64 <= MAX_ZSTD_BLOB_BYTES)
-                    .ok_or_else(too_large)?,
-            )?;
+            let data = data.ok_or_else(|| malformed("missing thread blob"))?;
+            if data.len() as u64 > MAX_ZSTD_BLOB_BYTES {
+                return Err(too_large());
+            }
+            buffer = decompress(data)?;
             &buffer
         }
         _ => return Err(malformed("unsupported data_type")),
