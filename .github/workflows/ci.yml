@@ -65,7 +65,7 @@ jobs:
           else
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^deploy/|^\.dive-ci$|^Cargo\.(toml|lock)$|^crates/tv-(daemon|spec|index|vault|gateway)/|^\.github/workflows/ci\.yml$' <<<"$changed"; then
+          if grep -Eq '^deploy/|^\.dive-ci$|^Cargo\.(toml|lock)$|^crates/tv-(daemon|spec|index|vault|gateway)/|^scripts/container-smoke\.sh$|^\.github/workflows/ci\.yml$' <<<"$changed"; then
             echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "deploy_changed=false" >> "$GITHUB_OUTPUT"
@@ -268,8 +268,8 @@ jobs:
       - name: Check installer shell, Homebrew formula and workflow security
         run: |
           sh -n install.sh
-          bash -n scripts/check scripts/setup-hooks .githooks/pre-push
-          shellcheck install.sh scripts/check scripts/setup-hooks .githooks/pre-push
+          bash -n scripts/check scripts/container-smoke.sh scripts/setup-hooks .githooks/pre-push
+          shellcheck install.sh scripts/check scripts/container-smoke.sh scripts/setup-hooks .githooks/pre-push
           sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c
           ruby -ryaml -e 'Dir[".github/{workflows,actions/*}/*.yml", ".dive-ci"].each { |f| YAML.load_file(f) }'
           python3 -c 'import tomllib; tomllib.load(open("osv-scanner.toml", "rb"))'
@@ -409,6 +409,7 @@ jobs:
         run: |
           docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
           docker run --rm tracevaultd:ci --version
+          ./scripts/container-smoke.sh tracevaultd:ci
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$PWD/.dive-ci:/ci/.dive-ci:ro" \
